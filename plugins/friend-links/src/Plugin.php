@@ -59,7 +59,6 @@ function friend_links_application_response(Request $request): Response
             throw $error;
         }
         audit('friend_links.applied', 'plugin_friend_link', null, ['url' => $url, 'source_url' => $sourceUrl]);
-        friend_links_invalidate_sidebar();
         $message = '申请已提交，管理员人工核验对方页面包含本站链接后会启用友情链接。';
     }
 

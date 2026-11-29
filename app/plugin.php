@@ -55,8 +55,10 @@ function extension_validate_v2_plugin(string $directory, string $name): void {
     extension_manifest_entry_defaults($manifest);
     extension_manifest_named_capabilities($manifest, 'commands', ['topic.create', 'reply.create', 'topic.update', 'post.update', 'post.delete', 'user.profile.update']);
     extension_manifest_named_capabilities($manifest, 'policies', ['category.view', 'topic.view', 'attachment.download', 'topic.create', 'topic.reply', 'topic.edit', 'post.edit', 'topic.delete', 'post.delete', 'profile.view', 'user.username_reserved', 'user.can_speak']);
+    extension_manifest_services($manifest);
     extension_manifest_extension_flags($manifest);
     extension_manifest_signals($manifest, $name);
+    extension_manifest_anonymous_cache_slots($manifest);
     extension_manifest_autoload($manifest, $directory);
     foreach (extension_manifest_hook_keys() as $kind => $key) extension_manifest_hooks($manifest, $kind);
     foreach (extension_manifest_assets($manifest) ?? [] as $asset) {
@@ -370,7 +372,7 @@ function extension_validate_async_event_payload(string $name,array $payload):voi
 
 // ===== extension-framework.php =====
 
-const LITEBBS_EXTENSION_API_VERSION = '2.6';
+const LITEBBS_EXTENSION_API_VERSION = '2.7';
 const LITEBBS_EXTENSION_PRELOAD_MAX_QUERIES = 5;
 const LITEBBS_EXTENSION_PRELOAD_MAX_BYTES = 1048576;
 const LITEBBS_EXTENSION_PROFILE_PAGE_SIZE = 30;
@@ -379,6 +381,91 @@ const LITEBBS_EXTENSION_SYNC_CALLBACK_MAX_SECONDS = 0.01;
 interface LiteBBSPlugin
 {
     public function boot(PluginContext $context): void;
+}
+
+final class PluginApiCapabilities
+{
+    public const REGISTRARS = [
+        'routes','requests','lifecycle','slots','preloads','events','signals','assets','content','filters',
+        'readSelections','readTransforms','views','database','settings','cache','admin','forms','tasks','metrics',
+        'uploads','notifications','search','userFields','commands','policies','postActions','navigation','postViews',
+        'topicLists','publicProfiles','profiles','notificationTabs','notificationPresenters','avatars','seo',
+        'authentication','services','read','urls',
+    ];
+    public const SERVICES = ['topic-view-counter'];
+}
+
+interface TopicViewCounter
+{
+    public function record(TopicViewRecord $view): ?int;
+}
+
+final class TopicViewRecord
+{
+    public function __construct(public readonly int $topicId, public readonly int $currentViews)
+    {
+        if ($topicId < 1 || $currentViews < 0) throw new \InvalidArgumentException('Invalid topic view record.');
+    }
+}
+
+final class SynchronousTopicViewCounter implements TopicViewCounter
+{
+    public function record(TopicViewRecord $view): ?int
+    {
+        if (!\topic_view_is_new($view->topicId)) return $view->currentViews;
+        try {
+            $updated = \h('UPDATE topics AS t JOIN categories c ON c.id=t.category_id SET t.view_count=LAST_INSERT_ID(t.view_count+1) WHERE t.id=? AND t.status="normal" AND c.is_visible=1', [$view->topicId]);
+        } catch (Throwable $error) {
+            \forget_topic_view_claim($view->topicId);
+            throw $error;
+        }
+        if ($updated->rowCount() !== 1) { \forget_topic_view_claim($view->topicId); return null; }
+        \remember_topic_view($view->topicId);
+        return (int)\db()->lastInsertId();
+    }
+}
+
+final class BufferedTopicViewCounter implements TopicViewCounter
+{
+    public function record(TopicViewRecord $view): ?int { \count_topic_view($view->topicId); return $view->currentViews; }
+}
+
+function topic_view_counter_from_environment(): TopicViewCounter
+{
+    return match (strtolower(trim((string)(getenv('LITEBBS_TOPIC_VIEW_MODE') ?: 'sync')))) {
+        'sync' => new SynchronousTopicViewCounter(),
+        'buffered' => new BufferedTopicViewCounter(),
+        default => throw new RuntimeException('LITEBBS_TOPIC_VIEW_MODE must be sync or buffered.'),
+    };
+}
+
+final class TopicViewController
+{
+    public function __construct(private ?TopicViewCounter $views = null) {}
+    public function __invoke(\LiteBBS\Framework\Request $request, \LiteBBS\Framework\Container $container, array $params): \LiteBBS\Framework\Response
+    {
+        $topicId = (int)($params['topicId'] ?? 0);
+        if ($topicId < 1) return new \LiteBBS\Framework\Response('', 404);
+        $source = (string)($request->server['HTTP_ORIGIN'] ?? $request->server['HTTP_REFERER'] ?? '');
+        $expected = trim((string)(load_config()['url'] ?? ''));
+        if ($expected === '') $expected = install_request_origin();
+        if ($source === '' || $expected === '' || !same_request_origin($source, $expected)) return new \LiteBBS\Framework\Response('', 403);
+        $hasPolicies = extension_candidate_plugins('policies', 'category.view') !== []
+            || extension_candidate_plugins('policies', 'topic.view') !== [];
+        $fields = $hasPolicies
+            ? 't.id,t.category_id,t.user_id,t.title,t.reply_count,t.view_count,t.created_at,t.last_post_at,t.is_pinned,t.is_locked,c.title category'
+            : 't.id,t.category_id,t.view_count';
+        $topic = \h('SELECT '.$fields.' FROM topics t JOIN categories c ON c.id=t.category_id WHERE t.id=? AND t.status="normal" AND c.is_visible=1', [$topicId])->fetch();
+        if (!$topic) return new \LiteBBS\Framework\Response('', 404);
+        if ($hasPolicies) {
+            $viewer = current_user();
+            if (!extension_permits('category.view', ['actor'=>$viewer,'category'=>['id'=>(int)$topic['category_id'],'title'=>(string)$topic['category']]]) || !extension_permits('topic.view', ['actor'=>$viewer,'topic'=>$topic])) return new \LiteBBS\Framework\Response('', 404);
+        }
+        $counter = $this->views ?? $container->get(TopicViewCounter::class);
+        if (!$counter instanceof TopicViewCounter) throw new RuntimeException('Topic view counter service is invalid.');
+        $views = $counter->record(new TopicViewRecord($topicId, (int)$topic['view_count']));
+        return $views === null ? new \LiteBBS\Framework\Response('', 404) : (new \LiteBBS\Framework\Response())->json(['views'=>$views])->header('Cache-Control','no-store');
+    }
 }
 
 final class PluginBootRegistrar
@@ -435,6 +522,7 @@ final class PluginContext
     public function avatars(): PluginAvatarRegistrar { $this->requirePermission('views'); return new PluginAvatarRegistrar($this->id, $this->registry); }
     public function seo(): PluginSeoRegistrar { $this->requirePermission('views'); return new PluginSeoRegistrar($this->id, $this->registry); }
     public function authentication(): PluginAuthenticationRegistrar { $this->requirePermission('security'); return new PluginAuthenticationRegistrar($this->id, $this->registry); }
+    public function services(): PluginServiceRegistrar { $this->requirePermission('services'); return new PluginServiceRegistrar($this->id, $this->registry); }
     public function read(): CoreReadRepository { return new CoreReadRepository(); }
     public function urls(): PluginUrlGenerator { return new PluginUrlGenerator($this->id); }
     public function config(): array { return $this->registry['plugins'][$this->id]['config'] ?? []; }
@@ -442,6 +530,21 @@ final class PluginContext
     private function requirePermission(string $permission): void
     {
         if (!in_array($permission, $this->permissions, true)) throw new RuntimeException('Plugin '.$this->id.' must declare the '.$permission.' permission.');
+    }
+}
+
+final class PluginServiceRegistrar
+{
+    private array $registry;
+    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    public function replace(string $service, callable $factory, int $priority = 0): void { $this->add($service, 'replace', $factory, $priority); }
+    public function decorate(string $service, callable $decorator, int $priority = 0): void { $this->add($service, 'decorate', $decorator, $priority); }
+    private function add(string $service, string $mode, callable $factory, int $priority): void
+    {
+        extension_service_contract($service);
+        extension_validate_priority($priority);
+        foreach ($this->registry['services'][$service] ?? [] as $entry) if ($entry['plugin'] === $this->id && $entry['mode'] === $mode) throw new LogicException('Duplicate plugin service registration.');
+        $this->registry['services'][$service][] = ['plugin'=>$this->id,'mode'=>$mode,'factory'=>$factory,'priority'=>$priority];
     }
 }
 
@@ -566,7 +669,7 @@ function extension_dynamic_read_page(string $surface): bool
         || extension_candidate_plugins('filter', 'view.document') !== [];
 }
 
-/** Slot output can be request-specific, so it must never enter a public page cache. */
+/** Undeclared slot output can be request-specific, so it must not enter a public page cache. */
 function extension_has_active_slots(string $surface): bool
 {
     $slots = match ($surface) {
@@ -578,7 +681,10 @@ function extension_has_active_slots(string $surface): bool
     // Layout slots can render on every public read page.
     $slots = array_merge($slots, ['head.assets', 'navigation.primary', 'page.content.before', 'page.content.after', 'page.main.before', 'page.main.after', 'page.header.after', 'page.footer.before', 'footer.before', 'body.end', 'sidebar.sections']);
     foreach ($slots as $slot) {
-        if (extension_candidate_plugins('slot', $slot) !== []) return true;
+        foreach (extension_candidate_plugins('slot', $slot) as $record) {
+            $manifest = extension_plugin_manifest((string)($record['name'] ?? ''));
+            if (!is_array($manifest) || !in_array($slot, extension_manifest_anonymous_cache_slots($manifest), true)) return true;
+        }
     }
     return false;
 }
@@ -1135,6 +1241,16 @@ function extension_notification_presentation(array $notification, array $recipie
     return $result;
 }
 
+function extension_create_notification(int $recipientId, int $actorId, string $kind, ?int $topicId = null, ?int $postId = null): int
+{
+    if ($recipientId < 1 || $actorId < 1 || !preg_match('/^[a-z][a-z0-9._-]{1,95}$/', $kind)) throw new InvalidArgumentException('Invalid notification.');
+    h('INSERT INTO notifications(user_id,actor_id,topic_id,post_id,kind,created_at) VALUES(?,?,?,?,?,UTC_TIMESTAMP(6))', [$recipientId, $actorId, $topicId, $postId, $kind]);
+    $notificationId = (int)db()->lastInsertId();
+    if ($notificationId < 1) throw new RuntimeException('Notification could not be created.');
+    extension_enqueue_async_event('notification.created', ['notification_id'=>$notificationId,'recipient_id'=>$recipientId,'actor_id'=>$actorId,'kind'=>$kind,'topic_id'=>$topicId ?? 0,'post_id'=>$postId ?? 0]);
+    return $notificationId;
+}
+
 function extension_notification_tabs(): array
 {
     static $cached = null;
@@ -1348,7 +1464,7 @@ function extension_manifest_permissions(array $manifest): array
     $permissions = $manifest['permissions'] ?? null;
     if (!is_array($permissions) || count($permissions) > 16) throw new RuntimeException('Plugin permissions must be a valid array.');
     foreach ($permissions as $permission) {
-        if (!is_string($permission) || !in_array($permission, ['database', 'storage', 'routes', 'views', 'assets', 'security'], true)) {
+        if (!is_string($permission) || !in_array($permission, ['database', 'storage', 'routes', 'views', 'assets', 'security', 'services'], true)) {
             throw new RuntimeException('Plugin permissions contain an invalid value.');
         }
     }
@@ -1421,6 +1537,25 @@ function extension_manifest_named_capabilities(array $manifest, string $field, a
     $items = $manifest[$field] ?? [];
     if (!is_array($items) || array_diff($items, $allowed) || count($items) !== count(array_unique($items))) throw new RuntimeException('Plugin '.$field.' declaration is invalid.');
     return array_values($items);
+}
+
+function extension_service_contract(string $service): string
+{
+    return match ($service) {
+        'topic-view-counter' => TopicViewCounter::class,
+        default => throw new InvalidArgumentException('Unknown plugin service: '.$service),
+    };
+}
+
+function extension_manifest_services(array $manifest): array
+{
+    $services = $manifest['services'] ?? [];
+    if (!is_array($services) || !array_is_list($services) || count($services) > 32 || count($services) !== count(array_unique($services))) throw new RuntimeException('Plugin services declaration is invalid.');
+    foreach ($services as $service) {
+        if (!is_string($service)) throw new RuntimeException('Plugin services declaration is invalid.');
+        extension_service_contract($service);
+    }
+    return $services;
 }
 
 function extension_manifest_extension_flags(array $manifest): array
@@ -1767,7 +1902,7 @@ function &extension_registry(): array
 {
     static $registry;
     $registry ??= array_fill_keys(array_values(extension_manifest_hook_keys()), []) + [
-        'plugins'=>[], 'routes'=>[], 'signals'=>[], 'assets'=>[], 'commands'=>[], 'policies'=>[],
+        'plugins'=>[], 'routes'=>[], 'signals'=>[], 'assets'=>[], 'commands'=>[], 'policies'=>[], 'services'=>[],
         'post_actions'=>[], 'post_action_providers'=>[], 'post_views'=>[], 'topic_title_suffixes'=>[],
         'topic_list_columns'=>[], 'profile_tabs'=>[], 'public_profile_tabs'=>[], 'notification_tabs'=>[],
         'notification_presenters'=>[], 'avatar_providers'=>[], 'seo_providers'=>[], 'authentication_providers'=>[], 'navigation_links'=>[], 'admin_pages'=>[], 'tasks'=>[], 'search'=>[], 'user_fields'=>[],
@@ -1796,6 +1931,7 @@ function extension_manifest_hooks(array $manifest, string $kind): array
     if ($kind === 'signals') return extension_manifest_signals($manifest, (string)($manifest['id'] ?? ''))['subscribes'];
     if ($kind === 'commands') return extension_manifest_named_capabilities($manifest, 'commands', ['topic.create', 'reply.create', 'topic.update', 'post.update', 'post.delete', 'user.profile.update']);
     if ($kind === 'policies') return extension_manifest_named_capabilities($manifest, 'policies', ['category.view', 'topic.view', 'attachment.download', 'topic.create', 'topic.reply', 'topic.edit', 'post.edit', 'topic.delete', 'post.delete', 'profile.view', 'user.username_reserved', 'user.can_speak']);
+    if ($kind === 'services') return extension_manifest_services($manifest);
     if (in_array($kind, ['post_actions', 'post_views', 'topic_lists', 'profile_tabs', 'public_profile_tabs', 'notification_tabs', 'notification_presenters', 'avatar_providers', 'seo_providers', 'authentication_providers', 'navigation_links', 'search', 'tasks'], true)) return !empty(extension_manifest_extension_flags($manifest)[$kind]) ? [$kind === 'tasks' ? 'registered' : $kind] : [];
     $key = extension_manifest_hook_keys()[$kind] ?? throw new InvalidArgumentException('Invalid plugin hook kind.');
     $declarations = $manifest['hooks'] ?? [];
@@ -1808,6 +1944,23 @@ function extension_manifest_hooks(array $manifest, string $kind): array
     }
     if (count($hooks) !== count(array_unique($hooks))) throw new RuntimeException('Duplicate plugin '.$key.' declaration.');
     return $hooks;
+}
+
+/** Slots explicitly safe to include in an anonymous public-page cache. */
+function extension_manifest_anonymous_cache_slots(array $manifest): array
+{
+    $slots = $manifest['anonymous_cache_slots'] ?? [];
+    if (!is_array($slots) || !array_is_list($slots) || count($slots) > 64) {
+        throw new RuntimeException('Plugin anonymous_cache_slots declaration must be a list.');
+    }
+    $declared = extension_manifest_hooks($manifest, 'slot');
+    foreach ($slots as $slot) {
+        if (!is_string($slot) || !in_array($slot, $declared, true)) {
+            throw new RuntimeException('Anonymous cache slot must also be declared as a plugin slot.');
+        }
+    }
+    if (count($slots) !== count(array_unique($slots))) throw new RuntimeException('Duplicate anonymous cache slot declaration.');
+    return $slots;
 }
 
 function extension_manifest_assets(array $manifest): ?array
@@ -1889,14 +2042,30 @@ function extension_plugin_manifest(string $id): ?array
 {
     static $cache = [];
     if (!preg_match('/\A[a-z][a-z0-9_-]{1,31}\z/', $id)) return null;
+    $generation = cache_version('plugins');
+    $runtimeManifest = null;
+    if (\LiteBBS\Framework\RuntimeCache::get('plugin-manifest:'.$generation.':'.$id, $runtimeManifest) && is_array($runtimeManifest)) {
+        $cache[$id] = ['signature'=>'runtime', 'manifest'=>$runtimeManifest];
+        return $runtimeManifest;
+    }
     $directory = dirname(__DIR__).'/plugins/'.$id;
     $file = is_link($directory) ? null : extension_secure_runtime_file($directory, 'plugin.json');
     if ($file === null) return null;
-    $signature = (string)@filemtime($file).':'.(string)@filesize($file);
+    $signature = (string)@filemtime($file).':'.(string)@filectime($file).':'.(string)@filesize($file);
     if (($cache[$id]['signature'] ?? null) === $signature) return $cache[$id]['manifest'];
     try {
+        $shared = read_cache('plugin-manifest:v1:'.$id.':'.hash('sha256', $signature), 3600);
+        if (isset($shared[0]) && is_array($shared[0])) {
+            $cache[$id] = ['signature'=>$signature, 'manifest'=>$shared[0]];
+            \LiteBBS\Framework\RuntimeCache::put('plugin-manifest:'.$generation.':'.$id, $shared[0], 5);
+            return $cache[$id]['manifest'];
+        }
         $manifest = json_decode((string)file_get_contents($file), true, 32, JSON_THROW_ON_ERROR);
         $cache[$id] = ['signature'=>$signature, 'manifest'=>is_array($manifest) ? $manifest : null];
+        if (is_array($manifest)) {
+            write_cache('plugin-manifest:v1:'.$id.':'.hash('sha256', $signature), [$manifest], 3600);
+            \LiteBBS\Framework\RuntimeCache::put('plugin-manifest:'.$generation.':'.$id, $manifest, 5);
+        }
         return $cache[$id]['manifest'];
     } catch (Throwable $error) {
         error_log('extension manifest '.$id.' failed: '.$error->getMessage());
@@ -2040,6 +2209,34 @@ function extension_plugin_asset_response(string $plugin, string $asset): \LiteBB
     return extension_asset_http_response($type, asset_version($file), static fn() => file_get_contents($file));
 }
 
+function extension_resolve_service(string $service, callable $defaultFactory, \LiteBBS\Framework\Container $container): object
+{
+    $contract = extension_service_contract($service);
+    extension_runtime_load(null, 'services', $service);
+    $entries = extension_registry()['services'][$service] ?? [];
+    if (count($entries) > 1) usort($entries, static fn(array $a,array $b):int => ($b['priority'] <=> $a['priority']) ?: ($a['plugin'] <=> $b['plugin']));
+    $replacements = array_values(array_filter($entries, static fn(array $entry):bool => $entry['mode'] === 'replace'));
+    if (count($replacements) > 1) throw new RuntimeException('Multiple plugins replace service '.$service.': '.implode(', ', array_column($replacements, 'plugin')));
+    $instance = $replacements ? ($replacements[0]['factory'])($container) : $defaultFactory($container);
+    if (!$instance instanceof $contract) throw new RuntimeException('Service '.$service.' must implement '.$contract.'.');
+    foreach (array_reverse(array_values(array_filter($entries, static fn(array $entry):bool => $entry['mode'] === 'decorate'))) as $entry) {
+        $instance = ($entry['factory'])($instance, $container);
+        if (!$instance instanceof $contract) throw new RuntimeException('Service decorator '.$entry['plugin'].' must return '.$contract.'.');
+    }
+    return $instance;
+}
+
+function extension_bind_core_services(\LiteBBS\Framework\Container $container): void
+{
+    $bindings = [
+        TopicViewCounter::class => ['topic-view-counter', static fn(): TopicViewCounter => topic_view_counter_from_environment()],
+    ];
+    foreach ($bindings as $contract=>[$service, $defaultFactory]) {
+        if ($container->has($contract)) continue;
+        $container->set($contract, static fn(\LiteBBS\Framework\Container $container): object => extension_resolve_service($service, $defaultFactory, $container));
+    }
+}
+
 function extension_asset_http_response(string $type, string $version, callable $read, string $unversionedCache = 'public, max-age=3600'): \LiteBBS\Framework\Response
 {
     $etag = '"'.$version.'"';
@@ -2117,6 +2314,7 @@ function extension_runtime_load(?string $onlyPlugin = null, ?string $hookKind = 
             $declaredSignals = extension_manifest_signals($manifest, $id);
             $declaredCommands = extension_manifest_named_capabilities($manifest, 'commands', ['topic.create', 'reply.create', 'topic.update', 'post.update', 'post.delete', 'user.profile.update']);
             $declaredPolicies = extension_manifest_named_capabilities($manifest, 'policies', ['category.view', 'topic.view', 'attachment.download', 'topic.create', 'topic.reply', 'topic.edit', 'post.edit', 'topic.delete', 'post.delete', 'profile.view', 'user.username_reserved', 'user.can_speak']);
+            $declaredServices = extension_manifest_services($manifest);
             $declaredExtensions = extension_manifest_extension_flags($manifest);
             require_once $entryFile;
             $plugin = new $class();
@@ -2138,6 +2336,7 @@ function extension_runtime_load(?string $onlyPlugin = null, ?string $hookKind = 
             if (array_diff($registeredSignals, $declaredSignals['subscribes']) || array_diff($declaredSignals['subscribes'], $registeredSignals)) throw new RuntimeException('Plugin signal registrations must exactly match its manifest declaration.');
             if (array_diff(array_keys($temporary['commands']), $declaredCommands) || array_diff($declaredCommands, array_keys($temporary['commands']))) throw new RuntimeException('Plugin command registrations must exactly match its manifest declaration.');
             if (array_diff(array_keys($temporary['policies']), $declaredPolicies) || array_diff($declaredPolicies, array_keys($temporary['policies']))) throw new RuntimeException('Plugin policy registrations must exactly match its manifest declaration.');
+            if (array_diff(array_keys($temporary['services']), $declaredServices) || array_diff($declaredServices, array_keys($temporary['services']))) throw new RuntimeException('Plugin service registrations must exactly match its manifest declaration.');
             foreach (['post_actions', 'post_views', 'topic_lists', 'profile_tabs', 'public_profile_tabs', 'notification_tabs', 'notification_presenters', 'avatar_providers', 'seo_providers', 'authentication_providers', 'navigation_links', 'search', 'tasks'] as $extension) {
                 $registered = $extension === 'post_actions' ? !empty($temporary['post_actions']) || !empty($temporary['post_action_providers']) : ($extension === 'topic_lists' ? !empty($temporary['topic_title_suffixes']) || !empty($temporary['topic_list_columns']) : !empty($temporary[$extension]));
                 if ((bool)$declaredExtensions[$extension] !== $registered) throw new RuntimeException('Plugin '.$extension.' registrations must match its manifest declaration.');
@@ -2150,7 +2349,7 @@ function extension_runtime_load(?string $onlyPlugin = null, ?string $hookKind = 
             }
             foreach ($temporary as $key => $registrations) {
                 if ($key === 'plugins' || !$registrations) continue;
-                if (isset($declaredHooks[$key]) || in_array($key, ['signals','commands','policies'], true)) foreach ($registrations as $slot => $entries) $registry[$key][$slot] = array_merge($registry[$key][$slot] ?? [], $entries);
+                if (isset($declaredHooks[$key]) || in_array($key, ['signals','commands','policies','services'], true)) foreach ($registrations as $slot => $entries) $registry[$key][$slot] = array_merge($registry[$key][$slot] ?? [], $entries);
                 elseif ($key === 'navigation_links') foreach ($temporary[$key] as $surface => $entries) $registry[$key][$surface] = array_merge($registry[$key][$surface] ?? [], $entries);
                 else $registry[$key] = array_merge($registry[$key], $registrations);
             }
@@ -2479,6 +2678,18 @@ function extension_enqueue_async_event(string $event, array $payload, int $delay
     enqueue_outbox_event($event, $payload, max(0, min(86400, $delaySeconds)));
 }
 
+function extension_enqueue_async_events(string $event, array $payloads, int $delaySeconds = 0): void
+{
+    if (!$payloads) return;
+    foreach ($payloads as $payload) {
+        if (!is_array($payload)) throw new InvalidArgumentException('Async plugin event payload must be an array.');
+        extension_validate_async_event_payload($event, $payload);
+        if (!extension_config_value_valid($payload)) throw new InvalidArgumentException('Async plugin event payload must be JSON-compatible.');
+    }
+    if (!extension_has_listeners('event', $event)) return;
+    enqueue_outbox_events($event, $payloads, max(0, min(86400, $delaySeconds)));
+}
+
 function extension_has_listeners(string $kind, string $hook): bool
 {
     static $known = [];
@@ -2764,16 +2975,28 @@ function plugin_apply_migrations(PDO $pdo,string $id,string $pluginDirectory,arr
                 if(!is_string($normalized)||str_contains($normalized,';')||preg_match('~/\*|--|#~',$normalized)||preg_match('/\b(?:DROP|RENAME|TRUNCATE|GRANT|REVOKE|LOAD DATA|INTO OUTFILE|INTO DUMPFILE)\b/i',$normalized))throw new RuntimeException('Plugin migration contains an unsafe SQL statement: '.$migrationId);
                 $ownedTable = '(?:'.preg_quote($prefix,'/').'[a-z][a-z0-9_]*)';
                 $isCreateTable = preg_match('/^CREATE TABLE\s+(?:IF NOT EXISTS\s+)?`?('.$ownedTable.')`?\s*\(/i',$normalized,$target) === 1;
-                $isAddColumn = preg_match('/^ALTER TABLE\s+`?('.$ownedTable.')`?\s+ADD(?: COLUMN)?\s+`?[a-z][a-z0-9_]{0,63}`?\s+/i',$normalized,$target) === 1;
+                $isAddColumn = preg_match('/^ALTER TABLE\s+`?('.$ownedTable.')`?\s+ADD(?: COLUMN)?\s+`?(?!INDEX\b|KEY\b|PRIMARY\b|UNIQUE\b|FULLTEXT\b|CONSTRAINT\b|FOREIGN\b|CHECK\b)[a-z][a-z0-9_]{0,63}`?\s+/i',$normalized,$target) === 1;
                 $isCreateIndex = preg_match('/^CREATE (?:UNIQUE )?INDEX\s+`?[a-z][a-z0-9_]{0,63}`?\s+ON\s+`?('.$ownedTable.')`?\s*\(/i',$normalized,$target) === 1;
                 if (!$isCreateTable && !$isAddColumn && !$isCreateIndex) throw new RuntimeException('Plugin migration may only create a table, add a column, or create an index on a plugin-owned table: '.$migrationId);
                 if (!in_array($target[1], $tables, true)) throw new RuntimeException('Migration changes an undeclared table: '.$migrationId);
                 preg_match_all('/\bREFERENCES\s+`?([a-zA-Z0-9_]+)`?/i',$normalized,$references);
                 foreach($references[1]??[] as $identifier)if(!str_starts_with(strtolower($identifier),$prefix))throw new RuntimeException('Migration references an out-of-scope table: '.$migrationId);
                 $executable = $isCreateTable ? preg_replace('/^\s*CREATE\s+TABLE\s+(?!IF\s+NOT\s+EXISTS\b)/i','CREATE TABLE IF NOT EXISTS ',$sql,1) : $sql;
-                $executableStatements[] = is_string($executable) ? $executable : $sql;
+                $object = null;
+                if ($isAddColumn && preg_match('/^ALTER TABLE\s+`?'.$ownedTable.'`?\s+ADD(?: COLUMN)?\s+`?((?!INDEX\b|KEY\b|PRIMARY\b|UNIQUE\b|FULLTEXT\b|CONSTRAINT\b|FOREIGN\b|CHECK\b)[a-z][a-z0-9_]{0,63})`?\s+/i', $normalized, $objectMatch)) $object = $objectMatch[1];
+                if ($isCreateIndex && preg_match('/^CREATE (?:UNIQUE )?INDEX\s+`?([a-z][a-z0-9_]{0,63})`?\s+ON\s+/i', $normalized, $objectMatch)) $object = $objectMatch[1];
+                $executableStatements[] = ['sql'=>is_string($executable) ? $executable : $sql, 'table'=>$target[1], 'object'=>$object, 'type'=>$isAddColumn ? 'column' : ($isCreateIndex ? 'index' : 'table')];
             }
-            foreach ($executableStatements as $sql) $pdo->exec($sql);
+            $objectExists = $pdo->prepare('SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name=? AND column_name=? UNION ALL SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name=? AND index_name=? LIMIT 1');
+            foreach ($executableStatements as $statement) {
+                if ($statement['type'] !== 'table') {
+                    $column = $statement['type'] === 'column' ? $statement['object'] : '__none__';
+                    $index = $statement['type'] === 'index' ? $statement['object'] : '__none__';
+                    $objectExists->execute([$statement['table'],$column,$statement['table'],$index]);
+                    if ($objectExists->fetchColumn()) continue;
+                }
+                $pdo->exec($statement['sql']);
+            }
             $insert=$pdo->prepare('INSERT INTO plugin_migrations(plugin_name,migration_id,checksum,applied_at) VALUES(?,?,?,UTC_TIMESTAMP(6))');$insert->execute([$id,$migrationId,$checksum]);
             $applied[]=$migrationId;if($logger)$logger($migrationId);
         }

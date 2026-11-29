@@ -12,6 +12,8 @@ RedirectMatch 404 ^/share-packages/
 RewriteRule ^admin/?$ index.php [L]
 RewriteRule ^install/?$ install.php [L]
 RewriteRule ^install\.php$ - [L]
+RewriteRule ^litebbs-performance-check\.php$ - [L]
+RewriteRule ^litebbs-performance-probe\.txt$ - [L]
 <Files "install.php">
  CGIPassAuth On
 </Files>
@@ -24,7 +26,7 @@ RewriteRule ^assets/index\.svg$ - [L]
 </IfModule>
 RewriteRule ^templates/[a-z][a-z0-9_-]{1,31}/assets/[A-Za-z0-9][A-Za-z0-9._-]*\.(?:png|jpe?g|gif|webp|svg)$ - [NC,L]
 RewriteRule ^templates/ - [R=404,L]
-<FilesMatch "^(?!(?:index|install)\.php$).+\.php$">
+<FilesMatch "^(?!(?:index|install|litebbs-performance-check)\.php$).+\.php$">
  Require all denied
 </FilesMatch>
 RewriteRule ^ index.php [L]

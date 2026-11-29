@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 if (PHP_SAPI !== 'cli') { http_response_code(403); exit("CLI only\n"); }
-if (version_compare(PHP_VERSION, '8.0.0', '<')) exit("PHP 8+ is required.\n");
+if (version_compare(PHP_VERSION, '8.1.0', '<')) exit("PHP 8.1+ is required.\n");
 require dirname(__DIR__).'/app/kernel.php';
 if (!is_file(config_file())) exit("Database configuration is missing.\n");
 $serverVersion=(string)db()->getAttribute(PDO::ATTR_SERVER_VERSION);

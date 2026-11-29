@@ -1,8 +1,17 @@
 <?php
 declare(strict_types=1);
 
-$requestStartedAt = microtime(true);
-$requestTimings = [];
+/**
+ * APPLICATION ENTRY-POINT BOUNDARY FOR AI AND DEVELOPERS:
+ * - Do not modify this file to add plugin or theme extension APIs.
+ * - Add or change plugin extension APIs only in app/plugin.php.
+ * - Add or change theme extension APIs only in app/template.php.
+ * - Keep this file limited to bootstrap, fixed framework wiring, and dispatch;
+ *   extensions must use the declared plugin and theme APIs instead.
+ */
+
+define('LITEBBS_REQUEST_STARTED_AT', (float)($_SERVER['REQUEST_TIME_FLOAT'] ?? microtime(true)));
+if (PHP_VERSION_ID < 80100) { http_response_code(500); exit('LiteBBS requires PHP 8.1 or newer.'); }
 require __DIR__.'/app/kernel.php';
 
 if (!extension_loaded('mbstring')) { http_response_code(500); exit('LiteBBS requires the mbstring extension.'); }
@@ -25,6 +34,7 @@ if (in_array($method, ['GET','HEAD'], true) && preg_match('~^/(?:t/\d+(?:-[^/]+)
 
 define('LITEBBS_FRAMEWORK_DISPATCH',true);
 $kernel = new \LiteBBS\Framework\Kernel();
+extension_bind_core_services($kernel->container);
 $kernel->middleware(new \LiteBBS\Application\RequestObservabilityMiddleware());
 $kernel->middleware(new \LiteBBS\Application\PluginRequestMiddleware());
 $kernel->middleware(new \LiteBBS\Application\AdminAuthorizationMiddleware());
@@ -37,8 +47,7 @@ $kernel->router->add('GET', '~^/plugin-assets/(?P<plugin>[a-z][a-z0-9_-]{1,31})/
 $kernel->router->add('GET', '~^/plugin-assets/_common/assets\.(?P<type>css|js)$~D', static function (\LiteBBS\Framework\Request $request, \LiteBBS\Framework\Container $container, array $params): \LiteBBS\Framework\Response {
     return ExtensionAssetBundle::forType($params['type'])->response();
 });
-$kernel->router->add('GET', '~^/topic-views$~', [new \LiteBBS\Application\TopicViewController(), 'list']);
-$kernel->router->add('POST', '~^/topic-views/(?P<topicId>[1-9][0-9]*)$~', new \LiteBBS\Application\TopicViewController());
+$kernel->router->add('POST', '~^/topic-views/(?P<topicId>[1-9][0-9]*)$~', new TopicViewController());
 $kernel->router->add('POST', '~^/t/(?P<topicId>[0-9]+)/reply$~', static function (\LiteBBS\Framework\Request $request, \LiteBBS\Framework\Container $container, array $params): ?\LiteBBS\Framework\Response {
     try { handle_topic_reply($request, (int)$params['topicId']); }
     catch (\LiteBBS\Framework\ResponseHalt $halt) { return $halt->response; }
@@ -113,8 +122,12 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
         fail(400, '分页游标无效');
     }
     $versions=cache_versions(['topics','categories','home-feed','extension-read-pages','plugins','theme-settings:'.$theme]);
-    $anonymous=empty($request->cookies[session_name()]);
-    $cachePage = $anonymous && theme_effective_package($theme) !== null && !extension_dynamic_read_page('home');
+    $hasSessionCookie = !empty($request->cookies[session_name()]);
+    $viewer = $hasSessionCookie ? current_user() : null;
+    $anonymous = $viewer === null;
+    $themeAvailable = theme_effective_package($theme) !== null;
+    $dynamicPage = extension_dynamic_read_page('home');
+    $cachePage = $anonymous && $themeAvailable && !$dynamicPage;
     $shellVersion=hash('sha256',implode("\0",[
         (string)($config['site']??''),
         (string)($config['url']??''),
@@ -124,11 +137,21 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
         theme_asset_signature($theme),
     ]));
     $pageCacheKey='home-page:v9:'.$pageSize.':'.hash('sha256',$cursor).':'.$shellVersion.':'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['home-feed'].':'.(int)$versions['extension-read-pages'].':'.(int)$versions['plugins'].':'.(int)$versions['theme-settings:'.$theme];
+    if ($cachePage) {
+        header('Cache-Control: public, max-age=30, s-maxage=120');
+        header('Vary: Cookie');
+        header('X-LiteBBS-Page-Cache: MISS');
+    } else {
+        $bypassReason = !$anonymous || $hasSessionCookie
+            ? 'session'
+            : (!$themeAvailable ? 'theme' : ($dynamicPage ? 'extension' : 'request'));
+        header('X-LiteBBS-Page-Cache: BYPASS; reason='.$bypassReason);
+    }
     if($cachePage&&($cachedPage=page_cache_read($pageCacheKey,120))!==null){
+        header('X-LiteBBS-Page-Cache: HIT');
         return new \LiteBBS\Framework\Response((string)($cachedPage[0]??''));
     }
     $key='home:v7:'.$pageSize.':'.hash('sha256',$cursor).':'.(int)$versions['home-feed'].':'.(int)$versions['categories'].':'.(int)$versions['extension-read-pages'];
-    $viewer = $anonymous ? null : current_user();
     $readContext = new ReadSelection('home', $pageSize + 1, null, $cursorData, isset($viewer['id']) ? (int)$viewer['id'] : null);
     $selection = $numberedPage > 1 ? null : extension_select_ids($readContext);
     $loadRows = static fn(): array => read_feed_rows($cursorData, $pageSize, null, $selection, $viewer);
@@ -138,6 +161,9 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
     if ($hasMore) {
         array_pop($rows);
         $nextCursor = \LiteBBS\Application\FeedCursor::fromTopic(end($rows), ($cursorData['n'] ?? 1) + 1);
+        if ($selection === null && extension_candidate_plugins('policies', 'category.view') === []) {
+            \LiteBBS\Application\NumericPageCursor::rememberFeed($numberedPage + 1, $pageSize, $nextCursor);
+        }
     }
     $rows = extension_transform_rows($readContext, $rows);
     $nextUrl = $nextCursor === '' ? '' : '/forum-'.($numberedPage + 1);
@@ -169,18 +195,8 @@ register_application_routes($kernel->router);
 // Load only the extension that owns the requested public route. Plugin
 // management is dispatched inside the shared /admin/plugins controller.
 if (($publicPlugin = extension_public_route_plugin($path)) !== null) extension_runtime_register_routes($kernel->router, $publicPlugin);
-$dispatchStartedAt = microtime(true);
-$frameworkResponse = $kernel->handle($request);
-$requestTimings['dispatch'] = round((microtime(true) - $dispatchStartedAt) * 1000, 1);
+$frameworkResponse = $kernel->handle($request, static fn(): \LiteBBS\Framework\Response => litebbs_not_found_response());
 if ($frameworkResponse instanceof \LiteBBS\Framework\Response) {
-    $requestTimings['total'] = round((microtime(true) - $requestStartedAt) * 1000, 1);
-    $requestState =& request_cache_state();
-    if (isset($requestState['@db-connect-ms'])) $requestTimings['db'] = round((float)$requestState['@db-connect-ms'], 1);
-    if (isset($requestState['@sql-ms'])) $requestTimings['sql'] = round((float)$requestState['@sql-ms'], 1);
-    if (isset($requestState['@sql-count'])) $requestTimings['queries'] = (float)$requestState['@sql-count'];
-    if (isset($requestState['@cache-wait-ms'])) $requestTimings['cache_wait'] = round((float)$requestState['@cache-wait-ms'], 1);
-    if (!headers_sent() && getenv('LITEBBS_DEBUG_TIMING') === '1') header('Server-Timing: '.implode(', ', array_map(static fn(string $name, float $duration): string => $name.';dur='.$duration, array_keys($requestTimings), $requestTimings)));
     $frameworkResponse->send(); exit;
 }
-litebbs_not_found_response()->send();
 exit;

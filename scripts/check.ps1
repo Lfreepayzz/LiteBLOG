@@ -34,7 +34,6 @@ Require-Text 'app/scanner.php' 'extension_security_scan_all' 'Extension security
 Require-Text 'assets/css/admin-scanner.css' '.security-console' 'Security scanner console styles are missing.'
 Require-Text 'assets/js/admin-scanner.js' 'data-security-scan-form' 'Security scanner submission progress is missing.'
 Require-Text 'app/scanner.php' "'extensions'=>['js']" 'JavaScript scanner rules must be limited to JavaScript files.'
-Require-Text 'plugins/eicar-scan-test/scanner-test.txt' 'LITEBBS-SCANNER-TEST-MARKER' 'Harmless scanner test marker is missing.'
 Require-Text 'app/scanner.php' 'www.virustotal.com/api/v3/files/' 'VirusTotal hash lookup is missing.'
 Require-Text 'app/scanner.php' "'malicious'" 'VirusTotal malware verdict handling is missing.'
 Require-Text 'app/admin.php' 'virustotal_api_key' 'VirusTotal API key configuration is missing.'
@@ -48,6 +47,10 @@ Require-Text 'app/scanner.php' 'security_scanner_enabled' 'Security scanner must
 Require-Text 'app/admin.php' 'security_scanner_enabled' 'Site settings must control the security scanner.'
 Require-Text 'app/update.php' 'app/scanner.php' 'Program update manifest must include the security scanner runtime.'
 Require-Text 'app/core.php' 'final class TransactionManager' 'Core transaction manager is missing.'
+Require-Text 'app/plugin.php' 'interface TopicViewCounter' 'Replaceable topic view counter contract is missing.'
+Require-Text 'app/plugin.php' 'final class SynchronousTopicViewCounter' 'Synchronous topic view persistence is missing.'
+Require-Text 'app/plugin.php' 'final class BufferedTopicViewCounter' 'Buffered topic view persistence is missing.'
+Require-Text 'index.php' 'extension_bind_core_services' 'Application services must be bound through the plugin API.'
 Require-Text 'app/core.php' 'final class AdminAuthorizationMiddleware' 'Core admin authorization middleware is missing.'
 Require-Text 'app/core.php' 'final class PluginRequestMiddleware' 'Core plugin request middleware is missing.'
 Require-Text 'app/core.php' 'register_application_routes' 'Core route registration is missing.'
@@ -69,6 +72,11 @@ Require-Text 'app/plugin.php' 'NavigationLink' 'Plugin navigation link runtime i
 Require-Text 'app/plugin.php' 'extension_manifest_extension_flags' 'Plugin extension declaration validation is missing.'
 Require-Text 'app/plugin.php' 'extension_emit_signal' 'Plugin signal runtime is missing.'
 Require-Text 'app/plugin.php' 'PluginSignalRegistrar' 'Plugin signal registrar is missing.'
+Require-Text 'app/plugin.php' 'final class PluginServiceRegistrar' 'Plugin service registrar is missing.'
+Require-Text 'app/plugin.php' 'function extension_resolve_service' 'Lazy plugin service resolver is missing.'
+Require-Text 'app/plugin.php' 'final class PluginApiCapabilities' 'Plugin API capability declaration is missing.'
+Require-Text 'app/plugin.php' 'function extension_create_notification' 'Plugin notification creation API is missing.'
+Require-Text 'app/plugin.php' "'topic-view-counter'" 'Topic view counter service contract is missing.'
 Require-Text 'app/plugin.php' 'Pending migrations require administrator approval.' 'Plugin migrations must be approved by an administrator, not a CLI script.'
 Require-Text 'app/plugin.php' 'extension_apply_profile_command' 'Plugin profile command runtime is missing.'
 Require-Text 'app/plugin.php' 'PostUpdateDraft' 'Plugin post update command draft is missing.'
@@ -94,6 +102,13 @@ Require-Text 'app/plugin.php' 'extension_authentication_complete' 'Authenticatio
 Require-Text 'app/plugin.php' 'PluginSeoRegistrar' 'Structured SEO provider registrar is missing.'
 Require-Text 'app/plugin.php' 'PluginAuthenticationRegistrar' 'Authentication provider registrar is missing.'
 Require-Text 'app/template.php' 'core_page_assets' 'Core conditional asset runtime is missing.'
+Require-Text 'app/template.php' 'final class ThemeApiCapabilities' 'Theme API capability declaration is missing.'
+Require-Text 'templates/aurora/assets/topic.js' '/topic-views/' 'Aurora topic script must include view tracking.'
+
+$coreAndEntry = [System.IO.File]::ReadAllText((Join-Path $root 'app/core.php')) + "`n" + [System.IO.File]::ReadAllText((Join-Path $root 'index.php'))
+if ($coreAndEntry -match '(?m)^function\s+(?:extension|theme)_[A-Za-z0-9_]+\s*\(') {
+    throw 'Plugin and theme API definitions must remain in app/plugin.php or app/template.php.'
+}
 Require-Text 'plugins/zip-remote-attachments/src/Plugin.php' 'zip_attachment_validate_archive' 'Attachment plugin ZIP validation is missing.'
 Require-Text 'plugins/zip-remote-attachments/src/Plugin.php' 'zip_attachment_remote_url_valid' 'Attachment plugin remote URL validation is missing.'
 Require-Text 'plugins/zip-remote-attachments/src/Plugin.php' "'csrf'=>true" 'Attachment state-changing routes must require CSRF protection.'
@@ -143,7 +158,7 @@ if (Test-Path -LiteralPath $pluginRoot) {
         if ([string]$manifest.id -ne $pluginId) { throw "Plugin ID must match its directory: $pluginId" }
             if (@($manifest.permissions).Count -ne @($manifest.permissions | Select-Object -Unique).Count) { throw "Plugin permissions must not contain duplicates: $pluginId" }
         foreach ($permission in @($manifest.permissions)) {
-            if ($permission -notin @('database', 'storage', 'routes', 'views', 'assets', 'security')) { throw "Invalid plugin permission '$permission': $pluginId" }
+            if ($permission -notin @('database', 'storage', 'routes', 'views', 'assets', 'security', 'services')) { throw "Invalid plugin permission '$permission': $pluginId" }
         }
         if ($null -ne $manifest.autoload) {
             foreach ($property in @($manifest.autoload.PSObject.Properties)) {

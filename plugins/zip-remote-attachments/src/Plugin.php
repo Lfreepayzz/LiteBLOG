@@ -12,6 +12,10 @@ final class ZipRemoteAttachmentsPlugin implements LiteBBSPlugin
         $context->events()->listen('topic.created', static function (array $event): void { zip_attachment_create($event); });
         $context->events()->listen('post.created', static function (array $event): void { zip_attachment_grant_reply($event); });
         $context->events()->listen('post.updated', static function (array $event): void { zip_attachment_update($event); });
+        $context->events()->listen('post.deleting.v2', static function (array $event): void { zip_attachment_mark_posts_removed([(int)$event['post_id']]); });
+        $context->events()->listen('topic.deleting.v2', static function (array $event): void { zip_attachment_mark_posts_removed($event['post_ids']); });
+        $context->events()->listen('post.deleted', static function (array $event): void { zip_attachment_delete_removed_files([(int)$event['post_id']]); });
+        $context->events()->listen('topic.deleted', static function (array $event): void { zip_attachment_delete_removed_files($event['post_ids']); });
         $context->preloads()->add('post.after-body', static function (array $view, PluginPreloadContext $preload): void { zip_attachment_preload($view, $preload); });
         $context->slots()->add('post.after-body', static function (array $view): string { return zip_attachment_render($view, new PluginPreloadContext('zip-remote-attachments', 'post.after-body', $view)); }, 20);
         $context->routes()->front('GET', '~^/attachments/download/(?P<id>[0-9]+)$~', static function (\LiteBBS\Framework\Request $request, array $params): \LiteBBS\Framework\Response { return zip_attachment_download((int)$params['id']); }, ['auth'=>'user']);
@@ -161,6 +165,30 @@ function zip_attachment_update(array $event): void
         $ownerId = (int)h('SELECT user_id FROM posts WHERE id=? AND status="normal"', [$postId])->fetchColumn();
         if ($ownerId < 1) fail(404, '帖子不存在');
         h('INSERT INTO plg_zip_remote_attachments_files(post_id,user_id,source_kind,storage_name,remote_url,original_name,file_size,sha256,access_mode,point_cost,created_at) VALUES(?,? ,"remote",NULL,?,?,NULL,NULL,?,?,UTC_TIMESTAMP(6))', [$postId,$ownerId,$remote,$name,$mode,$mode==='points'?$points:0]);
+    }
+}
+
+/** Mark records in the write transaction; physical removal happens after commit. */
+function zip_attachment_mark_posts_removed(array $postIds): void
+{
+    $postIds = array_values(array_unique(array_filter(array_map('intval', $postIds), static fn(int $id): bool => $id > 0)));
+    if (!$postIds) return;
+    h('UPDATE plg_zip_remote_attachments_files SET status="removed" WHERE status="active" AND post_id IN ('.implode(',', array_fill(0, count($postIds), '?')).')', $postIds);
+}
+
+/** The asynchronous deletion events run only after the enclosing post/topic transaction commits. */
+function zip_attachment_delete_removed_files(array $postIds): void
+{
+    $postIds = array_values(array_unique(array_filter(array_map('intval', $postIds), static fn(int $id): bool => $id > 0)));
+    if (!$postIds) return;
+    $files = h('SELECT id,storage_name FROM plg_zip_remote_attachments_files WHERE status="removed" AND post_id IN ('.implode(',', array_fill(0, count($postIds), '?')).') FOR UPDATE', $postIds)->fetchAll();
+    $directory = dirname(__DIR__, 3).'/uploads/plugin-zip';
+    foreach ($files as $file) {
+        $storage = basename((string)$file['storage_name']);
+        if ($storage !== '' && is_file($directory.'/'.$storage) && !@unlink($directory.'/'.$storage)) {
+            throw new RuntimeException('Unable to remove ZIP attachment storage.');
+        }
+        h('DELETE FROM plg_zip_remote_attachments_files WHERE id=? AND status="removed"', [(int)$file['id']]);
     }
 }
 

@@ -7,6 +7,13 @@ declare(strict_types=1);
 
 const LITEBBS_THEME_VIEW_API_VERSION = 4;
 
+final class ThemeApiCapabilities
+{
+    public const SURFACES = ['all','home','category','topic.view','topic.create','post.edit','account.login','account.register','member','profile','search','messages'];
+    public const CORE_ASSETS = ['topic.create'=>'share-draft.js'];
+    public const OVERRIDABLE_VIEWS = ['layout','pagination','account.login','account.register','member','profile','search','messages','home','category','topic'];
+}
+
 function theme_pagination_manifest(string $theme): array
 {
     return theme_effective_package($theme)['manifest'] ?? [];
@@ -131,8 +138,8 @@ final class ThemePartials
         if ($this->package === null) return '';
         $relative = 'partials/'.str_replace('.', '/', $name).'.php';
         if (!isset($this->package['php'][$relative])) return '';
-        $file = extension_secure_runtime_file($this->package['directory'], $relative);
-        if ($file === null || !hash_equals($this->package['php'][$relative], (string)@hash_file('sha256', $file))) return '';
+        $file = theme_verified_php_file($this->package, $relative);
+        if ($file === null) return '';
         if ($this->depth >= 16) throw new RuntimeException('Theme partial nesting limit exceeded.');
         $variables['partials'] = $this;
         ++$this->depth;
@@ -271,7 +278,9 @@ function theme_runtime_package(string $name, ?string $root = null): ?array
 
 function theme_effective_package(string $name, ?string $root = null): ?array
 {
-    return theme_runtime_package($name, $root) ?? ($name === 'default' ? null : theme_runtime_package('default', $root));
+    $fallback = 'defaultbbs';
+    if ($name === 'default') $name = $fallback;
+    return theme_runtime_package($name, $root) ?? ($name === $fallback ? null : theme_runtime_package($fallback, $root));
 }
 
 function theme_read_manifest(string $directory): ?array
@@ -307,9 +316,55 @@ function theme_validate_package(string $directory, string $name): array
         if (extension_secure_runtime_file($directory, 'assets/'.$asset['path']) === null) throw new RuntimeException('Declared theme asset is unavailable: '.$asset['path']);
     }
 
+    // A package version is immutable. Cache the expensive recursive scan and
+    // token parsing across requests; individual views are still hash-checked
+    // immediately before include, so stale metadata cannot execute changed PHP.
+    $manifestSignature = hash('sha256', serialize($manifest));
+    $metadataKey = 'theme-package:v1:'.hash('sha256', $directory."\0".$name."\0".$manifestSignature);
+    $runtimePackage = null;
+    if (\LiteBBS\Framework\RuntimeCache::get('validated:'.$metadataKey, $runtimePackage)
+        && is_array($runtimePackage) && ($runtimePackage['name'] ?? null) === $name) {
+        return $runtimePackage;
+    }
+    $cachedMetadata = read_cache($metadataKey, 86400);
+    if (is_array($cachedMetadata) && is_array($cachedMetadata[0] ?? null) && is_string($cachedMetadata[1] ?? null) && is_array($cachedMetadata[2] ?? null) && is_array($cachedMetadata[3] ?? null)) {
+        $cachedPhp = $cachedMetadata[0];
+        $cachedStats = $cachedMetadata[2];
+        $cachedDirectories = $cachedMetadata[3];
+        $valid = isset($cachedPhp['layout.php']) && count($cachedPhp) === count($cachedStats) && preg_match('/^[a-f0-9]{64}$/D', (string)$cachedMetadata[1]);
+        foreach ($cachedDirectories as $relative=>$modified) {
+            $path = $relative === '' ? $directory : $directory.'/'.$relative;
+            if (!is_string($relative) || !is_int($modified) || !is_dir($path) || is_link($path) || (int)@filemtime($path) !== $modified) {
+                $valid = false;
+                break;
+            }
+        }
+        foreach ($cachedPhp as $relative=>$hash) {
+            if (!is_string($relative) || !is_string($hash) || !preg_match('~^(?:layout\.php|(?:views|partials)/[A-Za-z0-9._/-]+\.php)$~D', $relative) || !preg_match('/^[a-f0-9]{64}$/D', $hash)) {
+                $valid = false;
+                break;
+            }
+            $file = extension_secure_runtime_file($directory, $relative);
+            $stat = $file === null ? false : @stat($file);
+            $expected = $cachedStats[$relative] ?? null;
+            if (!is_array($stat) || !is_array($expected) || (int)$stat['mtime'] !== (int)($expected[0] ?? -1) || (int)$stat['ctime'] !== (int)($expected[1] ?? -1) || (int)$stat['size'] !== (int)($expected[2] ?? -1)) {
+                $valid = false;
+                break;
+            }
+        }
+        if ($valid) {
+            $package = ['name'=>$name, 'directory'=>$directory, 'manifest'=>$manifest, 'settings'=>$settings, 'assets'=>$assets,
+                'php'=>$cachedPhp, 'signature'=>(string)$cachedMetadata[1]];
+            \LiteBBS\Framework\RuntimeCache::put('validated:'.$metadataKey, $package, 5);
+            return $package;
+        }
+    }
+
     $files = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($directory, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::SELF_FIRST);
     $allowedExtensions = ['json', 'php', 'css', 'js', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'txt', 'md', 'map'];
     $php = [];
+    $phpStats = [];
+    $directories = [''=>(int)@filemtime($directory)];
     $count = 0;
     foreach ($files as $entry) {
         $relative = str_replace('\\', '/', substr($entry->getPathname(), strlen($directory) + 1));
@@ -317,7 +372,7 @@ function theme_validate_package(string $directory, string $name): array
             || in_array(explode('/', $relative, 2)[0], ['vendor', 'node_modules'], true)) {
             throw new RuntimeException('Invalid theme package path: '.$relative);
         }
-        if ($entry->isDir()) continue;
+        if ($entry->isDir()) { $directories[$relative] = $entry->getMTime(); continue; }
         $extension = strtolower(pathinfo($relative, PATHINFO_EXTENSION));
         if (!$entry->isFile() || $entry->getSize() > 2097152 || !in_array($extension, $allowedExtensions, true)) {
             throw new RuntimeException('Invalid theme package file: '.$relative);
@@ -333,20 +388,40 @@ function theme_validate_package(string $directory, string $name): array
         catch (ParseError $error) { throw new RuntimeException('Invalid PHP syntax in '.$relative, 0, $error); }
         extension_structure_preflight_php($code, $relative);
         $php[$relative] = hash('sha256', $code);
+        $phpStats[$relative] = [$entry->getMTime(), $entry->getCTime(), $entry->getSize()];
     }
     if (!isset($php['layout.php'])) throw new RuntimeException('Theme layout.php is unavailable.');
     ksort($php);
-    return ['name'=>$name, 'directory'=>$directory, 'manifest'=>$manifest, 'settings'=>$settings, 'assets'=>$assets,
-        'php'=>$php, 'signature'=>hash('sha256', serialize([$manifest, $php]))];
+    ksort($phpStats);
+    ksort($directories);
+    $signature = hash('sha256', serialize([$manifest, $php]));
+    write_cache($metadataKey, [$php, $signature, $phpStats, $directories], 86400);
+    $package = ['name'=>$name, 'directory'=>$directory, 'manifest'=>$manifest, 'settings'=>$settings, 'assets'=>$assets,
+        'php'=>$php, 'signature'=>$signature];
+    \LiteBBS\Framework\RuntimeCache::put('validated:'.$metadataKey, $package, 5);
+    return $package;
 }
 
 function theme_package_view(?array $package, string $view): ?string
 {
     if (!preg_match('/^[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)*$/D', $view) || strlen($view) > 64) throw new InvalidArgumentException('Invalid theme view.');
     $relative = $view === 'layout' ? 'layout.php' : 'views/'.str_replace('.', '/', $view).'.php';
-    if (!isset($package['php'][$relative])) return null;
-    $file = extension_secure_runtime_file($package['directory'], $relative);
-    return $file !== null && @hash_file('sha256', $file) === $package['php'][$relative] ? $file : null;
+    return $package === null ? null : theme_verified_php_file($package, $relative);
+}
+
+function theme_verified_php_file(array $package, string $relative): ?string
+{
+    $expected = $package['php'][$relative] ?? null;
+    $signature = $package['signature'] ?? null;
+    if (!is_string($expected) || !is_string($signature)) return null;
+    $cacheKey = 'theme-php:'.$signature.':'.$relative;
+    $cached = null;
+    if (\LiteBBS\Framework\RuntimeCache::get($cacheKey, $cached) && is_string($cached)) return $cached;
+    $file = extension_secure_runtime_file((string)$package['directory'], $relative);
+    if ($file === null || !hash_equals($expected, (string)@hash_file('sha256', $file))) return null;
+    // Keep live template edits visible while removing repeated hashing on busy sites.
+    \LiteBBS\Framework\RuntimeCache::put($cacheKey, $file, 2);
+    return $file;
 }
 
 function theme_include_view(string $file, array $variables): string
@@ -401,7 +476,7 @@ function theme_asset_surface(string $path): string
 
 function theme_runtime_assets(string $theme, string $surface): string
 {
-    if (!preg_match('/^[a-z][a-z0-9_-]{1,31}$/', $theme) || !in_array($surface, ['all','home','category','topic.view','topic.create','post.edit','account.login','account.register','member','profile','search','messages'], true)) return '';
+    if (!preg_match('/^[a-z][a-z0-9_-]{1,31}$/', $theme) || !in_array($surface, ThemeApiCapabilities::SURFACES, true)) return '';
     $package = theme_effective_package($theme);
     if ($package === null) return '';
     $html = '';
@@ -417,9 +492,10 @@ function theme_runtime_assets(string $theme, string $surface): string
 
 function core_page_assets(string $surface): string
 {
-    if ($surface !== 'topic.create') return '';
-    $file = dirname(__DIR__).'/assets/js/share-draft.js';
-    return is_file($file) ? '<script src="/assets/js/share-draft.js?v='.asset_version($file).'" defer></script>' : '';
+    $asset = ThemeApiCapabilities::CORE_ASSETS[$surface] ?? null;
+    if ($asset === null) return '';
+    $file = dirname(__DIR__).'/assets/js/'.$asset;
+    return is_file($file) ? '<script src="/assets/js/'.rawurlencode($asset).'?v='.asset_version($file).'" defer></script>' : '';
 }
 
 function theme_asset_signature(string $theme): string

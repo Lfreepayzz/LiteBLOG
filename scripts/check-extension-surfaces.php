@@ -94,6 +94,23 @@ foreach (['/forum-2'=>'home', '/category-1-2'=>'category', '/topic-1-2'=>'topic.
 $pagination = \LiteBBS\Application\Pagination::forView(2, null, 20, '/', '/forum');
 check_surface($pagination === ['current_page'=>2, 'page_count'=>2, 'pages'=>[]], 'Cursor-only pagination changed the theme contract.');
 
+check_surface(
+    new SynchronousTopicViewCounter() instanceof TopicViewCounter
+    && new BufferedTopicViewCounter() instanceof TopicViewCounter,
+    'Topic view counter implementations must retain their replaceable service contract.'
+);
+$viewRecord = new TopicViewRecord(10, 20);
+check_surface($viewRecord->topicId === 10 && $viewRecord->currentViews === 20, 'Topic view record contract is invalid.');
+$viewContainer = new \LiteBBS\Framework\Container();
+$viewCounter = new BufferedTopicViewCounter();
+$viewContainer->set(TopicViewCounter::class, $viewCounter);
+check_surface($viewContainer->has(TopicViewCounter::class) && $viewContainer->get(TopicViewCounter::class) === $viewCounter, 'Topic view counter service replacement failed.');
+$serviceRegistry = ['services'=>[]];
+$serviceContext = new PluginContext('service-test', ['services'], $serviceRegistry);
+$serviceContext->services()->replace('topic-view-counter', static fn(): TopicViewCounter => new BufferedTopicViewCounter());
+check_surface(isset($serviceRegistry['services']['topic-view-counter'][0]), 'Plugin service replacement was not registered.');
+check_surface(extension_manifest_services(['services'=>['topic-view-counter']]) === ['topic-view-counter'], 'Plugin service manifest declaration is invalid.');
+
 $partials = new ThemePartials(null);
 check_surface($partials->render('shared.card') === '', 'Core fallback must not resolve theme partials.');
 try {

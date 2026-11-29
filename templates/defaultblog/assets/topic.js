@@ -1,4 +1,17 @@
 (() => {
+  const topic = window.location.pathname.match(/^\/(?:t\/(\d+)|topic-(\d+)(?:-\d+)?)$/);
+  if (topic) {
+    const recordView = () => fetch(`/topic-views/${topic[1] || topic[2]}`, {
+      method: 'POST',
+      credentials: 'same-origin',
+    }).catch(() => {});
+    const scheduleView = () => 'requestIdleCallback' in window
+      ? window.requestIdleCallback(recordView, { timeout: 2000 })
+      : window.setTimeout(recordView, 250);
+    if (document.readyState === 'complete') scheduleView();
+    else window.addEventListener('load', scheduleView, { once: true });
+  }
+
   const pageHeader = document.getElementById('page-header');
   const pageName = document.getElementById('page-name');
   if (pageHeader && pageName) {

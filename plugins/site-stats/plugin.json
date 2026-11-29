@@ -11,6 +11,7 @@
   "hooks": {
     "slots": ["sidebar.sections"]
   },
+  "anonymous_cache_slots": ["sidebar.sections"],
   "assets": [{"path": "assets/style.css", "pages": ["all"]}],
   "database_tables": []
 }

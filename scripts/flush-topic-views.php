@@ -8,6 +8,33 @@ if (!is_file(config_file())) exit("Database configuration is missing.\n");
 $redis = redis_cache_client();
 $db = null;
 $flushed = 0;
+$flushViews = static function (array $views, PDO $database) use (&$flushed): void {
+    $valid = [];
+    foreach ($views as $id=>$count) {
+        $id = (int)$id;
+        $count = (int)$count;
+        if ($id > 0 && $count > 0) $valid[$id] = ($valid[$id] ?? 0) + $count;
+    }
+    foreach (array_chunk($valid, 500, true) as $chunk) {
+        $cases = [];
+        $ids = [];
+        $args = [];
+        foreach ($chunk as $id=>$count) {
+            $cases[] = 'WHEN ? THEN ?';
+            $args[] = $id;
+            $args[] = $count;
+            $ids[] = $id;
+            $flushed += $count;
+        }
+        $marks = implode(',', array_fill(0, count($ids), '?'));
+        $statement = $database->prepare(
+            'UPDATE topics AS t '
+            .'SET t.view_count=t.view_count+CASE t.id '.implode(' ', $cases).' ELSE 0 END '
+            .'WHERE t.id IN ('.$marks.')'
+        );
+        $statement->execute(array_merge($args, $ids));
+    }
+};
 
 if ($redis) {
     $key = shared_cache_key('topic-views');
@@ -35,8 +62,7 @@ if ($redis) {
         if (!preg_match('/^[a-f0-9]{64}$/', $batch)) throw new RuntimeException('Topic view batch metadata is invalid.');
         $alreadyCommitted = h('SELECT batch_key FROM topic_view_flush_batches WHERE batch_key=? FOR UPDATE', [$batch])->fetchColumn();
         if ($alreadyCommitted === false) {
-            $statement = $db->prepare('UPDATE topics AS t JOIN categories AS c ON c.id=t.category_id SET t.view_count=t.view_count+? WHERE t.id=? AND t.status="normal" AND c.is_visible=1');
-            foreach ($views as $id=>$count) if ((int)$id > 0 && (int)$count > 0) { $statement->execute([(int)$count, (int)$id]); $flushed += (int)$count; }
+            $flushViews($views, $db);
             h('INSERT INTO topic_view_flush_batches(batch_key,flushed_at) VALUES(?,UTC_TIMESTAMP(6))', [$batch]);
         }
         $db->commit();
@@ -70,9 +96,11 @@ if ($redis) {
     $batch = substr((string)strrchr($processing, '-'), 1);
     $views = [];
     foreach (glob($processing.'/*.cache') ?: [] as $file) {
-        $id = (int)basename($file, '.cache');
+        $name = basename($file, '.cache');
+        if (!preg_match('/^(\d+)(?:-[0-9]|-1[0-5])?$/D', $name, $match)) continue;
+        $id = (int)$match[1];
         $count = (int)@filesize($file);
-        if ($id > 0 && $count > 0) $views[$id] = $count;
+        if ($id > 0 && $count > 0) $views[$id] = (int)($views[$id] ?? 0) + $count;
     }
     try {
         $db = db();
@@ -80,8 +108,7 @@ if ($redis) {
         if (!preg_match('/^[a-f0-9]{64}$/', $batch)) throw new RuntimeException('Local topic view batch metadata is invalid.');
         $alreadyCommitted = h('SELECT batch_key FROM topic_view_flush_batches WHERE batch_key=? FOR UPDATE', [$batch])->fetchColumn();
         if ($alreadyCommitted === false) {
-            $statement = $db->prepare('UPDATE topics AS t JOIN categories AS c ON c.id=t.category_id SET t.view_count=t.view_count+? WHERE t.id=? AND t.status="normal" AND c.is_visible=1');
-            foreach ($views as $id=>$count) { $statement->execute([$count, $id]); $flushed += $count; }
+            $flushViews($views, $db);
             h('INSERT INTO topic_view_flush_batches(batch_key,flushed_at) VALUES(?,UTC_TIMESTAMP(6))', [$batch]);
         }
         $db->commit();

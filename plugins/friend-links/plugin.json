@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "friend-links",
   "title": "友情链接",
-  "description": "在侧边栏展示友情链接，并在申请时验证对方页面已链接本站。",
+  "description": "在侧边栏展示友情链接，并提供申请与人工互链核验流程。",
   "version": "1.0.1",
   "requires": { "core": ">=1.0 <2.0" },
   "capabilities": { "admin.plugin-pages": ">=1.0" },
@@ -12,6 +12,7 @@
   "hooks": {
     "slots": ["sidebar.sections"]
   },
+  "anonymous_cache_slots": ["sidebar.sections"],
   "public_route_prefix": "friend-links",
   "assets": ["assets/style.css"],
   "database_tables": ["plg_friend_links_links"],

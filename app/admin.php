@@ -555,25 +555,33 @@ if ($method === 'POST') {
     if ($status === 'remove_target') {
         if ($report['target_type'] === 'topic') {
             $topic = h('SELECT category_id FROM topics WHERE id=? AND status="normal" FOR UPDATE', [(int)$report['target_id']])->fetch();
-            if ($topic && h('UPDATE topics SET status="deleted" WHERE id=? AND status="normal"', [(int)$report['target_id']])->rowCount() === 1) {
-                h('DELETE FROM notifications WHERE topic_id=?', [(int)$report['target_id']]);
-                $events[] = ['topic.deleted', ['topic_id'=>(int)$report['target_id'],'category_id'=>(int)$topic['category_id'],'post_ids'=>[],'actor_id'=>(int)$actor['id'],'reason'=>'report']];
+            if ($topic) {
                 $topicId = (int)$report['target_id'];
                 $categoryId = (int)$topic['category_id'];
+                $postIds = array_map('intval', array_column(h('SELECT id FROM posts WHERE topic_id=? AND status="normal" FOR UPDATE', [$topicId])->fetchAll(), 'id'));
+                extension_event_sync('topic.deleting.v2', ['topic_id'=>$topicId,'category_id'=>$categoryId,'actor_id'=>(int)$actor['id'],'post_ids'=>$postIds]);
+                (new \LiteBBS\Application\AttachmentService())->markPostsDeleted($postIds);
+            }
+            if ($topic && h('UPDATE topics SET status="deleted" WHERE id=? AND status="normal"', [(int)$report['target_id']])->rowCount() === 1) {
+                h('DELETE FROM notifications WHERE topic_id=?', [(int)$report['target_id']]);
+                $events[] = ['topic.deleted', ['topic_id'=>$topicId,'category_id'=>$categoryId,'post_ids'=>$postIds,'actor_id'=>(int)$actor['id'],'reason'=>'report']];
                 $invalidate[] = static function () use ($topicId, $categoryId): void {
                     invalidate_topic_read_cache($topicId, $categoryId, false, true);
                     invalidate_topic_listing_cache($categoryId, true);
+                    invalidate('site-stats');
                 };
             }
         }
         elseif ($report['target_type'] === 'post') {
             h('SELECT id FROM notification_outbox WHERE post_id=? AND processed_at IS NULL FOR UPDATE', [(int)$report['target_id']])->fetchAll();
-            $post = h('SELECT p.topic_id,t.category_id FROM posts p JOIN topics t ON t.id=p.topic_id WHERE p.id=? AND p.status="normal" FOR UPDATE', [(int)$report['target_id']])->fetch();
+            $post = h('SELECT p.id,p.topic_id,t.category_id FROM posts p JOIN topics t ON t.id=p.topic_id WHERE p.id=? AND p.status="normal" FOR UPDATE', [(int)$report['target_id']])->fetch();
             if ($post) {
                 $postId = (int)$report['target_id'];
                 $topicId = (int)$post['topic_id'];
                 $categoryId = (int)$post['category_id'];
+                extension_event_sync('post.deleting.v2', ['post_id'=>$postId,'topic_id'=>$topicId,'category_id'=>$categoryId,'actor_id'=>(int)$actor['id'],'reason'=>'report']);
                 h('UPDATE posts SET status="deleted" WHERE id=? AND status="normal"', [$postId]);
+                (new \LiteBBS\Application\AttachmentService())->markPostsDeleted([$postId]);
                 h('DELETE FROM notification_outbox WHERE post_id=? AND processed_at IS NULL', [$postId]);
                 h('DELETE FROM notifications WHERE post_id=?', [$postId]);
                 $events[] = ['post.deleted', ['post_id'=>$postId, 'topic_id'=>$topicId, 'actor_id'=>(int)$actor['id'], 'reason'=>'report']];
@@ -585,6 +593,7 @@ if ($method === 'POST') {
                 $invalidate[] = static function () use ($topicId, $categoryId): void {
                     invalidate('topic-floor:'.$topicId);
                     invalidate_topic_read_cache($topicId, $categoryId, true, false);
+                    invalidate('site-stats');
                 };
             }
         }
@@ -598,6 +607,7 @@ if ($method === 'POST') {
             }
             h('UPDATE users SET status="disabled" WHERE id=?', [$targetId]);
             h('DELETE FROM sessions WHERE user_id=?', [$targetId]);
+            $invalidate[] = static function (): void { invalidate('users'); };
         }
         else fail(400, '举报目标无效');
         $status = 'reviewed';
@@ -821,7 +831,7 @@ if ($method === 'POST') {
         if ($action === 'delete') {
             if (empty($post['confirm_token'])) confirmation_page('确认删除模板','将永久删除模板目录，此操作不可恢复。','theme.delete',['name'=>$name,'action'=>'delete'],$name);
             require_confirmation('theme.delete',$name,(string)($post['confirm_token'] ?? ''));
-            if ($name === 'default') fail(400, '默认模板不能删除');
+            if (in_array($name, ['default', 'defaultbbs'], true)) fail(400, '默认模板不能删除');
             $config=load_config();
             if (($config['theme'] ?? 'default') === $name) fail(409, '当前模板正在使用，请先启用其他模板');
             h('DELETE FROM themes WHERE name=?',[$name]);
@@ -921,7 +931,7 @@ if ($section === 'themes') {
         $preview = '<span class="catalog-preview-placeholder" aria-hidden="true"><i></i><i></i><i></i></span>';
         // Only look at fixed raster filenames on the existing public theme asset path.
         $previewTypes = ['screenshot.webp'=>IMAGETYPE_WEBP, 'screenshot.png'=>IMAGETYPE_PNG, 'screenshot.jpg'=>IMAGETYPE_JPEG, 'screenshot.jpeg'=>IMAGETYPE_JPEG];
-        if ($name === 'default') $previewTypes['banner.webp'] = IMAGETYPE_WEBP;
+        if (in_array($name, ['default', 'defaultbbs'], true)) $previewTypes['banner.webp'] = IMAGETYPE_WEBP;
         foreach ($previewTypes as $asset => $type) {
             $file = extension_secure_runtime_file($root, 'templates/'.$folder.'/assets/'.$asset);
             if ($file === null || (@getimagesize($file)[2] ?? null) !== $type) continue;
@@ -937,7 +947,7 @@ if ($section === 'themes') {
         if (!$isActive || $configured !== $name) $card .= $actionForm($name, 'enable', '启用', 'primary');
         if ($package['settings'] && isset($settingsRecords[$name])) $card .= '<a class="catalog-button" href="/admin/themes?theme='.rawurlencode($name).'">管理设置</a>';
         $card .= $forumShare('theme', $manifest, $name);
-        if ($name !== 'default' && $configured !== $name) $card .= $actionForm($name, 'delete', '删除模板', 'catalog-button is-danger');
+        if (!in_array($name, ['default', 'defaultbbs'], true) && $configured !== $name) $card .= $actionForm($name, 'delete', '删除模板', 'catalog-button is-danger');
         $cards[$name] = $card.'</div></article>';
     }
     if ($active !== $configured && $configured !== 'default') {
@@ -1126,6 +1136,7 @@ if ($method === 'POST') {
             audit('user.updated', 'user', $id, ['role' => $role, 'status' => $status, 'is_developer' => $developer]);
             extension_enqueue_async_event('user.updated', ['user_id'=>$id,'actor_id'=>(int)$actor['id'],'role'=>$role,'status'=>$status,'is_developer'=>$developer]);
         });
+        invalidate('users');
         redirect('/admin/users');
     }
 

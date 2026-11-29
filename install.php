@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 
+if (PHP_VERSION_ID < 80100) { http_response_code(500); exit('LiteBBS requires PHP 8.1 or newer.'); }
 require __DIR__.'/app/kernel.php';
 
 ini_set('display_errors', '0');
@@ -11,16 +12,14 @@ $secureRequest = request_is_https();
 if ($secureRequest) header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
 
 $operatorSecret = getenv('LITEBBS_INSTALL_SECRET');
-if ($operatorSecret !== false && $operatorSecret !== '') {
-    if (!$secureRequest || !preg_match('/\A[a-f0-9]{64}\z/', $operatorSecret)) {
-        http_response_code(404);
-        exit('安装入口未开放。');
-    }
-    if (($_SERVER['PHP_AUTH_USER'] ?? null) !== 'installer' || !is_string($_SERVER['PHP_AUTH_PW'] ?? null) || !hash_equals($operatorSecret, $_SERVER['PHP_AUTH_PW'])) {
-        header('WWW-Authenticate: Basic realm="LiteBBS Installer", charset="UTF-8"');
-        http_response_code(401);
-        exit('需要安装运维凭据。');
-    }
+if (!$secureRequest || !is_string($operatorSecret) || !preg_match('/\A[a-f0-9]{64}\z/', $operatorSecret)) {
+    http_response_code(404);
+    exit('安装入口未开放。');
+}
+if (($_SERVER['PHP_AUTH_USER'] ?? null) !== 'installer' || !is_string($_SERVER['PHP_AUTH_PW'] ?? null) || !hash_equals($operatorSecret, $_SERVER['PHP_AUTH_PW'])) {
+    header('WWW-Authenticate: Basic realm="LiteBBS Installer", charset="UTF-8"');
+    http_response_code(401);
+    exit('需要安装运维凭据。');
 }
 unset($operatorSecret);
 
@@ -118,7 +117,7 @@ if ($method === 'POST') {
         $hash = password_hash($password, defined('PASSWORD_ARGON2ID') ? PASSWORD_ARGON2ID : PASSWORD_BCRYPT);
         if (!$users) $pdo->prepare("INSERT INTO users(username,email,password_hash,role,created_at) VALUES(?,?,?,'admin',UTC_TIMESTAMP(6))")->execute([$admin, $email, $hash]);
         if (!$categories) $pdo->prepare('INSERT INTO categories(slug,title,description,position) VALUES(?,?,?,1)')->execute(['general', '日常讨论', '分享想法，也听听不同的声音']);
-        $nextConfig = ['host'=>$host, 'port'=>$port, 'name'=>$name, 'user'=>$dbuser, 'pass'=>$dbpass, 'site'=>$site, 'url'=>$siteUrl, 'key'=>$recoveringConfiguredInstall ? (string)($existingConfig['key'] ?? bin2hex(random_bytes(32))) : bin2hex(random_bytes(32)), 'theme'=>$recoveringConfiguredInstall ? (string)($existingConfig['theme'] ?? 'default') : 'default'];
+        $nextConfig = ['host'=>$host, 'port'=>$port, 'name'=>$name, 'user'=>$dbuser, 'pass'=>$dbpass, 'site'=>$site, 'url'=>$siteUrl, 'key'=>$recoveringConfiguredInstall ? (string)($existingConfig['key'] ?? bin2hex(random_bytes(32))) : bin2hex(random_bytes(32)), 'theme'=>$recoveringConfiguredInstall ? (string)($existingConfig['theme'] ?? 'defaultbbs') : 'defaultbbs'];
         if ($recoveringConfiguredInstall) foreach (['market_signing_key','market_public_key'] as $key) if (array_key_exists($key, $existingConfig)) $nextConfig[$key] = $existingConfig[$key];
         write_config($nextConfig);
         write_install_lock();

@@ -1,0 +1,23 @@
+; LiteBBS PHP-FPM 性能配置示例。请按服务器内存调整 OPcache 容量。
+; 修改后需要重启 PHP-FPM，不能只重载 Nginx。
+
+opcache.enable=1
+opcache.enable_cli=0
+opcache.memory_consumption=128
+opcache.interned_strings_buffer=16
+opcache.max_accelerated_files=10000
+opcache.validate_timestamps=1
+opcache.revalidate_freq=2
+opcache.save_comments=1
+
+; 安装 APCu 后，框架会自动将高频缓存和已验证扩展元数据放入进程共享内存。
+apc.enabled=1
+apc.shm_size=64M
+apc.ttl=300
+apc.entries_hint=4096
+
+; 生产环境不要把错误输出到页面。
+display_errors=Off
+log_errors=On
+realpath_cache_size=4096K
+realpath_cache_ttl=600
