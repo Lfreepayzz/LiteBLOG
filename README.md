@@ -19,6 +19,14 @@ LiteBLOG 是一个轻量 PHP + MySQL/ 博客/论坛程序，提供主题讨论�
 - 支持模板  +  扩展机制：自带模板管理、扩展接口，方便改界面、按需加功能，不用改动核心代码。
 - 开源：源码开放、私有化部署，数据自己掌控，  界面清爽简约：原生适配移动端，没有繁杂多余组件。   
 
+## 环境要求
+
+- PHP 8.1 或更高版本
+- MySQL 8.0+ 或 MariaDB 10.6+
+- PHP 扩展：`pdo_mysql`、`mbstring`、`json`、`fileinfo`、`zip`
+- 扩展市场清单签名需要 `openssl`。在线更新通过 PHP 的 HTTPS 流读取 GitHub，需启用 `allow_url_fopen` 和 OpenSSL 支持。
+- HTTP 或 HTTPS Web 站点（生产环境建议使用 HTTPS）
+
 
 ## 截图
 
