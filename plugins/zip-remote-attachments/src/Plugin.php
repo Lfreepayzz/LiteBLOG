@@ -310,6 +310,15 @@ function zip_attachment_available_to(int $id, array $viewer): array
 {
     $file = zip_attachment_visible_file($id);
     if (!zip_attachment_has_access($file, $viewer)) fail(403, '无权下载附件');
+    // The attachment.download policy is a framework capability; enforce it on the
+    // cold download path so third-party plugins can veto individual deliveries.
+    extension_authorize('attachment.download', ['actor'=>$viewer, 'attachment'=>[
+        'id'=>(int)$file['id'],
+        'post_id'=>(int)$file['post_id'],
+        'topic_id'=>(int)($file['topic_id'] ?? 0),
+        'source_kind'=>(string)($file['source_kind'] ?? ''),
+        'access_mode'=>(string)($file['access_mode'] ?? ''),
+    ]]);
     return $file;
 }
 

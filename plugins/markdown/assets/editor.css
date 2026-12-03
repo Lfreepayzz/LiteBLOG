@@ -187,6 +187,14 @@
 .markdown-editor-preview .markdown-body tbody tr:hover,
 .post .body .markdown-body tbody tr:hover,
 .post .body > .markdown-table-wrap tbody tr:hover { background: #f0f7f3; }
+/* Table column alignment is applied with classes so the page CSP can stay
+   style-src 'self' without allowing inline style attributes. */
+.markdown-editor-preview .markdown-body :is(th, td).md-align-left,
+.post .body :is(th, td).md-align-left { text-align: left; }
+.markdown-editor-preview .markdown-body :is(th, td).md-align-center,
+.post .body :is(th, td).md-align-center { text-align: center; }
+.markdown-editor-preview .markdown-body :is(th, td).md-align-right,
+.post .body :is(th, td).md-align-right { text-align: right; }
 
 .markdown-editor-preview .task-list,
 .post .body .task-list { padding-left: 1.35rem; }

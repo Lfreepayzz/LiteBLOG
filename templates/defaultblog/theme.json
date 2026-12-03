@@ -1,6 +1,6 @@
 {
   "name": "defaultblog",
-  "title": "官方博客主题 · defaultblog",
+  "title": "官方博客主题",
   "version": "1.0.0",
   "requires": ">=1.1 <2.0",
   "entry": "layout.php",

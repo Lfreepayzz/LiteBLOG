@@ -9,7 +9,7 @@ final class MarkdownPlugin implements LiteBBSPlugin
         $context->assets()->js('assets/editor.js', ['topic.create','topic.view','post.edit']);
         $context->routes()->front('POST', '~^/markdown/preview$~', static function (\LiteBBS\Framework\Request $request): \LiteBBS\Framework\Response {
             $source = (string)($request->post['body'] ?? '');
-            if (text_length($source) > 12000) return new \LiteBBS\Framework\Response('预览内容不能超过 12000 个字符。', 422);
+            if (text_length($source) > LITEBBS_BODY_MAX_CHARS) return new \LiteBBS\Framework\Response('预览内容不能超过 '.number_format(LITEBBS_BODY_MAX_CHARS).' 个字符。', 422);
             return (new \LiteBBS\Framework\Response(markdown_plugin_render($source)))
                 ->header('Content-Type', 'text/html; charset=utf-8')
                 ->header('Cache-Control', 'no-store');
@@ -326,7 +326,7 @@ function markdown_plugin_table(array $headers, array $alignments, array $rows, a
     $headers = array_slice(array_pad($headers, $columns, ''), 0, $columns);
     $html = '<div class="markdown-table-wrap"><table><thead><tr>';
     foreach ($headers as $index => $header) {
-        $align = $alignments[$index] === '' ? '' : ' style="text-align:'.$alignments[$index].'"';
+        $align = $alignments[$index] === '' ? '' : ' class="md-align-'.$alignments[$index].'"';
         $html .= '<th'.$align.'>'.markdown_plugin_inline($header, $references, $footnotes, $usedFootnotes).'</th>';
     }
     $html .= '</tr></thead><tbody>';
@@ -334,7 +334,7 @@ function markdown_plugin_table(array $headers, array $alignments, array $rows, a
         $row = array_slice(array_pad($row, $columns, ''), 0, $columns);
         $html .= '<tr>';
         foreach ($row as $index => $cell) {
-            $align = $alignments[$index] === '' ? '' : ' style="text-align:'.$alignments[$index].'"';
+            $align = $alignments[$index] === '' ? '' : ' class="md-align-'.$alignments[$index].'"';
             $html .= '<td'.$align.'>'.markdown_plugin_inline($cell, $references, $footnotes, $usedFootnotes).'</td>';
         }
         $html .= '</tr>';

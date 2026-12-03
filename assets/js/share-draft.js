@@ -11,7 +11,7 @@
       const body = document.querySelector('textarea[name="body"]');
       if (!(title instanceof HTMLInputElement) || !(body instanceof HTMLTextAreaElement)
         || typeof draft.title !== 'string' || typeof draft.body !== 'string'
-        || draft.title.length > 120 || draft.body.length > 12000) return;
+        || draft.title.length > 120 || draft.body.length > 50000) return;
       title.value = draft.title;
       body.value = draft.body;
       title.dispatchEvent(new Event('input', { bubbles: true }));

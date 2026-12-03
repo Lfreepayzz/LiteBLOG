@@ -17,10 +17,16 @@ function extension_manifest_admin_path(array $manifest, string $id): ?string {
     return $path;
 }
 
+/** Built-in first path segments that can never be used as a V2 plugin route prefix. */
+function extension_reserved_route_prefixes(): array {
+    static $reserved = ['admin','plugin','plugin-assets','assets','uploads','install','login','logout','register','me','new','search','market','robots','sitemap','t','c','u','p','avatar','messages','topic','post','report','user'];
+    return $reserved;
+}
+
 function extension_manifest_public_route_prefix(array $manifest): ?string {
     if (!array_key_exists('public_route_prefix', $manifest)) return null;
     $prefix = (string)$manifest['public_route_prefix'];
-    if (!preg_match('/^[a-z][a-z0-9-]{1,63}$/', $prefix) || in_array($prefix, ['admin','plugin','plugin-assets','assets','uploads','install','login','logout','register','me','new','search','market','robots','sitemap','t','c','u','p','avatar','messages','topic','post','report','user'], true)) throw new RuntimeException('Invalid public plugin route prefix.');
+    if (!preg_match('/^[a-z][a-z0-9-]{1,63}$/', $prefix) || in_array($prefix, extension_reserved_route_prefixes(), true)) throw new RuntimeException('Invalid public plugin route prefix.');
     return $prefix;
 }
 
@@ -53,8 +59,8 @@ function extension_validate_v2_plugin(string $directory, string $name): void {
     extension_manifest_permissions($manifest);
     extension_manifest_links($manifest);
     extension_manifest_entry_defaults($manifest);
-    extension_manifest_named_capabilities($manifest, 'commands', ['topic.create', 'reply.create', 'topic.update', 'post.update', 'post.delete', 'user.profile.update']);
-    extension_manifest_named_capabilities($manifest, 'policies', ['category.view', 'topic.view', 'attachment.download', 'topic.create', 'topic.reply', 'topic.edit', 'post.edit', 'topic.delete', 'post.delete', 'profile.view', 'user.username_reserved', 'user.can_speak']);
+    extension_manifest_named_capabilities($manifest, 'commands', PluginApiCapabilities::COMMANDS);
+    extension_manifest_named_capabilities($manifest, 'policies', PluginApiCapabilities::POLICIES);
     extension_manifest_services($manifest);
     extension_manifest_extension_flags($manifest);
     extension_manifest_signals($manifest, $name);
@@ -170,8 +176,16 @@ function extension_validate_theme_pagination(array $manifest): void {
 
 function extension_secure_runtime_file(string $root, string $relative): ?string {
     if ($relative === '' || str_contains($relative, "\0") || str_contains($relative, "\n") || str_contains($relative, "\r")) return null;
-    $rootReal = realpath($root);
     $relative = str_replace('\\', '/', $relative);
+    // Asset URLs, theme views, and manifests resolve the same handful of paths
+    // repeatedly during one render. Memoise successful resolutions so the hot
+    // path performs one realpath/stat walk per file instead of per call.
+    // Negative results are intentionally not cached: installers create files
+    // later in the same request and must observe them immediately.
+    static $resolvedFiles = [];
+    $memoKey = $root."\0".$relative;
+    if (isset($resolvedFiles[$memoKey])) return $resolvedFiles[$memoKey];
+    $rootReal = realpath($root);
     if ($rootReal === false || !is_dir($rootReal) || str_starts_with($relative, '/') || preg_match('~(?:^|/)\.\.(?:/|$)~', $relative)) return null;
     $parts = preg_split('~/+~', $relative, -1, PREG_SPLIT_NO_EMPTY);
     if (!$parts) return null;
@@ -188,19 +202,21 @@ function extension_secure_runtime_file(string $root, string $relative): ?string 
     } elseif (!str_starts_with($resolved, $prefix)) {
         return null;
     }
-    return $resolved;
+    return $resolvedFiles[$memoKey] = $resolved;
 }
 
 function extension_supports_core(string $range): bool {
-    if (!preg_match('/^>=([0-9]+\.[0-9]+(?:\.[0-9]+)?)\s+<([0-9]+\.[0-9]+(?:\.[0-9]+)?)$/', $range, $match)) return false;
-    return version_compare(LITEBBS_VERSION, $match[1], '>=') && version_compare(LITEBBS_VERSION, $match[2], '<');
+    static $cache = [];
+    if (array_key_exists($range, $cache)) return $cache[$range];
+    if (!preg_match('/^>=([0-9]+\.[0-9]+(?:\.[0-9]+)?)\s+<([0-9]+\.[0-9]+(?:\.[0-9]+)?)$/', $range, $match)) return $cache[$range] = false;
+    return $cache[$range] = version_compare(LITEBBS_VERSION, $match[1], '>=') && version_compare(LITEBBS_VERSION, $match[2], '<');
 }
 
 // This rejects unsupported package shapes; it does not sandbox or establish PHP safety.
 function extension_structure_preflight_php(string $source, string $relative): void {
-    $forbiddenTokens = [T_EVAL, T_INCLUDE, T_INCLUDE_ONCE, T_REQUIRE, T_REQUIRE_ONCE, T_EXIT, T_GLOBAL];
-    $forbiddenCalls = ['assert', 'exec', 'shell_exec', 'system', 'passthru', 'proc_open', 'popen', 'pcntl_exec', 'curl_exec', 'curl_multi_exec', 'fsockopen', 'stream_socket_client', 'putenv', 'ini_set', 'set_error_handler', 'register_shutdown_function', 'get_defined_vars', 'reflectionclass', 'reflectionfunction', 'class_alias'];
-    $forbiddenVariables = ['$GLOBALS', '$_ENV', '$_SERVER'];
+    static $forbiddenTokens = [T_EVAL, T_INCLUDE, T_INCLUDE_ONCE, T_REQUIRE, T_REQUIRE_ONCE, T_EXIT, T_GLOBAL];
+    static $forbiddenCalls = ['assert', 'exec', 'shell_exec', 'system', 'passthru', 'proc_open', 'popen', 'pcntl_exec', 'curl_exec', 'curl_multi_exec', 'fsockopen', 'stream_socket_client', 'putenv', 'ini_set', 'set_error_handler', 'register_shutdown_function', 'get_defined_vars', 'reflectionclass', 'reflectionfunction', 'class_alias'];
+    static $forbiddenVariables = ['$GLOBALS', '$_ENV', '$_SERVER'];
     foreach (token_get_all($source) as $token) {
         if (!is_array($token)) continue;
         if (in_array($token[0], $forbiddenTokens, true)) throw new RuntimeException($relative.' 使用了受禁止的 PHP 语法');
@@ -339,7 +355,10 @@ function extension_hook_registry(): array
 
 function extension_hook_contract(string $kind,string $name): ?array
 {
-    return extension_hook_registry()[$kind][$name]??null;
+    static $cache = [];
+    $key = $kind."\0".$name;
+    if (array_key_exists($key, $cache)) return $cache[$key];
+    return $cache[$key] = extension_hook_registry()[$kind][$name]??null;
 }
 
 function extension_safe_uploads(array $files): array
@@ -392,6 +411,12 @@ final class PluginApiCapabilities
         'topicLists','publicProfiles','profiles','notificationTabs','notificationPresenters','avatars','seo',
         'authentication','services','read','urls',
     ];
+    public const COMMANDS = ['topic.create', 'reply.create', 'topic.update', 'post.update', 'post.delete', 'user.profile.update'];
+    public const UPDATE_COMMANDS = ['topic.update', 'post.update'];
+    public const SPEAKING_ACTIONS = ['topic.create', 'topic.reply', 'topic.edit', 'post.edit'];
+    public const POLICIES = ['category.view', 'topic.view', 'attachment.download', 'topic.create', 'topic.reply', 'topic.edit', 'post.edit', 'topic.delete', 'post.delete', 'profile.view', 'user.username_reserved', 'user.can_speak'];
+    public const EXTENSION_FLAGS = ['post_actions', 'post_views', 'topic_lists', 'profile_tabs', 'public_profile_tabs', 'notification_tabs', 'notification_presenters', 'avatar_providers', 'seo_providers', 'authentication_providers', 'navigation_links', 'search', 'tasks'];
+    public const NAVIGATION_LINK_SURFACES = ['navigation.primary', 'admin.navigation'];
     public const SERVICES = ['topic-view-counter'];
 }
 
@@ -657,6 +682,37 @@ function plugin_viewer_summary(?array $viewer): ?array
 
 function extension_dynamic_read_page(string $surface): bool
 {
+    // This decides whether a read page may enter the public page cache, so it
+    // runs on every anonymous page view (before the page-cache lookup). The
+    // underlying check scans every enabled plugin manifest; the result is only
+    // a function of the plugin set, so cache it across requests instead of
+    // re-scanning on every hit. Cache keys embed both version generations, so
+    // enabling/disabling a plugin naturally invalidates the answer.
+    $versionPair = cache_versions(['plugins', 'extension-read-pages']);
+    $generation = (int)$versionPair['plugins'].':'.(int)$versionPair['extension-read-pages'];
+    $memoKey = $generation.':'.$surface;
+    static $memo = [];
+    if (array_key_exists($memoKey, $memo)) return $memo[$memoKey];
+
+    $cacheKey = 'extension-dynamic-page:v1:'.$memoKey;
+    $runtime = null;
+    if (\LiteBBS\Framework\RuntimeCache::get($cacheKey, $runtime) && is_bool($runtime)) {
+        return $memo[$memoKey] = $runtime;
+    }
+    $shared = read_cache($cacheKey, 30);
+    if (isset($shared[0]) && is_bool($shared[0])) {
+        \LiteBBS\Framework\RuntimeCache::put($cacheKey, $shared[0], 30);
+        return $memo[$memoKey] = $shared[0];
+    }
+    $dynamic = extension_dynamic_read_page_compute($surface);
+    write_cache($cacheKey, [$dynamic], 30);
+    \LiteBBS\Framework\RuntimeCache::put($cacheKey, $dynamic, 30);
+    return $memo[$memoKey] = $dynamic;
+}
+
+/** Uncached source of truth for {@see extension_dynamic_read_page()}. */
+function extension_dynamic_read_page_compute(string $surface): bool
+{
     return extension_candidate_plugins('selection', $surface) !== []
         || extension_candidate_plugins('read_transform', $surface) !== []
         || extension_candidate_plugins('view', $surface) !== []
@@ -784,7 +840,7 @@ final class PluginCommandRegistrar
     public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
     public function filter(string $command, callable $handler, int $priority = 0): void
     {
-        if (!in_array($command, ['topic.create', 'reply.create', 'topic.update', 'post.update', 'post.delete', 'user.profile.update'], true)) throw new InvalidArgumentException('Unknown plugin command.');
+        if (!in_array($command, PluginApiCapabilities::COMMANDS, true)) throw new InvalidArgumentException('Unknown plugin command.');
         extension_validate_priority($priority);
         $this->registry['commands'][$command][] = ['plugin'=>$this->id, 'priority'=>$priority, 'handler'=>$handler];
     }
@@ -796,7 +852,7 @@ final class PluginPolicyRegistrar
     public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
     public function allow(string $ability, callable $handler, int $priority = 0): void
     {
-        if (!in_array($ability, ['category.view', 'topic.view', 'attachment.download', 'topic.create', 'topic.reply', 'topic.edit', 'post.edit', 'topic.delete', 'post.delete', 'profile.view', 'user.username_reserved', 'user.can_speak'], true)) throw new InvalidArgumentException('Unknown plugin policy.');
+        if (!in_array($ability, PluginApiCapabilities::POLICIES, true)) throw new InvalidArgumentException('Unknown plugin policy.');
         extension_validate_priority($priority);
         $this->registry['policies'][$ability][] = ['plugin'=>$this->id, 'priority'=>$priority, 'handler'=>$handler];
     }
@@ -826,7 +882,7 @@ final class PluginNavigationRegistrar
 
     public function add(NavigationLink $link): void
     {
-        if (!str_starts_with($link->id, $this->id.'-') || !preg_match('/^[a-z][a-z0-9_-]{0,63}$/', $link->id) || $link->label === '' || text_length($link->label) > 80 || !ExtensionLink::validHref($link->href) || !in_array($link->surface, ['navigation.primary', 'admin.navigation'], true) || $link->priority < -1000 || $link->priority > 1000 || isset($this->registry['navigation_links'][$link->surface][$link->id])) {
+        if (!str_starts_with($link->id, $this->id.'-') || !preg_match('/^[a-z][a-z0-9_-]{0,63}$/', $link->id) || $link->label === '' || text_length($link->label) > 80 || !ExtensionLink::validHref($link->href) || !in_array($link->surface, PluginApiCapabilities::NAVIGATION_LINK_SURFACES, true) || $link->priority < -1000 || $link->priority > 1000 || isset($this->registry['navigation_links'][$link->surface][$link->id])) {
             throw new InvalidArgumentException('Invalid plugin navigation link.');
         }
         $this->registry['navigation_links'][$link->surface][$link->id] = ['plugin'=>$this->id, 'link'=>$link];
@@ -1131,9 +1187,12 @@ final class PluginSeoRegistrar
 
 function extension_seo_contributions(array $page): array
 {
+    // No enabled plugin can contribute; skip the runtime lookup entirely. Seo
+    // providers run on every rendered page, so this is the common fast path.
+    if (extension_runtime_plugins() === []) return [];
     extension_runtime_load(null, 'seo_providers', 'seo_providers');
     $providers = array_values(extension_registry()['seo_providers']);
-    usort($providers, static fn(array $a, array $b): int => ($b['priority'] <=> $a['priority']) ?: ($a['plugin'] <=> $b['plugin']));
+    usort($providers, 'extension_compare_priority');
     $result = [];
     foreach ($providers as $entry) {
         if (extension_plugin_degraded($entry['plugin'])) continue;
@@ -1172,7 +1231,7 @@ function extension_authentication_decision(array $user, array $request): Authent
 {
     extension_runtime_load(null, 'authentication_providers', 'authentication_providers');
     $providers = array_values(extension_registry()['authentication_providers']);
-    usort($providers, static fn(array $a, array $b): int => ($b['priority'] <=> $a['priority']) ?: ($a['plugin'] <=> $b['plugin']));
+    usort($providers, 'extension_compare_priority');
     foreach ($providers as $entry) {
         if (extension_plugin_degraded($entry['plugin'])) continue;
         $payload = [
@@ -1265,6 +1324,7 @@ function extension_post_actions(): array
 {
     static $cached = null;
     if ($cached !== null) return $cached;
+    if (extension_runtime_plugins() === []) return $cached = [];
     extension_runtime_load(null, 'post_actions', 'post_actions');
     $items = [];
     foreach (extension_registry()['post_actions'] as $entry) if (!extension_plugin_degraded($entry['plugin'])) $items[] = $entry['action'];
@@ -1274,6 +1334,8 @@ function extension_post_actions(): array
 
 function extension_render_post_actions(?PostView $view = null): string
 {
+    // Called once per reply for signed-in readers; short-circuit on plugin-less sites.
+    if (extension_runtime_plugins() === []) return '';
     $primary = '';
     $menu = '';
     foreach (extension_post_actions() as $action) {
@@ -1298,10 +1360,22 @@ function extension_render_post_actions(?PostView $view = null): string
     return $primary.($menu === '' ? '' : '<details class="extension-post-action-menu"><summary>更多</summary>'.$menu.'</details>');
 }
 
+function extension_normalize_legacy_post_html(string $html): string
+{
+    // 旧版 Markdown 插件把表格对齐写成行内 style，严格 CSP 会拦截；读取时统一迁移为 class。
+    static $map = [
+        'style="text-align:left"' => 'class="md-align-left"',
+        'style="text-align:center"' => 'class="md-align-center"',
+        'style="text-align:right"' => 'class="md-align-right"',
+    ];
+    return strtr($html, $map);
+}
+
 function extension_decorate_post(PostView $view): PostViewDraft
 {
+    $draft = new PostViewDraft(extension_normalize_legacy_post_html((string)($view->post['body_html'] ?? '')));
+    if (extension_runtime_plugins() === []) return $draft;
     extension_runtime_load(null, 'post_views', 'post_views');
-    $draft = new PostViewDraft((string)($view->post['body_html'] ?? ''));
     foreach (extension_registry()['post_views'] as $entry) {
         if (extension_plugin_degraded($entry['plugin'])) continue;
         $next = extension_item_callback($entry['plugin'], 'post view decorator', $entry['handler'], [$view, $draft, new PluginPreloadContext($entry['plugin'], 'topic.replies', [])]);
@@ -1313,6 +1387,8 @@ function extension_decorate_post(PostView $view): PostViewDraft
 
 function extension_topic_title_suffix(TopicListItem $item): string
 {
+    // Runs once per feed row; plugin-less installs must not pay a runtime lookup.
+    if (extension_runtime_plugins() === []) return '';
     extension_runtime_load(null, 'topic_lists', 'topic_lists');
     $html = '';
     foreach (extension_registry()['topic_title_suffixes'] as $entry) {
@@ -1327,6 +1403,8 @@ function extension_topic_title_suffix(TopicListItem $item): string
 
 function extension_topic_list_columns(TopicListItem $item): string
 {
+    // Runs once per feed row; plugin-less installs must not pay a runtime lookup.
+    if (extension_runtime_plugins() === []) return '';
     extension_runtime_load(null, 'topic_lists', 'topic_lists');
     $html = '';
     foreach (extension_registry()['topic_list_columns'] as $entry) {
@@ -1403,7 +1481,7 @@ function extension_apply_profile_command(UserProfileDraft $draft, array $context
 
 function extension_apply_update_command(string $command, PostUpdateDraft $draft, array $context): PostUpdateDraft
 {
-    if (!in_array($command, ['topic.update', 'post.update'], true)) throw new InvalidArgumentException('Unknown update command.');
+    if (!in_array($command, PluginApiCapabilities::UPDATE_COMMANDS, true)) throw new InvalidArgumentException('Unknown update command.');
     extension_runtime_load(null, 'commands', $command);
     foreach (extension_registry()['commands'][$command] ?? [] as $entry) {
         if (extension_plugin_degraded($entry['plugin'])) continue;
@@ -1430,6 +1508,9 @@ function extension_apply_delete_command(DeleteRequest $request, array $context):
 
 function extension_permits(string $ability, array|PolicyContext $context): bool
 {
+    // Authorization runs for every row/category/post; with no enabled plugin
+    // there is no policy that could deny the ability.
+    if (extension_runtime_plugins() === []) return true;
     extension_runtime_load(null, 'policies', $ability);
     $context = $context instanceof PolicyContext ? $context : new PolicyContext($ability, $context);
     foreach (extension_registry()['policies'][$ability] ?? [] as $entry) {
@@ -1455,12 +1536,15 @@ function extension_authorize(string $ability, array|PolicyContext $context): voi
 
 function extension_authorize_speaking(array $actor, string $action, array $subject = []): void
 {
-    if (!in_array($action, ['topic.create', 'topic.reply', 'topic.edit', 'post.edit'], true)) throw new InvalidArgumentException('Invalid speaking action.');
+    if (!in_array($action, PluginApiCapabilities::SPEAKING_ACTIONS, true)) throw new InvalidArgumentException('Invalid speaking action.');
     extension_authorize('user.can_speak', ['actor'=>$actor, 'action'=>$action] + $subject);
 }
 
 function extension_manifest_permissions(array $manifest): array
 {
+    static $cache = [];
+    $key = hash('sha256', serialize($manifest['permissions'] ?? []));
+    if (array_key_exists($key, $cache)) return $cache[$key];
     $permissions = $manifest['permissions'] ?? null;
     if (!is_array($permissions) || count($permissions) > 16) throw new RuntimeException('Plugin permissions must be a valid array.');
     foreach ($permissions as $permission) {
@@ -1469,7 +1553,7 @@ function extension_manifest_permissions(array $manifest): array
         }
     }
     if (count($permissions) !== count(array_unique($permissions))) throw new RuntimeException('Plugin permissions must not contain duplicates.');
-    return $permissions;
+    return $cache[$key] = $permissions;
 }
 
 final class ExtensionLink
@@ -1534,14 +1618,19 @@ function extension_manifest_entry_defaults(array $manifest): array
 
 function extension_manifest_named_capabilities(array $manifest, string $field, array $allowed): array
 {
+    static $cache = [];
+    $key = $field."\0".hash('sha256', serialize($manifest[$field] ?? []));
+    if (array_key_exists($key, $cache)) return $cache[$key];
     $items = $manifest[$field] ?? [];
     if (!is_array($items) || array_diff($items, $allowed) || count($items) !== count(array_unique($items))) throw new RuntimeException('Plugin '.$field.' declaration is invalid.');
-    return array_values($items);
+    return $cache[$key] = array_values($items);
 }
 
 function extension_service_contract(string $service): string
 {
-    return match ($service) {
+    static $cache = [];
+    if (array_key_exists($service, $cache)) return $cache[$service];
+    return $cache[$service] = match ($service) {
         'topic-view-counter' => TopicViewCounter::class,
         default => throw new InvalidArgumentException('Unknown plugin service: '.$service),
     };
@@ -1549,27 +1638,39 @@ function extension_service_contract(string $service): string
 
 function extension_manifest_services(array $manifest): array
 {
+    static $cache = [];
+    $raw = array_key_exists('services', $manifest) ? $manifest['services'] : '__none__';
+    $key = hash('sha256', serialize($raw));
+    if (array_key_exists($key, $cache)) return $cache[$key];
     $services = $manifest['services'] ?? [];
     if (!is_array($services) || !array_is_list($services) || count($services) > 32 || count($services) !== count(array_unique($services))) throw new RuntimeException('Plugin services declaration is invalid.');
     foreach ($services as $service) {
         if (!is_string($service)) throw new RuntimeException('Plugin services declaration is invalid.');
         extension_service_contract($service);
     }
-    return $services;
+    return $cache[$key] = $services;
 }
 
 function extension_manifest_extension_flags(array $manifest): array
 {
+    static $cache = [];
+    $raw = array_key_exists('extensions', $manifest) ? $manifest['extensions'] : '__none__';
+    $key = hash('sha256', serialize($raw));
+    if (array_key_exists($key, $cache)) return $cache[$key];
     $flags = $manifest['extensions'] ?? [];
     if (!is_array($flags)) throw new RuntimeException('Plugin extensions declaration is invalid.');
-    $allowed = ['post_actions', 'post_views', 'topic_lists', 'profile_tabs', 'public_profile_tabs', 'notification_tabs', 'notification_presenters', 'avatar_providers', 'seo_providers', 'authentication_providers', 'navigation_links', 'search', 'tasks'];
+    $allowed = PluginApiCapabilities::EXTENSION_FLAGS;
     if (array_diff(array_keys($flags), $allowed)) throw new RuntimeException('Plugin extensions declaration is invalid.');
     foreach ($flags as $enabled) if (!is_bool($enabled)) throw new RuntimeException('Plugin extensions declaration is invalid.');
-    return $flags + array_fill_keys($allowed, false);
+    return $cache[$key] = $flags + array_fill_keys($allowed, false);
 }
 
 function extension_manifest_signals(array $manifest, string $id): array
 {
+    static $cache = [];
+    $raw = array_key_exists('signals', $manifest) ? $manifest['signals'] : '__none__';
+    $key = $id."\0".hash('sha256', serialize($raw));
+    if (array_key_exists($key, $cache)) return $cache[$key];
     $signals = $manifest['signals'] ?? [];
     if (!is_array($signals) || array_diff(array_keys($signals), ['publishes', 'subscribes'])) throw new RuntimeException('Plugin signals declaration is invalid.');
     $valid = ['publishes'=>[], 'subscribes'=>[]];
@@ -1583,7 +1684,7 @@ function extension_manifest_signals(array $manifest, string $id): array
             $valid[$kind][] = $signal;
         }
     }
-    return $valid;
+    return $cache[$key] = $valid;
 }
 
 function extension_declared_links(string $surface): array
@@ -1918,7 +2019,8 @@ function extension_config_decode(string $json): array
 
 function extension_manifest_hook_keys(): array
 {
-    return ['boot'=>'boot', 'middleware'=>'middleware', 'slot'=>'slots', 'preload'=>'preloads', 'event'=>'events', 'renderer'=>'renderers', 'filter'=>'filters', 'selection'=>'selections', 'read_transform'=>'read_transforms', 'view'=>'views'];
+    static $map = ['boot'=>'boot', 'middleware'=>'middleware', 'slot'=>'slots', 'preload'=>'preloads', 'event'=>'events', 'renderer'=>'renderers', 'filter'=>'filters', 'selection'=>'selections', 'read_transform'=>'read_transforms', 'view'=>'views'];
+    return $map;
 }
 
 function extension_validate_priority(int $priority): void
@@ -1926,24 +2028,36 @@ function extension_validate_priority(int $priority): void
     if ($priority < -1000 || $priority > 1000) throw new InvalidArgumentException('Invalid plugin priority.');
 }
 
+/**
+ * Shared ordering for registry entries: higher priority first, then plugin id
+ * as a stable tiebreaker. Centralised so every registrar sorts identically.
+ */
+function extension_compare_priority(array $a, array $b): int
+{
+    return ($b['priority'] <=> $a['priority']) ?: (($a['plugin'] ?? '') <=> ($b['plugin'] ?? ''));
+}
+
 function extension_manifest_hooks(array $manifest, string $kind): array
 {
-    if ($kind === 'signals') return extension_manifest_signals($manifest, (string)($manifest['id'] ?? ''))['subscribes'];
-    if ($kind === 'commands') return extension_manifest_named_capabilities($manifest, 'commands', ['topic.create', 'reply.create', 'topic.update', 'post.update', 'post.delete', 'user.profile.update']);
-    if ($kind === 'policies') return extension_manifest_named_capabilities($manifest, 'policies', ['category.view', 'topic.view', 'attachment.download', 'topic.create', 'topic.reply', 'topic.edit', 'post.edit', 'topic.delete', 'post.delete', 'profile.view', 'user.username_reserved', 'user.can_speak']);
-    if ($kind === 'services') return extension_manifest_services($manifest);
-    if (in_array($kind, ['post_actions', 'post_views', 'topic_lists', 'profile_tabs', 'public_profile_tabs', 'notification_tabs', 'notification_presenters', 'avatar_providers', 'seo_providers', 'authentication_providers', 'navigation_links', 'search', 'tasks'], true)) return !empty(extension_manifest_extension_flags($manifest)[$kind]) ? [$kind === 'tasks' ? 'registered' : $kind] : [];
-    $key = extension_manifest_hook_keys()[$kind] ?? throw new InvalidArgumentException('Invalid plugin hook kind.');
+    static $cache = [];
+    $key = $kind."\0".hash('sha256', serialize($manifest));
+    if (array_key_exists($key, $cache)) return $cache[$key];
+    if ($kind === 'signals') return $cache[$key] = extension_manifest_signals($manifest, (string)($manifest['id'] ?? ''))['subscribes'];
+    if ($kind === 'commands') return $cache[$key] = extension_manifest_named_capabilities($manifest, 'commands', PluginApiCapabilities::COMMANDS);
+    if ($kind === 'policies') return $cache[$key] = extension_manifest_named_capabilities($manifest, 'policies', PluginApiCapabilities::POLICIES);
+    if ($kind === 'services') return $cache[$key] = extension_manifest_services($manifest);
+    if (in_array($kind, PluginApiCapabilities::EXTENSION_FLAGS, true)) return $cache[$key] = !empty(extension_manifest_extension_flags($manifest)[$kind]) ? [$kind === 'tasks' ? 'registered' : $kind] : [];
+    $hk = extension_manifest_hook_keys()[$kind] ?? throw new InvalidArgumentException('Invalid plugin hook kind.');
     $declarations = $manifest['hooks'] ?? [];
     if (!is_array($declarations) || array_diff_key($declarations, array_flip(extension_manifest_hook_keys()))) throw new RuntimeException('Unknown or invalid plugin hook declaration.');
-    $hooks = array_key_exists($key, $declarations) ? $declarations[$key] : [];
-    if (!is_array($hooks) || !array_is_list($hooks)) throw new RuntimeException('Plugin '.$key.' declaration must be a list.');
+    $hooks = array_key_exists($hk, $declarations) ? $declarations[$hk] : [];
+    if (!is_array($hooks) || !array_is_list($hooks)) throw new RuntimeException('Plugin '.$hk.' declaration must be a list.');
     foreach ($hooks as $hook) {
-        if (!is_string($hook) || !preg_match('/^[a-z][a-z0-9._-]{1,63}$/', $hook)) throw new RuntimeException('Invalid plugin '.$key.' declaration.');
-        if (!extension_hook_contract($kind, $hook)) throw new RuntimeException('Unknown plugin '.$key.' declaration: '.$hook);
+        if (!is_string($hook) || !preg_match('/^[a-z][a-z0-9._-]{1,63}$/', $hook)) throw new RuntimeException('Invalid plugin '.$hk.' declaration.');
+        if (!extension_hook_contract($kind, $hook)) throw new RuntimeException('Unknown plugin '.$hk.' declaration: '.$hook);
     }
-    if (count($hooks) !== count(array_unique($hooks))) throw new RuntimeException('Duplicate plugin '.$key.' declaration.');
-    return $hooks;
+    if (count($hooks) !== count(array_unique($hooks))) throw new RuntimeException('Duplicate plugin '.$hk.' declaration.');
+    return $cache[$key] = $hooks;
 }
 
 /** Slots explicitly safe to include in an anonymous public-page cache. */
@@ -1965,7 +2079,11 @@ function extension_manifest_anonymous_cache_slots(array $manifest): array
 
 function extension_manifest_assets(array $manifest): ?array
 {
-    if (!array_key_exists('assets', $manifest)) return null;
+    static $cache = [];
+    $raw = array_key_exists('assets', $manifest) ? $manifest['assets'] : '__none__';
+    $key = hash('sha256', serialize($raw));
+    if (array_key_exists($key, $cache)) return $cache[$key];
+    if (!array_key_exists('assets', $manifest)) return $cache[$key] = null;
     if (!is_array($manifest['assets'])) throw new RuntimeException('Plugin assets declaration must be an array.');
     $assets = [];
     foreach ($manifest['assets'] as $asset) {
@@ -1974,19 +2092,18 @@ function extension_manifest_assets(array $manifest): ?array
         $path = $asset['path'] ?? '';
         if (!is_string($path) || !preg_match('~^[A-Za-z0-9_-]+(?:/[A-Za-z0-9._-]+)*\.(css|js)$~D', $path, $match)) throw new RuntimeException('Invalid plugin asset declaration.');
         $pages = extension_asset_pages($asset['pages'] ?? ['all']);
-        // Common JS must be a self-contained classic script. Common CSS must not depend on its source URL.
         $common = $asset['common'] ?? false;
         if (!is_bool($common) || ($common && $pages !== ['all'])) throw new RuntimeException('Common assets must be declared for all pages.');
         if (isset($assets[$path]) && $assets[$path]['common'] !== $common) throw new RuntimeException('Conflicting common asset declarations.');
         $pages = array_values(array_unique(array_merge($assets[$path]['pages'] ?? [], $pages)));
         $assets[$path] = ['path'=>$path, 'type'=>$match[1], 'pages'=>$pages, 'common'=>$common];
     }
-    return array_values($assets);
+    return $cache[$key] = array_values($assets);
 }
 
 function extension_asset_pages(array $pages): array
 {
-    $allowed = ['all','manual','home','category','topic.view','topic.create','post.edit','profile','member','search','plugin','admin'];
+    static $allowed = ['all','manual','home','category','topic.view','topic.create','post.edit','account.login','account.register','profile','member','search','messages','plugin','admin'];
     if (!$pages || count($pages) > 16) throw new InvalidArgumentException('Invalid plugin asset page declaration.');
     foreach ($pages as $page) if (!is_string($page) || !in_array($page, $allowed, true)) throw new InvalidArgumentException('Invalid plugin asset page declaration.');
     return array_values(array_unique($pages));
@@ -1997,7 +2114,7 @@ function extension_asset_matches(array $asset, string $path): bool
     $surfaces = ['all'];
     if ($path === '/new') $surfaces[] = 'topic.create';
     elseif (preg_match('~^/p/[0-9]+/edit$~', $path)) $surfaces[] = 'post.edit';
-    elseif (str_starts_with($path, '/plugin/')) $surfaces[] = 'plugin';
+    elseif (str_starts_with($path, '/plugin/') || extension_public_route_plugin($path) !== null) $surfaces[] = 'plugin';
     elseif ($path === '/admin' || str_starts_with($path, '/admin/')) $surfaces[] = 'admin';
     else $surfaces[] = theme_asset_surface($path);
     return (bool)array_intersect($asset['pages'] ?? ['all'], $surfaces);
@@ -2043,25 +2160,34 @@ function extension_plugin_manifest(string $id): ?array
     static $cache = [];
     if (!preg_match('/\A[a-z][a-z0-9_-]{1,31}\z/', $id)) return null;
     $generation = cache_version('plugins');
+    // This manifest is resolved many times per request (indexes, assets,
+    // routes, slots). Once validated for the current plugin generation, reuse
+    // it without repeating APCu reads and file stat calls.
+    if (($cache[$id]['generation'] ?? null) === $generation && is_array($cache[$id]['manifest'] ?? null)) {
+        return $cache[$id]['manifest'];
+    }
     $runtimeManifest = null;
     if (\LiteBBS\Framework\RuntimeCache::get('plugin-manifest:'.$generation.':'.$id, $runtimeManifest) && is_array($runtimeManifest)) {
-        $cache[$id] = ['signature'=>'runtime', 'manifest'=>$runtimeManifest];
+        $cache[$id] = ['generation'=>$generation, 'signature'=>'runtime', 'manifest'=>$runtimeManifest];
         return $runtimeManifest;
     }
     $directory = dirname(__DIR__).'/plugins/'.$id;
     $file = is_link($directory) ? null : extension_secure_runtime_file($directory, 'plugin.json');
     if ($file === null) return null;
     $signature = (string)@filemtime($file).':'.(string)@filectime($file).':'.(string)@filesize($file);
-    if (($cache[$id]['signature'] ?? null) === $signature) return $cache[$id]['manifest'];
+    if (($cache[$id]['signature'] ?? null) === $signature) {
+        $cache[$id]['generation'] = $generation;
+        return $cache[$id]['manifest'];
+    }
     try {
         $shared = read_cache('plugin-manifest:v1:'.$id.':'.hash('sha256', $signature), 3600);
         if (isset($shared[0]) && is_array($shared[0])) {
-            $cache[$id] = ['signature'=>$signature, 'manifest'=>$shared[0]];
+            $cache[$id] = ['generation'=>$generation, 'signature'=>$signature, 'manifest'=>$shared[0]];
             \LiteBBS\Framework\RuntimeCache::put('plugin-manifest:'.$generation.':'.$id, $shared[0], 5);
             return $cache[$id]['manifest'];
         }
         $manifest = json_decode((string)file_get_contents($file), true, 32, JSON_THROW_ON_ERROR);
-        $cache[$id] = ['signature'=>$signature, 'manifest'=>is_array($manifest) ? $manifest : null];
+        $cache[$id] = ['generation'=>$generation, 'signature'=>$signature, 'manifest'=>is_array($manifest) ? $manifest : null];
         if (is_array($manifest)) {
             write_cache('plugin-manifest:v1:'.$id.':'.hash('sha256', $signature), [$manifest], 3600);
             \LiteBBS\Framework\RuntimeCache::put('plugin-manifest:'.$generation.':'.$id, $manifest, 5);
@@ -2069,7 +2195,7 @@ function extension_plugin_manifest(string $id): ?array
         return $cache[$id]['manifest'];
     } catch (Throwable $error) {
         error_log('extension manifest '.$id.' failed: '.$error->getMessage());
-        $cache[$id] = ['signature'=>$signature, 'manifest'=>null];
+        $cache[$id] = ['generation'=>$generation, 'signature'=>$signature, 'manifest'=>null];
         return null;
     }
 }
@@ -2087,6 +2213,18 @@ function extension_runtime_plugins(): array
     $generation = cache_version('plugins');
     if (isset($eligible[$generation])) return $eligible[$generation];
 
+    // Eligibility depends only on the plugin generation and on-disk manifests.
+    // Manifests are themselves cached for a few seconds, so a matching short TTL
+    // lets a busy worker skip re-resolving dependencies, core-version checks and
+    // the per-request skip logging on every request. Admin enable/disable/upgrade
+    // bumps the generation (immediate recompute); manual disk edits stay bounded
+    // by the same window as the manifest cache.
+    $runtimeKey = 'runtime-plugins:v1:'.$generation;
+    $cached = null;
+    if (\LiteBBS\Framework\RuntimeCache::get($runtimeKey, $cached) && is_array($cached)) {
+        return $eligible[$generation] = $cached;
+    }
+
     $enabled = array_column(extension_enabled_plugins(), null, 'name');
     $versions = [];
     foreach ($enabled as $id => $record) $versions[$id] = ['version'=>(string)$record['version'], 'enabled'=>true];
@@ -2099,7 +2237,7 @@ function extension_runtime_plugins(): array
             $core = $manifest['requires']['core'] ?? null;
             if (($manifest['schema'] ?? null) !== 1 || ($manifest['id'] ?? null) !== $id || !is_string($version)
                 || !preg_match('/\A\d+\.\d+\.\d+\z/', $version) || $version !== $record['version']) {
-                throw new RuntimeException('Deployed plugin manifest must match the installed ID and version.');
+                throw new RuntimeException('Deployed plugin manifest must match the installed ID and version (deployed '.($manifest['id'] ?? '?').' '.(is_string($version) ? $version : '?').', installed '.$id.' '.(string)$record['version'].').');
             }
             if (!is_string($core) || !extension_supports_core($core)) throw new RuntimeException('Plugin is incompatible with this core version.');
             $report = extension_dependency_report($id, $manifest, true, $versions);
@@ -2120,6 +2258,7 @@ function extension_runtime_plugins(): array
             error_log('extension plugin '.$id.' skipped: a dependency is unavailable at runtime.');
         }
     } while ($changed);
+    \LiteBBS\Framework\RuntimeCache::put($runtimeKey, $plugins, 5);
     return $eligible[$generation] = $plugins;
 }
 
@@ -2145,6 +2284,14 @@ function extension_candidate_plugins(string $kind, ?string $hook): array
     return $indexes[$scanKey][$hook] ?? [];
 }
 
+function extension_has_slot_plugins(string ...$slots): bool
+{
+    foreach ($slots as $slot) {
+        if (extension_candidate_plugins('slot', $slot) !== []) return true;
+    }
+    return false;
+}
+
 function extension_validate_public_plugin_route(string $id, array $methods, string $pattern): void
 {
     if (!$methods || array_diff($methods, ['GET','HEAD','POST','PUT','PATCH','DELETE','OPTIONS']) || count($methods) !== count(array_unique($methods))) throw new InvalidArgumentException('Invalid plugin route methods.');
@@ -2162,7 +2309,7 @@ function extension_public_route_plugin(string $path): ?string
     $prefix = $match[1];
     // These built-in namespaces can never be valid V2 plugin prefixes. Avoid
     // loading the enabled-plugin registry on every normal forum request.
-    if (in_array($prefix, ['admin','plugin','plugin-assets','assets','uploads','install','login','logout','register','me','new','search','market','robots','sitemap','t','c','u','p','avatar','messages','topic','post','report','user'], true)) return null;
+    if (in_array($prefix, extension_reserved_route_prefixes(), true)) return null;
     static $maps = [];
     $version = cache_version('plugins');
     if (!isset($maps[$version])) {
@@ -2214,7 +2361,7 @@ function extension_resolve_service(string $service, callable $defaultFactory, \L
     $contract = extension_service_contract($service);
     extension_runtime_load(null, 'services', $service);
     $entries = extension_registry()['services'][$service] ?? [];
-    if (count($entries) > 1) usort($entries, static fn(array $a,array $b):int => ($b['priority'] <=> $a['priority']) ?: ($a['plugin'] <=> $b['plugin']));
+    if (count($entries) > 1) usort($entries, 'extension_compare_priority');
     $replacements = array_values(array_filter($entries, static fn(array $entry):bool => $entry['mode'] === 'replace'));
     if (count($replacements) > 1) throw new RuntimeException('Multiple plugins replace service '.$service.': '.implode(', ', array_column($replacements, 'plugin')));
     $instance = $replacements ? ($replacements[0]['factory'])($container) : $defaultFactory($container);
@@ -2312,8 +2459,8 @@ function extension_runtime_load(?string $onlyPlugin = null, ?string $hookKind = 
             extension_manifest_admin_path($manifest, $id);
             extension_manifest_public_route_prefix($manifest);
             $declaredSignals = extension_manifest_signals($manifest, $id);
-            $declaredCommands = extension_manifest_named_capabilities($manifest, 'commands', ['topic.create', 'reply.create', 'topic.update', 'post.update', 'post.delete', 'user.profile.update']);
-            $declaredPolicies = extension_manifest_named_capabilities($manifest, 'policies', ['category.view', 'topic.view', 'attachment.download', 'topic.create', 'topic.reply', 'topic.edit', 'post.edit', 'topic.delete', 'post.delete', 'profile.view', 'user.username_reserved', 'user.can_speak']);
+            $declaredCommands = extension_manifest_named_capabilities($manifest, 'commands', PluginApiCapabilities::COMMANDS);
+            $declaredPolicies = extension_manifest_named_capabilities($manifest, 'policies', PluginApiCapabilities::POLICIES);
             $declaredServices = extension_manifest_services($manifest);
             $declaredExtensions = extension_manifest_extension_flags($manifest);
             require_once $entryFile;
@@ -2337,7 +2484,7 @@ function extension_runtime_load(?string $onlyPlugin = null, ?string $hookKind = 
             if (array_diff(array_keys($temporary['commands']), $declaredCommands) || array_diff($declaredCommands, array_keys($temporary['commands']))) throw new RuntimeException('Plugin command registrations must exactly match its manifest declaration.');
             if (array_diff(array_keys($temporary['policies']), $declaredPolicies) || array_diff($declaredPolicies, array_keys($temporary['policies']))) throw new RuntimeException('Plugin policy registrations must exactly match its manifest declaration.');
             if (array_diff(array_keys($temporary['services']), $declaredServices) || array_diff($declaredServices, array_keys($temporary['services']))) throw new RuntimeException('Plugin service registrations must exactly match its manifest declaration.');
-            foreach (['post_actions', 'post_views', 'topic_lists', 'profile_tabs', 'public_profile_tabs', 'notification_tabs', 'notification_presenters', 'avatar_providers', 'seo_providers', 'authentication_providers', 'navigation_links', 'search', 'tasks'] as $extension) {
+            foreach (PluginApiCapabilities::EXTENSION_FLAGS as $extension) {
                 $registered = $extension === 'post_actions' ? !empty($temporary['post_actions']) || !empty($temporary['post_action_providers']) : ($extension === 'topic_lists' ? !empty($temporary['topic_title_suffixes']) || !empty($temporary['topic_list_columns']) : !empty($temporary[$extension]));
                 if ((bool)$declaredExtensions[$extension] !== $registered) throw new RuntimeException('Plugin '.$extension.' registrations must match its manifest declaration.');
             }
@@ -2362,7 +2509,7 @@ function extension_runtime_load(?string $onlyPlugin = null, ?string $hookKind = 
     if ($registryChanged) {
         foreach (['boot','middleware','slots','renderers','filters','selections','read_transforms','views','commands','policies','post_action_providers','post_views','topic_title_suffixes'] as $kind) {
             foreach ($registry[$kind] as &$entries) {
-                if (count($entries) > 1) usort($entries, static fn(array $a, array $b): int => ($b['priority'] <=> $a['priority']) ?: (($a['plugin'] ?? '') <=> ($b['plugin'] ?? '')));
+                if (count($entries) > 1) usort($entries, 'extension_compare_priority');
             }
             unset($entries);
         }
@@ -2478,6 +2625,7 @@ function extension_asset_required(string $plugin, string $path): bool
 
 function extension_request_before(\LiteBBS\Framework\Request $request): ?\LiteBBS\Framework\Response
 {
+    if (extension_runtime_plugins() === []) return null;
     extension_runtime_load(null, 'middleware', 'request.before');
     foreach (extension_registry()['middleware']['request.before'] ?? [] as $entry) {
         if (extension_plugin_degraded($entry['plugin'])) continue;
@@ -2509,6 +2657,7 @@ function extension_request_before(\LiteBBS\Framework\Request $request): ?\LiteBB
 
 function extension_request_boot(\LiteBBS\Framework\Request $request): void
 {
+    if (extension_runtime_plugins() === []) return;
     extension_runtime_load(null, 'boot', 'request.start');
     foreach (extension_registry()['boot']['request.start'] ?? [] as $entry) {
         if (extension_plugin_degraded($entry['plugin'])) continue;
@@ -2550,12 +2699,55 @@ function extension_plugin_management_page(string $id, ?string $pageName = null, 
     return $pageName === null ? $fallback : null;
 }
 
+/**
+ * Internal memo key for a repeated slot/preload view. Position is identified
+ * by stable row ids instead of serialising post bodies, so large HTML payloads
+ * never get copied for cache bookkeeping. Not part of the plugin API.
+ */
+function extension_view_memo_key(string $prefix, array $view): string
+{
+    if (isset($view['post']['id'])) {
+        return $prefix.':p'.(int)$view['post']['id'].':f'.(int)($view['floor'] ?? 0);
+    }
+    $topicId = isset($view['topic']['id']) ? (int)$view['topic']['id'] : 0;
+    $range = '';
+    foreach (['posts', 'topics', 'notifications'] as $field) {
+        if (!isset($view[$field]) || !is_array($view[$field]) || !$view[$field]) continue;
+        $first = reset($view[$field]);
+        $last = end($view[$field]);
+        $range = ':'.count($view[$field]).':'
+            .(is_array($first) ? (int)($first['id'] ?? 0) : 0).'-'
+            .(is_array($last) ? (int)($last['id'] ?? 0) : 0);
+        break;
+    }
+    if ($topicId > 0) return $prefix.':t'.$topicId.$range;
+    if ($range !== '') return $prefix.':n'.$range;
+    try { return $prefix.':'.substr(hash('sha256', serialize($view)), 0, 16); }
+    catch (Throwable) { return $prefix; }
+}
+
 function extension_slot(string $slot, array $view = []): string
 {
+    // One slot renders at most once per request. Theme layouts and the core
+    // fallback layout both request global slots, while per-item slots repeat
+    // once per row; memoising stops the same renderer and its queries running
+    // twice for the same position.
+    static $perItemSlots = ['post.before'=>true, 'post.after-body'=>true, 'post.after'=>true];
+    // Fail fast when nothing can render here. Sites without plugin slots then
+    // avoid all per-post bookkeeping; declared link surfaces still render.
+    $entries = extension_candidate_plugins('slot', $slot);
+    $linkSurface = in_array($slot, ExtensionLink::SURFACES, true);
+    if ($entries === [] && !$linkSurface) return '';
+
+    $state =& request_cache_state();
+    $memoKey = '@extension-slot:'.$slot;
+    if (isset($perItemSlots[$slot])) $memoKey = extension_view_memo_key($memoKey, $view);
+    if ($memoKey !== '' && array_key_exists($memoKey, $state)) return (string)$state[$memoKey];
+
     $registry =& extension_registry();
     extension_runtime_load(null, 'slot', $slot);
     $entries = $registry['slots'][$slot] ?? [];
-    $html = in_array($slot, ExtensionLink::SURFACES, true) ? extension_render_links($slot, $view['viewer'] ?? $view['user'] ?? null, $view) : '';
+    $html = $linkSurface ? extension_render_links($slot, $view['viewer'] ?? $view['user'] ?? null, $view) : '';
     foreach ($entries as $entry) {
         if (extension_plugin_degraded($entry['plugin'])) continue;
         $started = microtime(true);
@@ -2573,11 +2765,19 @@ function extension_slot(string $slot, array $view = []): string
             extension_plugin_failure($entry['plugin']);
         }
     }
+    if ($memoKey !== '') $state[$memoKey] = $html;
     return $html;
 }
 
 function extension_preload(string $slot, array $view = []): void
 {
+    // Skip all bookkeeping when no plugin preloads this slot. This keeps the
+    // core read pages free of view hashing on sites without plugins.
+    if (extension_candidate_plugins('preload', $slot) === []) return;
+    $state =& request_cache_state();
+    $memoKey = extension_view_memo_key('@extension-preload:'.$slot, $view);
+    if (isset($state[$memoKey])) return;
+    $state[$memoKey] = true;
     extension_runtime_load(null, 'preload', $slot);
     foreach (extension_registry()['preloads'][$slot] ?? [] as $entry) {
         if (extension_plugin_degraded($entry['plugin'])) continue;
@@ -2648,9 +2848,12 @@ function extension_event_or_fail(string $event, array $payload): void
 function extension_event_sync(string $event, array $payload): void
 {
     extension_validate_hook_payload($event,$payload);
-    $contract=extension_hook_contract('event',$event);static $deprecated=[];if(!empty($contract['sensitive'])&&!isset($deprecated[$event])){$deprecated[$event]=true;error_log('deprecated sensitive extension event dispatched: '.$event);}
     extension_runtime_load(null, 'event', $event);
-    foreach (extension_registry()['events'][$event] ?? [] as $entry) {
+    $listeners=extension_registry()['events'][$event] ?? [];
+    // Deprecated events only need a warning when a legacy listener still handles
+    // them; otherwise the dispatch is a no-op and would flood the log on every delete.
+    $contract=extension_hook_contract('event',$event);static $deprecated=[];if($listeners&&!empty($contract['sensitive'])&&!isset($deprecated[$event])){$deprecated[$event]=true;error_log('deprecated sensitive extension event dispatched: '.$event);}
+    foreach ($listeners as $entry) {
         if (extension_plugin_degraded($entry['plugin'])) continue;
         $started=microtime(true);
         try { ($entry['listener'])($payload); if((microtime(true)-$started)>LITEBBS_EXTENSION_SYNC_CALLBACK_MAX_SECONDS){error_log('plugin sync event '.$entry['plugin'].' exceeded 10ms budget');extension_plugin_failure($entry['plugin']);} }
@@ -2698,6 +2901,26 @@ function extension_has_listeners(string $kind, string $hook): bool
     return $known[$key] = (bool)extension_candidate_plugins($kind, $hook);
 }
 
+/**
+ * Returns sorted event listeners for a given event. Intended for consumers
+ * (core, admin, workers) that must not touch the registry array directly.
+ */
+function extension_event_listeners(string $event): array
+{
+    extension_runtime_load(null, 'event', $event);
+    return extension_registry()['events'][$event] ?? [];
+}
+
+/**
+ * Returns admin pages registered by plugins. Intended for consumers (admin)
+ * that must not touch the registry array directly.
+ */
+function extension_admin_pages(): array
+{
+    extension_runtime_load(null, null, null);
+    return extension_registry()['admin_pages'] ?? [];
+}
+
 function extension_render_post_body(string $markdown, array $context = []): string
 {
     $registry =& extension_registry();
@@ -2723,6 +2946,9 @@ function extension_render_post_body(string $markdown, array $context = []): stri
 
 function extension_filter(string $filter, string $value, array $context = []): string
 {
+    // Filters include the whole rendered document; skip all bookkeeping when
+    // the deployment has no enabled plugins.
+    if (extension_runtime_plugins() === []) return $value;
     extension_runtime_load(null, 'filter', $filter);
     $contract = extension_hook_contract('filter', $filter);
     $strict = !empty($contract['strict']);
@@ -2939,6 +3165,11 @@ function plugin_apply_migrations(PDO $pdo,string $id,string $pluginDirectory,arr
         $recorded = $pdo->prepare('SELECT migration_id,checksum FROM plugin_migrations WHERE plugin_name=?');
         $recorded->execute([$id]);
         $checksums = $recorded->fetchAll(PDO::FETCH_KEY_PAIR);
+        // An explicit admin upgrade is the trust boundary for a changed migration
+        // file: the migration is already applied and will not run again, so refresh
+        // its ledger checksum instead of blocking the upgrade forever.
+        $rebased = [];
+        $allowChecksumRebase = $approvedByAdmin && $registration && version_compare((string)$manifest['version'], (string)$registration['version'], '>');
         $pending = [];
         foreach ($files as $file) {
             $migrationId = basename($file, '.php');
@@ -2949,7 +3180,11 @@ function plugin_apply_migrations(PDO $pdo,string $id,string $pluginDirectory,arr
             if (!is_string($source)) throw new RuntimeException('Cannot read migration: '.$migrationId);
             $checksum = hash('sha256', $source);
             if (isset($checksums[$migrationId])) {
-                if (!hash_equals($checksums[$migrationId], $checksum)) throw new RuntimeException('Applied migration checksum changed: '.$migrationId);
+                if (!hash_equals($checksums[$migrationId], $checksum)) {
+                    if (!$allowChecksumRebase) throw new RuntimeException('Applied migration checksum changed: '.$migrationId);
+                    error_log('plugin migration checksum re-baselined: '.$id.'/'.$migrationId);
+                    $rebased[$migrationId] = $checksum;
+                }
                 continue;
             }
             extension_validate_migration_source($source, $relative, $prefix);
@@ -3002,6 +3237,10 @@ function plugin_apply_migrations(PDO $pdo,string $id,string $pluginDirectory,arr
         }
         $tableExists=$pdo->prepare('SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=?');
         foreach($tables as $table){$tableExists->execute([$table]);if(!$tableExists->fetchColumn())throw new RuntimeException('Plugin migration did not create declared table: '.$table);}
+        if ($rebased) {
+            $updateChecksum=$pdo->prepare('UPDATE plugin_migrations SET checksum=? WHERE plugin_name=? AND migration_id=?');
+            foreach ($rebased as $migrationId=>$sum) $updateChecksum->execute([$sum,$id,$migrationId]);
+        }
         $finish=$pdo->prepare('UPDATE plugins SET version=?,enabled=? WHERE name=?');$finish->execute([(string)$manifest['version'],$targetEnabled?1:0,$id]);
     }finally{$release=$pdo->prepare('SELECT RELEASE_LOCK(?)');$release->execute([$lockName]);}
     if ($allowPending) extension_invalidate('plugins');
@@ -3026,54 +3265,64 @@ function extension_semver_valid(string $version): bool
 
 function extension_version_satisfies(string $version, string $constraint): bool
 {
-    if (!extension_semver_valid($version) || trim($constraint) === '') return false;
+    static $cache = [];
+    $key = $version."\0".$constraint;
+    if (array_key_exists($key, $cache)) return $cache[$key];
+    if (!extension_semver_valid($version) || trim($constraint) === '') return $cache[$key] = false;
     foreach (preg_split('/\s+/', trim($constraint)) ?: [] as $term) {
-        if (!preg_match('/^(\^|~|>=|<=|>|<|=)?(\d+\.\d+(?:\.\d+)?)$/', $term, $match)) return false;
+        if (!preg_match('/^(\^|~|>=|<=|>|<|=)?(\d+\.\d+(?:\.\d+)?)$/', $term, $match)) return $cache[$key] = false;
         $operator = $match[1] ?: '=';
         $target = substr_count($match[2], '.') === 1 ? $match[2].'.0' : $match[2];
         if ($operator === '^') {
             $parts = array_map('intval', explode('.', $target));
             $upper = $parts[0] > 0 ? ($parts[0] + 1).'.0.0' : '0.'.($parts[1] + 1).'.0';
-            if (!version_compare($version, $target, '>=') || !version_compare($version, $upper, '<')) return false;
+            if (!version_compare($version, $target, '>=') || !version_compare($version, $upper, '<')) return $cache[$key] = false;
         } elseif ($operator === '~') {
             $parts = array_map('intval', explode('.', $target));
-            if (!version_compare($version, $target, '>=') || !version_compare($version, $parts[0].'.'.($parts[1] + 1).'.0', '<')) return false;
-        } elseif (!version_compare($version, $target, $operator === '=' ? '==' : $operator)) return false;
+            if (!version_compare($version, $target, '>=') || !version_compare($version, $parts[0].'.'.($parts[1] + 1).'.0', '<')) return $cache[$key] = false;
+        } elseif (!version_compare($version, $target, $operator === '=' ? '==' : $operator)) return $cache[$key] = false;
     }
-    return true;
+    return $cache[$key] = true;
 }
 
 function extension_core_capabilities(): array
 {
-    return [
+    static $caps = [
         'admin.pages'=>'1.1.0', 'admin.plugin-pages'=>'1.0.0', 'forms'=>'1.0.0', 'jobs'=>'1.0.0', 'metrics'=>'1.0.0',
         'uploads'=>'1.0.0', 'notifications'=>'1.0.0', 'search'=>'1.0.0', 'user.fields'=>'1.0.0',
         'theme.views'=>'1.0.0', 'events.strict'=>'1.0.0', 'request.context'=>'1.0.0', 'request.middleware'=>'1.0.0',
         'response.json'=>'1.0.0', 'slots.expanded'=>'1.0.0',
     ];
+    return $caps;
 }
 
 function extension_manifest_relationships(array $manifest): array
 {
+    static $cache = [];
+    $key = hash('sha256', serialize($manifest));
+    if (array_key_exists($key, $cache)) return $cache[$key];
     $result = ['dependencies'=>[], 'conflicts'=>[], 'integrations'=>[], 'capabilities'=>[]];
-    foreach (array_keys($result) as $key) {
-        $items = $manifest[$key] ?? [];
-        if (!is_array($items) || count($items) > 64) throw new RuntimeException('Invalid plugin '.$key.' declaration.');
+    foreach (array_keys($result) as $k) {
+        $items = $manifest[$k] ?? [];
+        if (!is_array($items) || count($items) > 64) throw new RuntimeException('Invalid plugin '.$k.' declaration.');
         foreach ($items as $id=>$constraint) {
             if (is_int($id)) { $id = (string)$constraint; $constraint = '*'; }
-            if (!is_string($id) || !preg_match('/^[a-z][a-z0-9._-]{1,63}$/', $id) || !is_string($constraint)) throw new RuntimeException('Invalid plugin '.$key.' declaration.');
+            if (!is_string($id) || !preg_match('/^[a-z][a-z0-9._-]{1,63}$/', $id) || !is_string($constraint)) throw new RuntimeException('Invalid plugin '.$k.' declaration.');
             if ($constraint !== '*' && !extension_version_satisfies('999999.0.0', $constraint) && !preg_match('/^(?:\^|~|>=|<=|>|<|=)?\d+\.\d+(?:\.\d+)?(?:\s+(?:>=|<=|>|<|=)\d+\.\d+(?:\.\d+)?)*$/', $constraint)) throw new RuntimeException('Invalid version constraint for '.$id.'.');
-            $result[$key][$id] = $constraint;
+            $result[$k][$id] = $constraint;
         }
     }
-    return $result;
+    return $cache[$key] = $result;
 }
 
 function extension_installed_plugin_versions(): array
 {
+    static $cache = [];
+    $v = cache_version('plugins');
+    if (isset($cache[$v])) return $cache[$v];
     $versions = [];
     foreach (h('SELECT name,version,enabled FROM plugins')->fetchAll() as $row) $versions[(string)$row['name']] = ['version'=>(string)$row['version'], 'enabled'=>(bool)$row['enabled']];
-    return $versions;
+    return $cache[$v] = $versions;
 }
 
 function extension_dependency_report(string $id, array $manifest, bool $requireEnabled = true, ?array $installed = null): array

@@ -3,6 +3,13 @@ declare(strict_types=1);
 
 /** Administrative core update endpoint and verified GitHub release client. */
 
+function program_feedback_url(): string {
+    $config = load_config();
+    $configured = trim((string)($config['feedback_url'] ?? $config['forum_origin'] ?? ''));
+    if ($configured !== '') return $configured;
+    return 'https://bolgk.eu.org/';
+}
+
 function handle_admin_program_update(\LiteBBS\Framework\Request $request): void
 {
     $path = $request->path;
@@ -60,7 +67,7 @@ function handle_admin_program_update(\LiteBBS\Framework\Request $request): void
     $cacheMaintenance = '<section class="program-update-panel" aria-labelledby="cache-maintenance-heading"><h2 id="cache-maintenance-heading">缓存维护</h2><div class="program-update-panel-body"><p>清理超过 48 小时的旧缓存锁文件，每次最多清理 200 个。</p>'.(isset($query['cache_locks_cleaned']) && is_string($query['cache_locks_cleaned']) && ctype_digit($query['cache_locks_cleaned']) ? '<p class="program-update-notice" data-state="success">已清理 '.(int)$query['cache_locks_cleaned'].' 个旧缓存锁文件。</p>' : '').'<form method="post"><input type="hidden" name="csrf" value="'.$csrf.'"><input type="hidden" name="action" value="cleanup_cache_locks"><button type="submit">清理旧缓存锁</button></form></div></section>';
     $updatedResult = isset($query['program_updated']) && is_string($query['program_updated']) && ctype_digit($query['program_updated']) ? '已安装 '.$query['program_updated'].' 个程序文件。' : '';
     $status = $updatedResult !== '' ? $updatedResult : '尚未检查更新。';
-    $body = '<div class="program-update-page"><section class="program-update-panel" aria-labelledby="program-update-heading"><header class="program-update-heading"><h2 id="program-update-heading">程序文件</h2><a class="program-feedback-link" href="https://bolgk.eu.org/" target="_blank" rel="noopener noreferrer">BUG反馈 <span aria-hidden="true">↗</span></a></header><div class="program-update-panel-body" id="program-update"><dl class="program-update-info"><div><dt>核心版本</dt><dd><code>'.e(LITEBBS_VERSION).'</code></dd></div><div><dt>更新源</dt><dd><a href="https://github.com/'.e(program_update_repository()).'">GitHub <code>'.e(program_update_repository()).'</code></a></dd></div></dl><p>在线更新会替换官方核心发布文件及 database/schema.sql；不会替换 database/config.php、上传、缓存、插件或模板目录。</p><input type="hidden" id="program-update-csrf" value="'.$csrf.'"><p id="program-update-status" class="program-update-notice" data-state="'.($updatedResult !== '' ? 'success' : 'idle').'" role="status" aria-atomic="true">'.$status.'</p><progress id="program-update-progress" max="100" aria-label="程序更新进度" hidden></progress><div class="program-update-actions"><button type="button" class="primary" id="program-update-check">检查更新</button></div><div id="program-update-files"></div></div></section>'.$cacheMaintenance.admin_database_upgrade_panel($query).'</div><script src="/assets/js/admin-update.js?v='.asset_version(__DIR__.'/../assets/js/admin-update.js').'" defer></script>';
+    $body = '<div class="program-update-page"><section class="program-update-panel" aria-labelledby="program-update-heading"><header class="program-update-heading"><h2 id="program-update-heading">程序文件</h2><a class="program-feedback-link" href="'.e(program_feedback_url()).'" target="_blank" rel="noopener noreferrer">BUG反馈 <span aria-hidden="true">↗</span></a></header><div class="program-update-panel-body" id="program-update"><dl class="program-update-info"><div><dt>核心版本</dt><dd><code>'.e(LITEBBS_VERSION).'</code></dd></div><div><dt>更新源</dt><dd><a href="https://github.com/'.e(program_update_repository()).'">GitHub <code>'.e(program_update_repository()).'</code></a></dd></div></dl><p>在线更新会替换官方核心发布文件及 database/schema.sql；不会替换 database/config.php、上传、缓存、插件或模板目录。</p><input type="hidden" id="program-update-csrf" value="'.$csrf.'"><p id="program-update-status" class="program-update-notice" data-state="'.($updatedResult !== '' ? 'success' : 'idle').'" role="status" aria-atomic="true">'.$status.'</p><progress id="program-update-progress" max="100" aria-label="程序更新进度" hidden></progress><div class="program-update-actions"><button type="button" class="primary" id="program-update-check">检查更新</button></div><div id="program-update-files"></div></div></section>'.$cacheMaintenance.admin_database_upgrade_panel($query).'</div><script src="/assets/js/admin-update.js?v='.asset_version(__DIR__.'/../assets/js/admin-update.js').'" defer></script>';
     admin_page('程序更新', $body);
 }
 

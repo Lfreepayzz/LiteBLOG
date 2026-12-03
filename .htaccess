@@ -12,21 +12,38 @@ RedirectMatch 404 ^/share-packages/
 RewriteRule ^admin/?$ index.php [L]
 RewriteRule ^install/?$ install.php [L]
 RewriteRule ^install\.php$ - [L]
-RewriteRule ^litebbs-performance-check\.php$ - [L]
-RewriteRule ^litebbs-performance-probe\.txt$ - [L]
 <Files "install.php">
  CGIPassAuth On
 </Files>
 RewriteRule ^assets/(?:css|js)/[A-Za-z0-9._-]+\.(?:css|js)$ - [L]
 RewriteRule ^assets/index\.svg$ - [L]
+# Compress text responses on the wire (largest first-load win: theme/plugin CSS/JS).
+# PHP emits immutable Cache-Control for versioned assets; the static fast path
+# below sets the equivalent header for files it serves directly.
+<IfModule mod_deflate.c>
+ AddOutputFilterByType DEFLATE text/html text/plain text/css text/xml application/javascript application/json application/xml image/svg+xml
+</IfModule>
+# Theme CSS/JS: serve the flat, version-suffixed files straight from disk so
+# these requests never boot PHP. Only versioned URLs take this path; the
+# manifest-checked PHP route still handles unversioned or undeclared files.
+# [END] is required: a plain [L] would re-enter this ruleset and match the
+# ^templates/ deny rule below, turning every theme asset into a 404.
+RewriteCond %{QUERY_STRING} (?:^|&)v=[A-Za-z0-9._-]+(?:&|$)
+RewriteCond %{DOCUMENT_ROOT}/templates/$1/assets/$2 -f
+RewriteRule ^theme-assets/([a-z][a-z0-9_-]{1,31})/([A-Za-z0-9][A-Za-z0-9._-]*\.(?:css|js))$ templates/$1/assets/$2 [END,E=LITEBBS_THEME_ASSET:1]
 <IfModule mod_headers.c>
- <FilesMatch "\.(?:css|js|map|png|jpe?g|gif|webp|svg)$">
-  Header set Cache-Control "public, max-age=3600"
- </FilesMatch>
+ Header set Cache-Control "public, max-age=31536000, immutable" env=LITEBBS_THEME_ASSET
+ Header set X-Content-Type-Options "nosniff" env=LITEBBS_THEME_ASSET
+</IfModule>
+<IfModule mod_expires.c>
+ ExpiresActive On
+ ExpiresByType text/css "access plus 1 year"
+ ExpiresByType application/javascript "access plus 1 year"
+ ExpiresByType image/svg+xml "access plus 30 days"
 </IfModule>
 RewriteRule ^templates/[a-z][a-z0-9_-]{1,31}/assets/[A-Za-z0-9][A-Za-z0-9._-]*\.(?:png|jpe?g|gif|webp|svg)$ - [NC,L]
 RewriteRule ^templates/ - [R=404,L]
-<FilesMatch "^(?!(?:index|install|litebbs-performance-check)\.php$).+\.php$">
+<FilesMatch "^(?!(?:index|install)\.php$).+\.php$">
  Require all denied
 </FilesMatch>
 RewriteRule ^ index.php [L]

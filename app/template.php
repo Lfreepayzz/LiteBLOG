@@ -16,14 +16,19 @@ final class ThemeApiCapabilities
 
 function theme_pagination_manifest(string $theme): array
 {
-    return theme_effective_package($theme)['manifest'] ?? [];
+    static $cache = [];
+    if (array_key_exists($theme, $cache)) return $cache[$theme];
+    return $cache[$theme] = theme_effective_package($theme)['manifest'] ?? [];
 }
 
 function theme_page_size(string $theme, string $context): int
 {
     $defaults = ['home'=>30, 'category'=>30, 'topic'=>20];
     if (!isset($defaults[$context])) throw new InvalidArgumentException('Invalid pagination context.');
-    return theme_pagination_manifest($theme)['pagination'][$context] ?? $defaults[$context];
+    static $cache = [];
+    $key = $theme.':'.$context;
+    if (array_key_exists($key, $cache)) return $cache[$key];
+    return $cache[$key] = theme_pagination_manifest($theme)['pagination'][$context] ?? $defaults[$context];
 }
 
 function theme_manifest_settings(array $manifest): array
@@ -77,9 +82,16 @@ function theme_settings_from_input(array $input, array $definitions): array
 
 function theme_settings(string $theme): array
 {
-    $definitions = theme_runtime_package($theme)['settings'] ?? [];
+    $package = theme_runtime_package($theme);
+    $definitions = $package['settings'] ?? [];
     if (!$definitions) return [];
     $version = cache_version('theme-settings:'.$theme);
+    // Views and the layout resolve the same settings on every render. Reuse the
+    // validated value inside the request instead of re-validating per call; the
+    // version/signature pair keeps it correct after settings or theme edits.
+    $memoKey = $theme."\0".(string)($package['signature'] ?? '')."\0".$version;
+    static $memo = [];
+    if (isset($memo[$memoKey])) return $memo[$memoKey];
     $cached = cached('theme-settings:v1:'.$theme.':'.$version, 300, static function () use ($theme): array {
         $json = h('SELECT config_json FROM themes WHERE name=?', [$theme])->fetchColumn();
         $values = is_string($json) ? json_decode($json, true) : [];
@@ -97,7 +109,7 @@ function theme_settings(string $theme): array
         };
         $values[$key] = $valid ? $value : $definition['default'];
     }
-    return $values;
+    return $memo[$memoKey] = $values;
 }
 
 final class ThemeTrustedHtml
@@ -162,20 +174,22 @@ function theme_view_variables(string $view, array $variables, ?array $package): 
     return $safe;
 }
 
-function theme_value(mixed $value): string
-{
-    return $value instanceof ThemeTrustedHtml ? (string)$value : e(is_scalar($value)?(string)$value:'');
-}
-
 function theme_render_standard(string $view,array $variables,string|callable $fallback): string
 {
+    $package = theme_effective_package((string)(load_config()['theme'] ?? 'default'));
     if (extension_candidate_plugins('view', $view)) {
+        // A plugin view override is a first-class theme participant: it receives
+        // the same versioned theme context as a package view so it can reuse
+        // settings and partials instead of re-reading configuration.
         $data = $variables;
         if (isset($data['viewer'])) $data['viewer'] = plugin_viewer_summary($data['viewer']);
+        $data['theme_api_version'] = LITEBBS_THEME_VIEW_API_VERSION;
+        $data['theme'] = $data['safe'] = $package['name'] ?? 'default';
+        $data['settings'] = $package === null ? [] : theme_settings($package['name']);
+        $data['partials'] = new ThemePartials($package);
         $html = extension_view_html($view, $data);
         if ($html !== null) return $html;
     }
-    $package = theme_effective_package((string)(load_config()['theme'] ?? 'default'));
     $variables = theme_view_variables($view, $variables, $package);
     $file = theme_package_view($package, $view);
     if ($file !== null) return theme_include_view($file, $variables);
@@ -205,7 +219,7 @@ function theme_manifest_assets(array $manifest): array
 {
     $assets = $manifest['assets'] ?? [];
     if (!is_array($assets) || count($assets) > 64) throw new RuntimeException('Theme asset declaration is invalid.');
-    $allowedPages = ['all','home','category','topic.view','topic.create','post.edit','account.login','account.register','member','profile','search','messages'];
+    $allowedPages = ThemeApiCapabilities::SURFACES;
     $valid = [];
     foreach ($assets as $asset) {
         if (!is_array($asset) || array_diff(array_keys($asset), ['path','pages'])) throw new RuntimeException('Theme asset declaration is invalid.');
@@ -230,21 +244,29 @@ function theme_layout_slots(array $variables): array
 {
     $user = is_array($variables['user'] ?? null) ? $variables['user'] : null;
     $path = (string)($variables['requestPath'] ?? '/');
-    if (!function_exists('extension_slot')) {
-        return ['head'=>'', 'navigation'=>'', 'header_after'=>'', 'content_before'=>'', 'content_after'=>'', 'main_before'=>'', 'main_after'=>'', 'sidebar'=>'', 'footer'=>'', 'footer_before'=>'', 'body_end'=>''];
-    }
+    $empty = ['head'=>'', 'navigation'=>'', 'header_after'=>'', 'content_before'=>'', 'content_after'=>'', 'main_before'=>'', 'main_after'=>'', 'sidebar'=>'', 'footer'=>'', 'footer_before'=>'', 'body_end'=>''];
+    // Without an enabled plugin no slot can produce output; skip the runtime
+    // lookup for every global slot on the common, plugin-less deployment.
+    if (!function_exists('extension_slot') || (function_exists('extension_runtime_plugins') && extension_runtime_plugins() === [])) return $empty;
+    // Cross-plugin layouts receive the same page context for every slot, so a
+    // renderer never has to re-parse the request to learn the current page.
+    $context = ['title'=>(string)($variables['title'] ?? ''), 'user'=>$user, 'path'=>$path, 'is_admin'=>(($user['role'] ?? '') === 'admin')];
+    // page.main.* are framework slots; fold them into the content slots every
+    // bundled layout already prints, so no layout file has to know their names.
+    $mainBefore = extension_slot('page.main.before', $context);
+    $mainAfter = extension_slot('page.main.after', $context);
     return [
-        'head'=>extension_slot('head.assets', ['user'=>$user, 'path'=>$path]),
-        'navigation'=>extension_slot('navigation.primary', ['user'=>$user, 'path'=>$path]),
-        'header_after'=>extension_slot('page.header.after', ['user'=>$user, 'path'=>$path]),
-        'content_before'=>extension_slot('page.content.before', ['user'=>$user, 'path'=>$path]),
-        'content_after'=>extension_slot('page.content.after', ['user'=>$user, 'path'=>$path]),
-        'main_before'=>extension_slot('page.main.before', ['user'=>$user, 'path'=>$path]),
-        'main_after'=>extension_slot('page.main.after', ['user'=>$user, 'path'=>$path]),
-        'sidebar'=>extension_slot('sidebar.sections', ['user'=>$user, 'path'=>$path]),
-        'footer_before'=>extension_slot('page.footer.before', ['user'=>$user, 'path'=>$path]),
-        'footer'=>extension_slot('footer.before', ['user'=>$user, 'path'=>$path]),
-        'body_end'=>extension_slot('body.end', ['user'=>$user, 'path'=>$path]),
+        'head'=>extension_slot('head.assets', $context),
+        'navigation'=>extension_slot('navigation.primary', $context),
+        'header_after'=>extension_slot('page.header.after', $context),
+        'content_before'=>$mainBefore.extension_slot('page.content.before', $context),
+        'content_after'=>extension_slot('page.content.after', $context).$mainAfter,
+        'main_before'=>'',
+        'main_after'=>'',
+        'sidebar'=>extension_slot('sidebar.sections', $context),
+        'footer_before'=>extension_slot('page.footer.before', $context),
+        'footer'=>extension_slot('footer.before', $context),
+        'body_end'=>extension_slot('body.end', $context),
     ];
 }
 
@@ -297,23 +319,53 @@ function theme_validate_package(string $directory, string $name): array
     if (!preg_match('/^[a-z][a-z0-9_-]{1,31}$/D', $name) || !is_dir($directory) || is_link($directory) || is_link(dirname($directory))) {
         throw new RuntimeException('Theme directory is invalid.');
     }
-    $manifest = theme_read_manifest($directory);
-    if (!is_array($manifest) || ($manifest['name'] ?? null) !== $name
-        || !is_string($manifest['version'] ?? null) || !preg_match('/^\d+\.\d+\.\d+$/D', $manifest['version'])
-        || ($manifest['entry'] ?? 'layout.php') !== 'layout.php') {
-        throw new RuntimeException('Theme manifest must match the package name and declare a version and fixed entry.');
+    // Fast path: theme.json is the only signal that a package definition
+    // changed. When its stat is unchanged, reuse the validated manifest,
+    // settings and asset list instead of re-reading and re-validating them on
+    // every request. The short TTL matches the validated-package cache below,
+    // so live edits stay bounded by the same window as before.
+    $manifestFile = extension_secure_runtime_file($directory, 'theme.json');
+    $manifestStat = $manifestFile === null ? false : @stat($manifestFile);
+    $preludeKey = is_array($manifestStat)
+        ? 'theme-prelude:v1:'.hash('sha256', $directory."\0".$name."\0".(int)$manifestStat['mtime']."\0".(int)$manifestStat['ctime']."\0".(int)$manifestStat['size'])
+        : null;
+    $manifest = null;
+    $settings = null;
+    $assets = null;
+    if ($preludeKey !== null) {
+        $prelude = null;
+        if (\LiteBBS\Framework\RuntimeCache::get($preludeKey, $prelude)
+            && is_array($prelude)
+            && is_array($prelude['manifest'] ?? null)
+            && is_array($prelude['settings'] ?? null)
+            && is_array($prelude['assets'] ?? null)) {
+            $manifest = $prelude['manifest'];
+            $settings = $prelude['settings'];
+            $assets = $prelude['assets'];
+        }
     }
-    if (!is_string($manifest['requires'] ?? null) || !extension_supports_core($manifest['requires'])) {
-        throw new RuntimeException('Theme requires an incompatible core version.');
-    }
-    foreach (['title', 'author'] as $field) {
-        if (isset($manifest[$field]) && !is_string($manifest[$field])) throw new RuntimeException('Invalid theme metadata.');
-    }
-    extension_validate_theme_pagination($manifest);
-    $settings = theme_manifest_settings($manifest);
-    $assets = theme_manifest_assets($manifest);
-    foreach ($assets as $asset) {
-        if (extension_secure_runtime_file($directory, 'assets/'.$asset['path']) === null) throw new RuntimeException('Declared theme asset is unavailable: '.$asset['path']);
+    if ($manifest === null) {
+        $manifest = theme_read_manifest($directory);
+        if (!is_array($manifest) || ($manifest['name'] ?? null) !== $name
+            || !is_string($manifest['version'] ?? null) || !preg_match('/^\d+\.\d+\.\d+$/D', $manifest['version'])
+            || ($manifest['entry'] ?? 'layout.php') !== 'layout.php') {
+            throw new RuntimeException('Theme manifest must match the package name and declare a version and fixed entry.');
+        }
+        if (!is_string($manifest['requires'] ?? null) || !extension_supports_core($manifest['requires'])) {
+            throw new RuntimeException('Theme requires an incompatible core version.');
+        }
+        foreach (['title', 'author'] as $field) {
+            if (isset($manifest[$field]) && !is_string($manifest[$field])) throw new RuntimeException('Invalid theme metadata.');
+        }
+        extension_validate_theme_pagination($manifest);
+        $settings = theme_manifest_settings($manifest);
+        $assets = theme_manifest_assets($manifest);
+        foreach ($assets as $asset) {
+            if (extension_secure_runtime_file($directory, 'assets/'.$asset['path']) === null) throw new RuntimeException('Declared theme asset is unavailable: '.$asset['path']);
+        }
+        if ($preludeKey !== null) {
+            \LiteBBS\Framework\RuntimeCache::put($preludeKey, ['manifest'=>$manifest, 'settings'=>$settings, 'assets'=>$assets], 5);
+        }
     }
 
     // A package version is immutable. Cache the expensive recursive scan and
@@ -502,12 +554,29 @@ function theme_asset_signature(string $theme): string
 {
     $package = theme_effective_package($theme);
     if ($package === null) return 'core';
-    $parts = [$package['signature'], (string)cache_version('theme-settings:'.$package['name'])];
+    // This runs before every anonymous page-cache lookup. Without memoisation a
+    // single page view performs one stat pair plus one cache read per declared
+    // asset, which can cost more than reading the page cache itself. The
+    // aggregate value only depends on the immutable package signature and the
+    // theme-settings generation, so cache it briefly (live asset edits are
+    // already bounded by the page-cache TTL).
+    static $memo = [];
+    $settingsVersion = (string)cache_version('theme-settings:'.$package['name']);
+    $memoKey = $package['name']."\0".(string)$package['signature']."\0".$settingsVersion;
+    if (isset($memo[$memoKey])) return $memo[$memoKey];
+    $runtimeKey = 'theme-asset-signature:v1:'.hash('sha256', $memoKey);
+    $runtimeSignature = null;
+    if (\LiteBBS\Framework\RuntimeCache::get($runtimeKey, $runtimeSignature) && is_string($runtimeSignature)) {
+        return $memo[$memoKey] = $runtimeSignature;
+    }
+    $parts = [(string)$package['signature'], $settingsVersion];
     foreach ($package['assets'] as $asset) {
         $file = extension_secure_runtime_file($package['directory'], 'assets/'.$asset['path']);
         $parts[] = $asset['path'].':'.($file === null ? 'missing' : asset_version($file));
     }
-    return hash('sha256', implode("\0", $parts));
+    $signature = hash('sha256', implode("\0", $parts));
+    \LiteBBS\Framework\RuntimeCache::put($runtimeKey, $signature, 5);
+    return $memo[$memoKey] = $signature;
 }
 
 function theme_asset_response(string $theme, string $asset): \LiteBBS\Framework\Response
@@ -521,7 +590,7 @@ function theme_asset_response(string $theme, string $asset): \LiteBBS\Framework\
     if ($file === null) return new \LiteBBS\Framework\Response('Not Found', 404);
     $etag = '"'.asset_version($file).'"';
     $versioned = isset($_GET['v']) && is_string($_GET['v']) && hash_equals(trim($etag, '"'), $_GET['v']);
-    $cacheControl = $versioned ? 'public, max-age=31536000, immutable' : 'public, max-age=3600';
+    $cacheControl = $versioned ? 'public, max-age=31536000, immutable' : 'public, max-age=0, must-revalidate';
     if (hash_equals($etag, (string)($_SERVER['HTTP_IF_NONE_MATCH'] ?? ''))) return (new \LiteBBS\Framework\Response('', 304))->header('ETag', $etag)->header('Cache-Control', $cacheControl);
     $body = file_get_contents($file);
     if (!is_string($body)) return new \LiteBBS\Framework\Response('Not Found', 404);

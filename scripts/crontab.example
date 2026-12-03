@@ -1,0 +1,33 @@
+# LiteBBS background workers (Linux cron)
+#
+# Install:
+#   crontab -e
+#   paste this file, then replace:
+#     /var/www/litebbs -> the absolute project path
+#     /usr/bin/php     -> the PHP 8.1+ CLI binary
+#
+# Verify the runtime first:
+#   /usr/bin/php /var/www/litebbs/scripts/preflight.php
+#
+# flock -n prevents overlapping runs. Without these jobs:
+#   - notification_outbox / outbox_events / extension_jobs grow without bound
+#   - topic view counters stop increasing
+#   - sessions / rate_limits / cache files keep growing
+
+SHELL=/bin/sh
+PATH=/usr/local/bin:/usr/bin:/bin
+
+# Flush buffered topic view counters (Redis or file cache).
+* * * * *   flock -n /tmp/litebbs-views.lock      /usr/bin/php /var/www/litebbs/scripts/flush-topic-views.php        >/dev/null 2>&1
+
+# Deliver plugin async events.
+* * * * *   flock -n /tmp/litebbs-outbox.lock     /usr/bin/php /var/www/litebbs/scripts/outbox-worker.php 200        >/dev/null 2>&1
+
+# Run plugin background jobs.
+* * * * *   flock -n /tmp/litebbs-extjobs.lock    /usr/bin/php /var/www/litebbs/scripts/extension-worker.php 200     >/dev/null 2>&1
+
+# Generate reply notifications.
+*/2 * * * * flock -n /tmp/litebbs-notify.lock     /usr/bin/php /var/www/litebbs/scripts/notifications-worker.php 100 >/dev/null 2>&1
+
+# Delete expired sessions, rate-limit buckets, stale cache files and old outbox rows.
+*/10 * * * * flock -n /tmp/litebbs-cleanup.lock   /usr/bin/php /var/www/litebbs/scripts/cleanup.php                  >/dev/null 2>&1

@@ -41,6 +41,21 @@ do {
 $zipAttachments = 0;
 if (h("SHOW TABLES LIKE 'plg_zip_remote_attachments_files'")->fetchColumn()) {
     $zipRoot = dirname(__DIR__).'/uploads/plugin-zip';
+    // One-off repair for records left active while the attachment plugin was
+    // skipped at runtime: their post no longer exists, so they can never be
+    // served again. Mark them removed once, then the normal sweep below deletes
+    // the files. The marker keeps later cleanup runs free of a full scan.
+    $repairMarker = 'cleanup:zip-orphan-attachments-v1';
+    if (!h('SELECT 1 FROM schema_migrations WHERE version=?', [$repairMarker])->fetchColumn()) {
+        $lastId = 0;
+        do {
+            $orphans = h('SELECT f.id FROM plg_zip_remote_attachments_files f LEFT JOIN posts p ON p.id=f.post_id WHERE f.status="active" AND f.id>? AND p.id IS NULL ORDER BY f.id LIMIT 100', [$lastId])->fetchAll(PDO::FETCH_COLUMN);
+            if (!$orphans) break;
+            $lastId = (int)end($orphans);
+            h('UPDATE plg_zip_remote_attachments_files SET status="removed" WHERE status="active" AND id IN ('.implode(',', array_fill(0, count($orphans), '?')).')', array_map('intval', $orphans));
+        } while (count($orphans) === 100);
+        h('INSERT IGNORE INTO schema_migrations(version,applied_at) VALUES(?,UTC_TIMESTAMP(6))', [$repairMarker]);
+    }
     do {
         $attachments = h('SELECT id,storage_name FROM plg_zip_remote_attachments_files WHERE status="removed" ORDER BY id LIMIT 100')->fetchAll();
         $deletedThisPass = 0;

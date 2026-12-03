@@ -20,9 +20,17 @@ error_reporting(E_ALL);
 configure_session();
 $request = \LiteBBS\Framework\Request::fromGlobals();
 $path = $request->path;
-header('Cache-Control: private, no-store');
-foreach (["Content-Security-Policy: default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'self'; script-src 'self'; connect-src 'self' https:", 'X-Frame-Options: DENY', 'X-Content-Type-Options: nosniff', 'Referrer-Policy: strict-origin-when-cross-origin', 'Permissions-Policy: camera=(), microphone=(), geolocation=()', 'Cross-Origin-Opener-Policy: same-origin'] as $header) header($header);
-if (request_is_https()) header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
+$securityHeaders = [
+    'Cache-Control: private, no-store',
+    "Content-Security-Policy: default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'self'; script-src 'self'; connect-src 'self' https:",
+    'X-Frame-Options: DENY',
+    'X-Content-Type-Options: nosniff',
+    'Referrer-Policy: strict-origin-when-cross-origin',
+    'Permissions-Policy: camera=(), microphone=(), geolocation=()',
+    'Cross-Origin-Opener-Policy: same-origin',
+];
+if (request_is_https()) $securityHeaders[] = 'Strict-Transport-Security: max-age=31536000; includeSubDomains';
+foreach ($securityHeaders as $header) header($header);
 $method = $request->method;
 if (!is_file(install_lock_file()) && !in_array($path, ['/install', '/install.php', '/assets/css/install.css'], true)) redirect('/install.php');
 
@@ -136,9 +144,9 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
         json_encode($config['seo']??[], JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES) ?: '',
         theme_asset_signature($theme),
     ]));
-    $pageCacheKey='home-page:v9:'.$pageSize.':'.hash('sha256',$cursor).':'.$shellVersion.':'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['home-feed'].':'.(int)$versions['extension-read-pages'].':'.(int)$versions['plugins'].':'.(int)$versions['theme-settings:'.$theme];
+    $pageCacheKey='home-page:v10:'.$pageSize.':'.hash('sha256',$cursor).':'.$shellVersion.':'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['home-feed'].':'.(int)$versions['extension-read-pages'].':'.(int)$versions['plugins'].':'.(int)$versions['theme-settings:'.$theme];
     if ($cachePage) {
-        header('Cache-Control: public, max-age=30, s-maxage=120');
+        header('Cache-Control: public, max-age=30, s-maxage=120, stale-while-revalidate=60');
         header('Vary: Cookie');
         header('X-LiteBBS-Page-Cache: MISS');
     } else {
@@ -155,13 +163,14 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
     $readContext = new ReadSelection('home', $pageSize + 1, null, $cursorData, isset($viewer['id']) ? (int)$viewer['id'] : null);
     $selection = $numberedPage > 1 ? null : extension_select_ids($readContext);
     $loadRows = static fn(): array => read_feed_rows($cursorData, $pageSize, null, $selection, $viewer);
-    $rows = $cursorData === null && $selection === null && extension_candidate_plugins('policies', 'category.view') === [] ? cached($key, 120, $loadRows) : $loadRows();
+    $categoryPolicies = extension_candidate_plugins('policies', 'category.view');
+    $rows = $cursorData === null && $selection === null && $categoryPolicies === [] ? cached($key, 120, $loadRows) : $loadRows();
     $hasMore = count($rows) > $pageSize;
     $nextCursor = '';
     if ($hasMore) {
         array_pop($rows);
         $nextCursor = \LiteBBS\Application\FeedCursor::fromTopic(end($rows), ($cursorData['n'] ?? 1) + 1);
-        if ($selection === null && extension_candidate_plugins('policies', 'category.view') === []) {
+        if ($selection === null && $categoryPolicies === []) {
             \LiteBBS\Application\NumericPageCursor::rememberFeed($numberedPage + 1, $pageSize, $nextCursor);
         }
     }
@@ -169,16 +178,11 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
     $nextUrl = $nextCursor === '' ? '' : '/forum-'.($numberedPage + 1);
     $homeView = ['topics'=>$rows,'viewer'=>$viewer,'next_page'=>$hasMore ? $numberedPage + 1 : null];
     extension_preload('home.feed.items', $homeView);
-    // Keep the exact total available to plugins that consume the home feed slots.
-    extension_runtime_load(null, 'slot', 'home.feed.before');
-    extension_runtime_load(null, 'slot', 'home.feed.after');
-    $slots = extension_registry()['slots'];
-    $topicCount = $selection === null || !empty($slots['home.feed.before']) || !empty($slots['home.feed.after'])
-        ? cached_topic_count('all') : null;
+    $topicCount = $selection === null || extension_has_slot_plugins('home.feed.before', 'home.feed.after') ? cached_topic_count('all') : null;
     if ($topicCount !== null) $homeView['topic_count'] = $topicCount;
     $body='<header class="home-heading"><div><h1>讨论</h1></div>'.($viewer?'<a class="feed-create" href="/new">发布主题</a>':'<a class="feed-create" href="/login">登录</a>').'</header>'.extension_slot('home.feed.before',$homeView).'<section class="topic-feed" aria-label="主题列表">';
     if(!$rows)$body.='<div class="topic-empty"><h2>暂无主题</h2><a href="'.($viewer?'/new':'/login').'">'.($viewer?'发布主题':'登录后发布').' →</a></div>';
-    foreach($rows as $topic){$created=(string)$topic['created_at'];$replied=(string)$topic['reply_created_at'];$item=new TopicListItem($topic,$viewer,'home');$body.='<article class="topic topic-feed-item'.($topic['is_pinned']?' is-pinned':'').'" data-topic-id="'.(int)$topic['id'].'">'.'<span class="topic-avatar" aria-hidden="true">'.e(text_slice($topic['username'],0,1)).'</span><div class="topic-feed-main"><h2><a href="/t/'.(int)$topic['id'].'">'.e($topic['title']).'</a>'.extension_topic_title_suffix($item).'</h2><div class="topic-feed-meta"><a class="topic-category" href="/c/'.(int)$topic['category_id'].'">'.e($topic['category']).'</a>'.($topic['is_pinned']?'<span class="topic-pinned">置顶</span>':'').'<a class="topic-author" href="/u/'.rawurlencode($topic['username']).'">'.e($topic['username']).'</a><span class="topic-views" aria-label="'.(int)$topic['view_count'].' 次浏览"><i aria-hidden="true"></i>'.(int)$topic['view_count'].'</span><time class="topic-created" datetime="'.e(str_replace(' ','T',substr($created,0,19))).'">'.e(substr($created,0,16)).'</time>'.((int)$topic['reply_count']>0?'<a class="topic-reply-author" href="/u/'.rawurlencode((string)$topic['reply_username']).'">'.e((string)$topic['reply_username']).'</a><span class="topic-activity">回复</span><time class="topic-replied" datetime="'.e(str_replace(' ','T',substr($replied,0,19))).'">'.e(substr($replied,0,16)).'</time>':'').extension_topic_list_columns($item).'</div></div><a class="topic-replies" href="/t/'.(int)$topic['id'].'#replies" aria-label="'.(int)$topic['reply_count'].' 条回复"><strong>'.(int)$topic['reply_count'].'</strong><span>回复</span></a></article>';}
+    foreach ($rows as $topic) $body .= topic_feed_item_html($topic, $viewer, 'home', true);
     $pagination = ['context'=>'home','page_size'=>$pageSize,'first_url'=>'/','current_page'=>$numberedPage,'has_more'=>$hasMore,'next_url'=>$nextUrl];
     $pagination += \LiteBBS\Application\Pagination::forView($numberedPage, $selection === null ? $topicCount : null, $pageSize, '/', '/forum');
     $paginationHtml = theme_render_standard('pagination',['pagination'=>$pagination],static fn(array $view): string => template_pagination_fallback($view['pagination']));

@@ -5,7 +5,9 @@ declare(strict_types=1);
 final class ExtensionShareService
 {
     private const TOKEN_PATTERN = '/^[a-f0-9]{48}$/D';
-    private const FORUM_ORIGIN = 'https://bolgk.eu.org';
+
+    /** Fixed trusted forum origin for extension share packages and drafts. */
+    public const FORUM_ORIGIN = 'https://bolgk.eu.org';
 
     public static function forumOrigin(): string
     {

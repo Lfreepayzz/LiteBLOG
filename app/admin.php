@@ -249,7 +249,7 @@ if (setting('security_scanner_enabled', '0') === '1') $menu = array_slice($menu,
 $showAdminSlots = $pluginManagementPage === null;
 $breadcrumbs = $pluginManagementPage['breadcrumbs'] ?? [];
 if ($showAdminSlots) {
-    foreach (extension_registry()['admin_pages'] as $registeredPage) {
+    foreach (extension_admin_pages() as $registeredPage) {
         if (!empty($registeredPage['plugin_management'])) continue;
         $menu[$registeredPage['path']] ??= [$registeredPage['navigation'], 'extension'];
         if ($registeredPage['path'] === $requestPath) $breadcrumbs = $registeredPage['breadcrumbs'];
@@ -390,7 +390,7 @@ if (is_dir(dirname($maintenance)) && (!is_file($maintenance) || filemtime($maint
     }
 }
 
-$stats = cached('admin:dashboard:stats:v1', 30, static function (): array {
+$stats = cached('admin:dashboard:stats:'.cache_version('admin-dashboard'), 30, static function (): array {
     return h('SELECT (SELECT COUNT(*) FROM users) users,(SELECT COUNT(*) FROM topics WHERE status="normal") topics,(SELECT COALESCE(SUM(reply_count),0) FROM topics WHERE status="normal") replies,(SELECT COUNT(*) FROM market_submissions WHERE status="pending") pending_extensions')->fetch() ?: [];
 });
 $recent = h('SELECT t.id,t.title,t.status,t.is_pinned,t.is_locked,t.last_post_at,u.username FROM topics t JOIN users u ON u.id=t.user_id WHERE t.status="normal" ORDER BY t.id DESC LIMIT 8')->fetchAll();
@@ -509,11 +509,12 @@ if ($method === 'POST') {
         if ($db->inTransaction()) $db->rollBack();
         throw $error;
     }
+    invalidate('audit-log');
     redirect('/admin/audit');
 }
 
 $before = max(0, (int)($query['before'] ?? 0));
-$stats = h('SELECT COUNT(*) AS total,MAX(created_at) AS latest_at FROM audit_logs')->fetch() ?: ['total' => 0, 'latest_at' => null];
+$stats = cached('admin:audit:stats:'.cache_version('audit-log'), 30, static fn(): array => h('SELECT COUNT(*) AS total,MAX(created_at) AS latest_at FROM audit_logs')->fetch() ?: ['total' => 0, 'latest_at' => null]);
 $sql = 'SELECT id,actor_id,action,target_type,target_id,metadata_json,created_at FROM audit_logs'.($before ? ' WHERE id<?' : '').' ORDER BY id DESC LIMIT 100';
 $rows = h($sql, $before ? [$before] : [])->fetchAll();
 
@@ -591,7 +592,6 @@ if ($method === 'POST') {
                     h('UPDATE topics SET reply_count=IF(reply_count>0,reply_count-1,0) WHERE id=?', [$topicId]);
                 }
                 $invalidate[] = static function () use ($topicId, $categoryId): void {
-                    invalidate('topic-floor:'.$topicId);
                     invalidate_topic_read_cache($topicId, $categoryId, true, false);
                     invalidate('site-stats');
                 };
@@ -768,7 +768,7 @@ if ($section === 'plugins' && array_key_exists('plugin', $query)) {
         fail(503, '插件管理页面暂时不可用');
     }
     $pages = [];
-    foreach (extension_registry()['admin_pages'] as $registeredPage) {
+    foreach (extension_admin_pages() as $registeredPage) {
         if (($registeredPage['plugin'] ?? '') !== $pluginId || empty($registeredPage['plugin_management'])) continue;
         $url = '/admin/plugins?plugin='.rawurlencode($pluginId).'&page='.rawurlencode((string)$registeredPage['management_page']);
         $pages[] = '<a'.($registeredPage['management_page'] === $pageName ? ' class="active" aria-current="page"' : '').' href="'.e($url).'">'.e($registeredPage['navigation']).'</a>';
@@ -1042,11 +1042,9 @@ if ($section === 'themes') {
         .'</tbody></table></div>';
 }
 if ($invalidExtensions && $section === 'themes') {
-    $body .= '<section class="catalog-notice"><h2>未通过检查的'.($section === 'themes' ? '模板' : '插件').'</h2><ul>';
+    $body .= '<section class="catalog-notice"><h2>未通过检查的模板</h2><ul>';
     foreach ($invalidExtensions as $name => $reason) {
-        $body .= '<li><strong>'.e($name).'</strong><p>'.e($reason).'</p>';
-        if ($section === 'plugins') $body .= $actionForm($name, 'purge', '永久删除并清理数据', 'catalog-button is-danger');
-        $body .= '</li>';
+        $body .= '<li><strong>'.e($name).'</strong><p>'.e($reason).'</p></li>';
     }
     $body .= '</ul></section>';
 }
@@ -1076,8 +1074,55 @@ if (!in_array($path, ['/admin/users', '/admin/settings', '/admin/content'], true
 if ($path === '/admin/content') {
     $contentAdmin = admin();
     if ($method !== 'POST') {
-        $topics = h('SELECT id,title,is_pinned,is_locked FROM topics WHERE status="normal" ORDER BY id DESC LIMIT 100')->fetchAll();
-        $body = '<div class="admin-list-toolbar"><p>管理最近发布的公开主题。</p><span>显示 '.count($topics).' 条主题</span></div>'
+        // Keyset pagination (no OFFSET): every page is an indexed id range.
+        // Numbered links are assembled from small adjacent id windows, so each
+        // number carries its own exclusive cursor without scanning from the top.
+        $before = $request->query['before'] ?? null;
+        if ($before !== null && (!is_string($before) || !preg_match('/^[1-9][0-9]{0,19}$/D', $before) || (strlen($before) === 20 && strcmp($before, '18446744073709551615') > 0))) fail(400, '分页游标无效');
+        $page = $before === null ? 1 : min(1000000, max(2, (int)($request->query['page'] ?? 2)));
+        $pageSize = 20;
+        $window = 5;
+        if ($before !== null) {
+            $topics = h('SELECT id,title,is_pinned,is_locked FROM topics WHERE status="normal" AND id<CAST(? AS UNSIGNED) ORDER BY id DESC LIMIT '.($pageSize + 1), [$before])->fetchAll();
+        } else {
+            $topics = h('SELECT id,title,is_pinned,is_locked FROM topics WHERE status="normal" ORDER BY id DESC LIMIT '.($pageSize + 1))->fetchAll();
+        }
+        $hasOlder = count($topics) > $pageSize;
+        if ($hasOlder) array_pop($topics);
+        $firstId = $topics ? (int)$topics[0]['id'] : 0;
+        $lastId = $topics ? (int)$topics[count($topics) - 1]['id'] : 0;
+
+        $anchors = [1 => null];
+        if ($page > 1) $anchors[$page] = $before;
+        if ($page > 1 && $firstId > 0) {
+            $newer = h('SELECT id FROM topics WHERE status="normal" AND id>CAST(? AS UNSIGNED) ORDER BY id ASC LIMIT '.($pageSize * $window), [$firstId])->fetchAll();
+            foreach (array_chunk($newer, $pageSize) as $index => $chunk) {
+                $number = $page - 1 - $index;
+                if ($number < 2) break;
+                $anchors[$number] = (int)$chunk[count($chunk) - 1]['id'] + 1;
+            }
+        }
+        if ($hasOlder && $lastId > 0) {
+            $older = h('SELECT id FROM topics WHERE status="normal" AND id<CAST(? AS UNSIGNED) ORDER BY id DESC LIMIT '.($pageSize * $window), [$lastId])->fetchAll();
+            foreach (array_chunk($older, $pageSize) as $index => $chunk) {
+                $anchors[$page + 1 + $index] = (int)$chunk[0]['id'] + 1;
+            }
+        }
+        ksort($anchors);
+        $link = static fn(int $number, ?int $cursor): string => '/admin/content?page='.$number.($cursor === null ? '' : '&amp;before='.$cursor);
+        $pagination = '<nav class="dashboard-actions" aria-label="内容分页">';
+        if ($page > 1 && array_key_exists($page - 1, $anchors)) $pagination .= '<a rel="prev" href="'.$link($page - 1, $anchors[$page - 1]).'">上一页</a> ';
+        $previousNumber = 0;
+        foreach ($anchors as $number => $cursor) {
+            if ($previousNumber > 0 && $number > $previousNumber + 1) $pagination .= '<span aria-hidden="true">…</span> ';
+            $pagination .= $number === $page
+                ? '<span aria-current="page">'.$number.'</span> '
+                : '<a href="'.$link($number, $cursor).'">'.$number.'</a> ';
+            $previousNumber = $number;
+        }
+        if ($hasOlder && $lastId > 0) $pagination .= '<a rel="next" href="'.$link($page + 1, $lastId).'">下一页</a>';
+        $pagination .= '</nav>';
+        $body = '<div class="admin-list-toolbar"><p>管理最近发布的公开主题。</p><span>第 '.$page.' 页 · 显示 '.count($topics).' 条主题</span></div>'
             .'<table class="admin-records admin-topic-list" role="table" aria-label="公开主题"><thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">标题</th><th scope="col" role="columnheader">状态</th><th scope="col" role="columnheader">编号</th></tr></thead><tbody role="rowgroup">';
         if (!$topics) $body .= '<tr role="row"><td role="cell" colspan="3" class="admin-record-empty">目前没有可管理的公开主题。</td></tr>';
         foreach ($topics as $topic) {
@@ -1090,7 +1135,7 @@ if ($path === '/admin/content') {
             $body .= '<form method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="id" value="'.$id.'"><input type="hidden" name="action" value="delete"><button class="is-danger" type="submit">永久删除</button></form></div></th>'
                 .'<td role="cell">'.$state.'</td><td role="cell" class="admin-record-meta">#'.$id.'</td></tr>';
         }
-        $body .= '</tbody></table>';
+        $body .= '</tbody></table>'.$pagination;
         admin_page('内容管理', $body);
         return;
     }

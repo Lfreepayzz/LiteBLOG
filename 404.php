@@ -34,8 +34,3 @@ function litebbs_error_response(int $status, string $message): \LiteBBS\Framewor
         while (ob_get_level() > $level) ob_end_clean();
     }
 }
-
-function litebbs_not_found(string $kind = LiteBBSNotFound::PAGE): never
-{
-    throw new \LiteBBS\Framework\ResponseHalt(litebbs_not_found_response($kind));
-}
