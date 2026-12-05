@@ -1,10 +1,11 @@
 .friend-links-sidebar,
 .friend-links-application {
-  --friend-links-surface: var(--default-card-bg, var(--surface, #fff));
-  --friend-links-soft: var(--default-secondbg, var(--soft, #f8f9fc));
-  --friend-links-line: var(--default-card-border, var(--line, #e4e8f0));
-  --friend-links-accent: var(--default-main, var(--accent, #315efb));
-  --friend-links-muted: var(--default-secondtext, var(--muted, #667085));
+  /* 优先使用主题暴露的标准变量；未知主题下退回透明底色与当前文字色，避免固定白底。 */
+  --friend-links-surface: var(--default-card-bg, var(--surface, transparent));
+  --friend-links-soft: var(--default-secondbg, var(--soft, color-mix(in srgb, currentColor 5%, transparent)));
+  --friend-links-line: var(--default-card-border, var(--line, color-mix(in srgb, currentColor 14%, transparent)));
+  --friend-links-accent: var(--default-main, var(--accent, currentColor));
+  --friend-links-muted: var(--default-secondtext, var(--muted, color-mix(in srgb, currentColor 70%, transparent)));
 }
 
 html[data-theme="dark"] .friend-links-application {

@@ -1204,6 +1204,13 @@ if ($method === 'POST') {
     foreach (['google','bing','baidu','yandex','naver'] as $engine) $seoVerification[$engine] = trim((string)($post['seo_'.$engine.'_verification'] ?? ''));
     if (text_length($site) < 2 || text_length($site) > 100 || !in_array($registration, ['0', '1'], true) || !in_array($securityScannerEnabled, ['0', '1'], true) || !in_array($securityScannerProvider, ['virustotal', 'malwarebazaar'], true) || !in_array($virusTotalUpload, ['0', '1'], true) || ($virusTotalKey !== '' && !preg_match('/^[A-Za-z0-9_-]{32,128}$/D', $virusTotalKey)) || ($malwareBazaarKey !== '' && (!preg_match('/^[A-Za-z0-9_-]{16,256}$/D', $malwareBazaarKey))) || $interval < 0 || $interval > 3600 || $topicRateMax < 0 || $topicRateMax > 1000 || $replyRateMax < 0 || $replyRateMax > 1000 || $topicRateWindow < 1 || $topicRateWindow > 86400 || $replyRateWindow < 1 || $replyRateWindow > 86400 || !in_array($locale, ['zh-CN', 'en-US'], true) || text_length($seoHomeDescription) > 220 || !in_array($seoIndexing, ['0', '1'], true)) fail(400, '设置值无效');
     foreach ($seoVerification as $value) if ($value !== '' && (!preg_match('/^[\x21-\x7E]{1,512}$/', $value) || strlen($value) > 512)) fail(400, '站长平台验证码格式无效');
+    $permalinkStructures = [];
+    foreach (['topic','category','user','home','post_edit'] as $kind) {
+        $template = trim((string)($post['permalink_'.$kind] ?? ''));
+        if ($template === '') continue;
+        if (($permalinkError = \LiteBBS\Application\Permalink::validate($kind, $template)) !== null) fail(400, '固定链接结构（'.$kind.'）：'.$permalinkError);
+        $permalinkStructures[$kind] = $template;
+    }
     $config['site'] = $site;
     $config['locale'] = $locale;
     $config['seo'] = ['home_description'=>$seoHomeDescription, 'indexing'=>(int)$seoIndexing];
@@ -1216,7 +1223,9 @@ if ($method === 'POST') {
     foreach (['registration'=>$registration,'security_scanner_enabled'=>$securityScannerEnabled,'post_interval'=>(string)$interval,'topic_rate_max'=>(string)$topicRateMax,'topic_rate_window'=>(string)$topicRateWindow,'reply_rate_max'=>(string)$replyRateMax,'reply_rate_window'=>(string)$replyRateWindow] as $key => $value) {
         h('INSERT INTO settings(setting_key,setting_value,updated_at) VALUES(?,?,UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE setting_value=VALUES(setting_value),updated_at=VALUES(updated_at)', [$key, $value]);
     }
+    h('INSERT INTO settings(setting_key,setting_value,updated_at) VALUES("permalink_structures",?,UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE setting_value=VALUES(setting_value),updated_at=VALUES(updated_at)', [json_encode($permalinkStructures, JSON_UNESCAPED_UNICODE)]);
     invalidate('settings');
+    invalidate('permalink');
     audit('settings.updated', 'settings', null);
     redirect('/admin/settings');
 }
@@ -1249,6 +1258,7 @@ if ($path === '/admin/users') {
 $settings = [];
 foreach (h('SELECT setting_key,setting_value FROM settings WHERE setting_key IN ("registration","security_scanner_enabled","post_interval","topic_rate_max","topic_rate_window","reply_rate_max","reply_rate_window")')->fetchAll() as $row) $settings[$row['setting_key']] = $row['setting_value'];
 $seo = is_array($config['seo'] ?? null) ? $config['seo'] : [];
+$permalinkStructures = \LiteBBS\Application\Permalink::structures();
 $body = '<form class="admin-settings-form" method="post" action="/admin/settings"><input type="hidden" name="csrf" value="'.e(csrf()).'">'.
     '<section class="settings-section" id="site-general"><h2>社区信息</h2><div class="settings-grid">'.
     '<label>站点名称<input name="site" maxlength="100" value="'.e($config['site'] ?? 'LiteBBS').'" required></label>'.
@@ -1280,8 +1290,15 @@ $body = '<form class="admin-settings-form" method="post" action="/admin/settings
     '<label>Yandex Webmaster<input name="seo_yandex_verification" maxlength="512" value="'.e($seo['yandex_verification'] ?? '').'" autocomplete="off"></label>'.
     '<label>Naver Search Advisor<input name="seo_naver_verification" maxlength="512" value="'.e($seo['naver_verification'] ?? '').'" autocomplete="off"></label>'.
     '</div></section>'.
+    '<section class="settings-section" id="site-permalink"><h2>固定链接结构</h2><p>自定义各类页面的 URL 结构，留空则使用默认。可用标签：%post_id%、%postname%、%category_id%、%category%、%author%、%year%、%monthnum%、%day%、%hour%、%minute%、%second%、%page%。保存后旧链接会以 301 重定向到新地址；默认结构下不产生任何跳转。</p><div class="settings-grid">'.
+    '<label>主题（帖子）<input name="permalink_topic" maxlength="200" value="'.e($permalinkStructures['topic'] ?? '/t/%post_id%').'" placeholder="/t/%post_id%"><small>默认 /t/%post_id%；示例 /%post_id%.html 或 /%year%/%monthnum%/%postname%/。须含 %post_id% 或 %postname%。</small></label>'.
+    '<label>分类<input name="permalink_category" maxlength="200" value="'.e($permalinkStructures['category'] ?? '/c/%category_id%').'" placeholder="/c/%category_id%"><small>默认 /c/%category_id%；须含 %category_id% 或 %category%。</small></label>'.
+    '<label>用户<input name="permalink_user" maxlength="200" value="'.e($permalinkStructures['user'] ?? '/u/%author%').'" placeholder="/u/%author%"><small>默认 /u/%author%；须含 %author%。</small></label>'.
+    '<label>首页分页<input name="permalink_home" maxlength="200" value="'.e($permalinkStructures['home'] ?? '/forum-%page%').'" placeholder="/forum-%page%"><small>默认 /forum-%page%；须含 %page%。第一页始终为 /。</small></label>'.
+    '<label>帖子编辑<input name="permalink_post_edit" maxlength="200" value="'.e($permalinkStructures['post_edit'] ?? '/p/%post_id%/edit').'" placeholder="/p/%post_id%/edit"><small>默认 /p/%post_id%/edit；须含 %post_id%。</small></label>'.
+    '</div></section>'.
     '<footer class="settings-actions"><p><strong>安全说明</strong> 配置会写入私有目录；保存不会修改模板、插件配置或现有内容。</p><button class="primary" type="submit">保存更改</button></footer></form>';
-admin_page('站点设置', '<nav class="settings-sections" aria-label="设置分组"><a href="#site-general">社区信息</a><a href="#site-security">安全工具</a><a href="#site-community">注册与发帖</a><a href="#site-search">搜索展示</a><a href="#site-verification">站长平台验证</a></nav>'.$body);
+admin_page('站点设置', '<nav class="settings-sections" aria-label="设置分组"><a href="#site-general">社区信息</a><a href="#site-security">安全工具</a><a href="#site-community">注册与发帖</a><a href="#site-search">搜索展示</a><a href="#site-verification">站长平台验证</a><a href="#site-permalink">固定链接</a></nav>'.$body);
 return;
 }
 

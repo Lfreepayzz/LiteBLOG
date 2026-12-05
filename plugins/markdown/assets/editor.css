@@ -279,6 +279,26 @@ html[data-theme="dark"] .markdown-editor-preview :is(blockquote, .markdown-alert
 html[data-theme="dark"] .markdown-editor-preview :is(:not(pre) > code, tbody tr:hover) { background: var(--markdown-control); }
 html[data-theme="dark"] .markdown-editor-preview blockquote { border-color: var(--markdown-accent); color: var(--markdown-muted); }
 
+/* 已发布的 Markdown 正文沿用与编辑器预览一致的深色配色。 */
+html[data-theme="dark"] .post .body {
+  --markdown-surface: var(--default-card-bg, #1d1e22);
+  --markdown-soft: var(--default-secondbg, #21232a);
+  --markdown-control: var(--default-card-btn-bg, #30343f);
+  --markdown-border: var(--default-card-border, #42444a);
+  --markdown-text: var(--default-fontcolor, #f7f7fa);
+  --markdown-muted: var(--default-secondtext, #a1a2b8);
+  --markdown-accent: var(--default-main, #f2b94b);
+  color: var(--markdown-text);
+}
+
+html[data-theme="dark"] .post .body .markdown-body { color: var(--markdown-text); }
+html[data-theme="dark"] .post .body .markdown-body :is(h1, h2, h3, h4, h5, h6, th) { color: var(--markdown-text); }
+html[data-theme="dark"] .post .body .markdown-body a { color: var(--markdown-accent); }
+html[data-theme="dark"] .post .body .markdown-body :is(h1, h2, hr, pre, .markdown-table-wrap, th, td) { border-color: var(--markdown-border); }
+html[data-theme="dark"] .post .body .markdown-body :is(blockquote, .markdown-alert, th, tbody tr:nth-child(even)) { background: var(--markdown-soft); }
+html[data-theme="dark"] .post .body .markdown-body :is(:not(pre) > code, tbody tr:hover) { background: var(--markdown-control); }
+html[data-theme="dark"] .post .body .markdown-body blockquote { border-color: var(--markdown-accent); color: var(--markdown-muted); }
+
 @media (max-width: 560px) {
   .markdown-editor-toolbar { gap: .25rem; }
   .markdown-editor-toolbar button { min-width: 1.85rem; padding: .3rem; }

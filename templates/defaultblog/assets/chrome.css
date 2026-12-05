@@ -61,8 +61,28 @@ body.default .card-webinfo .item-count {
 body.default #rightside { grid-template-rows: repeat(2, 35px); }
 body.default #rightside > button { grid-row: 1; }
 body.default #rightside > a { grid-row: 2; }
-body.default #aside-content .toc-content { max-height: 45vh; overflow: auto; margin: 0; padding-left: 1.5rem; }
+body.default #aside-content .toc-content { max-height: 45vh; overflow: auto; margin: 0; padding-left: 1.5rem; scrollbar-width: none; -ms-overflow-style: none; }
+body.default #aside-content .toc-content::-webkit-scrollbar { display: none; }
 body.default .toc-content li[data-level]:not([data-level="2"]) { margin-left: 1rem; }
+
+/* Unread badge on the mobile ☰ menu button. */
+body.default #toggle-menu > summary { position: relative; }
+body.default #toggle-menu .nav-unread-badge {
+  position: absolute;
+  top: -2px;
+  right: -4px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #e0234e;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  box-shadow: 0 0 0 2px var(--default-card-bg);
+}
 
 body.default #footer { position: relative; }
 body.default #footer-wrap { padding: 40px 20px 0; }

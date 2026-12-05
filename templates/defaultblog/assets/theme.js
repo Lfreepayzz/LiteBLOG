@@ -48,5 +48,41 @@
       });
     }
 
+    // In-place feed pagination: swap only #recent-posts so the hero banner and
+    // sidebar never reload. Progressive enhancement — without fetch/JS the
+    // normal pager links still work, and any failure falls back to a full load.
+    const feed = document.getElementById('recent-posts');
+    if (feed && window.fetch && window.history && window.DOMParser) {
+      history.replaceState({ feedPjax: true }, '', location.href);
+      const load = async (url, push) => {
+        feed.setAttribute('aria-busy', 'true');
+        try {
+          const res = await fetch(url, { headers: { 'X-Requested-With': 'pjax' }, credentials: 'same-origin' });
+          if (!res.ok) throw new Error('pagination failed');
+          const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
+          const next = doc.getElementById('recent-posts');
+          if (!next) { window.location.href = url; return; }
+          feed.innerHTML = next.innerHTML;
+          if (push) history.pushState({ feedPjax: true }, '', url);
+          window.scrollTo({ top: feed.getBoundingClientRect().top + window.scrollY - 72, behavior: 'auto' });
+        } catch {
+          window.location.href = url;
+        } finally {
+          feed.removeAttribute('aria-busy');
+        }
+      };
+      feed.addEventListener('click', (event) => {
+        const a = event.target.closest('#pagination a[href]');
+        if (!a || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        if (a.target && a.target !== '_self') return;
+        if (new URL(a.href, location.href).origin !== location.origin) return;
+        event.preventDefault();
+        load(a.href, true);
+      });
+      window.addEventListener('popstate', (event) => {
+        if (event.state && event.state.feedPjax) load(location.href, false);
+      });
+    }
+
   });
 })();

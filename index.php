@@ -223,6 +223,16 @@ if (in_array($method, ['GET','HEAD'], true) && preg_match('~^/(?:t/\d+(?:-[^/]+)
     redirect(rtrim($rawRequestPath, '/').(is_string($query) && $query !== '' ? '?'.$query : ''), 301);
 }
 
+// Rewrite custom permalink structures to their default internal form before
+// route dispatch. Dispatch regexes only accept the default shapes (/t/N,
+// /c/N, /u/name, /forum-N, /p/N/edit), so a request like /t/35.html would be
+// rejected before any handler ever runs. Legacy default URLs 301 to the custom
+// canonical here; this is a no-op when every structure is left at default.
+// request_internal_path() resolves once (cached per request) and is reused by
+// page()/render_core_layout for theme-surface matching, so /t/19.html and /t/19
+// load the same assets instead of the raw .html path missing topic.* resources.
+$request->path = request_internal_path();
+
 define('LITEBBS_FRAMEWORK_DISPATCH',true);
 $kernel = new \LiteBBS\Framework\Kernel();
 extension_bind_core_services($kernel->container);
@@ -271,10 +281,10 @@ $kernel->router->add('GET', '~^/sitemap-static\.xml$~', static function (): \Lit
     if (!seo_indexing_enabled()) return (new \LiteBBS\Framework\Response('Not Found',404))->header('X-Robots-Tag','noindex');
     $base=rtrim((string)load_config()['url'],'/');
     $versions=cache_versions(['topics','categories','sitemap']);
-    $key='sitemap:static:v2:'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['sitemap'].':'.hash('sha256',$base);
+    $key='sitemap:static:v3:'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['sitemap'].':'.hash('sha256',$base);
     $document=public_cached($key, 3600, static function () use ($base): array {
         $xml='<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>'.e($base.'/').'</loc></url>';
-        foreach(h('SELECT id FROM categories WHERE is_visible=1 ORDER BY id')->fetchAll() as $category)$xml.='<url><loc>'.e($base.'/c/'.(int)$category['id']).'</loc></url>';
+        foreach(h('SELECT id,slug FROM categories WHERE is_visible=1 ORDER BY id')->fetchAll() as $category)$xml.='<url><loc>'.e($base.category_url(['id'=>(int)$category['id'],'slug'=>(string)$category['slug']])).'</loc></url>';
         return [$xml.'</urlset>'];
     });
     return (new \LiteBBS\Framework\Response($document[0]??''))->header('Content-Type','application/xml; charset=utf-8');
@@ -287,12 +297,12 @@ $kernel->router->add('GET', '~^/sitemap-topics-(?P<page>[1-9][0-9]*)\.xml$~', st
     $maxTopicId=cached_sitemap_max_topic_id();
     if ($page > max(1,(int)ceil($maxTopicId/$chunkSize))) return new \LiteBBS\Framework\Response('Not Found',404);
     $versions=cache_versions(['topics','categories','sitemap']);
-    $key='sitemap:topics:v2:'.$page.':'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['sitemap'].':'.hash('sha256',$base);
+    $key='sitemap:topics:v3:'.$page.':'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['sitemap'].':'.hash('sha256',$base);
     $document=public_cached($key, 3600, static function () use ($base,$page,$chunkSize): array {
         $lowerId=($page-1)*$chunkSize;$upperId=$page*$chunkSize;
         $xml='<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">';
-        $rows=h('SELECT t.id,t.last_post_at FROM topics t JOIN categories c ON c.id=t.category_id WHERE t.id>? AND t.id<=? AND t.status="normal" AND c.is_visible=1 ORDER BY t.id ASC',[$lowerId,$upperId]);
-        while($topic=$rows->fetch())$xml.='<url><loc>'.e($base.'/t/'.(int)$topic['id']).'</loc><lastmod>'.e(substr((string)$topic['last_post_at'],0,10)).'</lastmod></url>';
+        $rows=h('SELECT t.id,t.slug,t.created_at,t.category_id,c.slug category_slug,u.username,t.last_post_at FROM topics t JOIN categories c ON c.id=t.category_id JOIN users u ON u.id=t.user_id WHERE t.id>? AND t.id<=? AND t.status="normal" AND c.is_visible=1 ORDER BY t.id ASC',[$lowerId,$upperId]);
+        while($topic=$rows->fetch())$xml.='<url><loc>'.e($base.topic_url($topic)).'</loc><lastmod>'.e(substr((string)$topic['last_post_at'],0,10)).'</lastmod></url>';
         return [$xml.'</urlset>'];
     });
     return (new \LiteBBS\Framework\Response($document[0]??''))->header('Content-Type','application/xml; charset=utf-8');
@@ -358,7 +368,7 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
     }
     if($cachePage&&($cachedPage=page_cache_read($pageCacheKey,120))!==null){
         header('X-LiteBBS-Page-Cache: HIT');
-        html_mirror_store($request->path,$pageEtag,(string)($cachedPage[0]??''),$versions);
+        html_mirror_store(request_raw_path(),$pageEtag,(string)($cachedPage[0]??''),$versions);
         return new \LiteBBS\Framework\Response((string)($cachedPage[0]??''));
     }
     $key='home:v7:'.$pageSize.':'.hash('sha256',$cursor).':'.(int)$versions['home-feed'].':'.(int)$versions['categories'].':'.(int)$versions['extension-read-pages'];
@@ -377,7 +387,7 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
         }
     }
     $rows = extension_transform_rows($readContext, $rows);
-    $nextUrl = $nextCursor === '' ? '' : '/forum-'.($numberedPage + 1);
+    $nextUrl = $nextCursor === '' ? '' : home_page_url($numberedPage + 1);
     $homeView = ['topics'=>$rows,'viewer'=>$viewer,'next_page'=>$hasMore ? $numberedPage + 1 : null];
     extension_preload('home.feed.items', $homeView);
     $topicCount = $selection === null || extension_has_slot_plugins('home.feed.before', 'home.feed.after') ? cached_topic_count('all') : null;
@@ -394,7 +404,7 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
     ob_start();
     page($numberedPage === 1 ? '首页' : '更多讨论', $body, '最新社区讨论', true);
     $html=(string)ob_get_clean();
-    if($cachePage){page_cache_write($pageCacheKey,[$html],120);html_mirror_store($request->path,$pageEtag,$html,$versions);}
+    if($cachePage){page_cache_write($pageCacheKey,[$html],120);html_mirror_store(request_raw_path(),$pageEtag,$html,$versions);}
     return new \LiteBBS\Framework\Response($html);
 });
 register_application_routes($kernel->router);

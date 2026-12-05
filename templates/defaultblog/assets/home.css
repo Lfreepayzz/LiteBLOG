@@ -294,6 +294,20 @@ body.default #recent-posts .post_cover :where(img.post-bg, img.post_bg) {
   transition: filter .3s, transform .45s;
 }
 body.default #recent-posts .recent-post-item:hover .post_cover img { filter: brightness(.82); transform: scale(1.03); }
+/* Default-cover tint via classes (CSP style-src 'self' blocks inline styles). */
+body.default #recent-posts .post_cover img.cover-hue-1 { --cover-hue: 30deg; }
+body.default #recent-posts .post_cover img.cover-hue-2 { --cover-hue: 60deg; }
+body.default #recent-posts .post_cover img.cover-hue-3 { --cover-hue: 90deg; }
+body.default #recent-posts .post_cover img.cover-hue-4 { --cover-hue: 120deg; }
+body.default #recent-posts .post_cover img.cover-hue-5 { --cover-hue: 150deg; }
+body.default #recent-posts .post_cover img.cover-hue-6 { --cover-hue: 180deg; }
+body.default #recent-posts .post_cover img.cover-hue-7 { --cover-hue: 210deg; }
+body.default #recent-posts .post_cover img.cover-hue-8 { --cover-hue: 240deg; }
+body.default #recent-posts .post_cover img.cover-hue-9 { --cover-hue: 270deg; }
+body.default #recent-posts .post_cover img.cover-hue-10 { --cover-hue: 300deg; }
+body.default #recent-posts .post_cover img.cover-hue-11 { --cover-hue: 330deg; }
+body.default #recent-posts .post_cover img[class*="cover-hue-"] { filter: hue-rotate(var(--cover-hue, 0deg)); }
+body.default #recent-posts .recent-post-item:hover .post_cover img[class*="cover-hue-"] { filter: hue-rotate(var(--cover-hue, 0deg)) brightness(.82); }
 body.default #recent-posts .post_cover.right { order: 1; }
 body.default #recent-posts .recent-post-info {
   display: flex;
@@ -340,6 +354,151 @@ body.default #recent-posts .recent-post-item { align-items: stretch; gap: 0; pad
 body.default #recent-posts .recent-post-item > .topic-avatar { display: none; }
 body.default #recent-posts .recent-post-info .topic-replies { display: inline-flex; align-self: flex-start; align-items: center; gap: 4px; }
 body.default #recent-posts .topic-empty { grid-column: 1 / -1; padding: 2rem; border: var(--style-border); border-radius: var(--default-radius); background: var(--default-card-bg); }
+
+/* Anzhiyu-style horizontal category bar above the home post list. */
+body.default #recent-posts #categoryBar {
+  width: 100%;
+  display: flex;
+  margin-bottom: 1rem;
+}
+body.default #recent-posts #category-bar.category-bar {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 50px;
+  padding: 0 10px;
+  overflow: hidden;
+  white-space: nowrap;
+  border: var(--style-border);
+  border-radius: var(--default-radius);
+  background: var(--default-card-bg);
+  transition: border-color .3s, box-shadow .3s;
+}
+body.default #recent-posts #category-bar.category-bar:is(:hover, :focus-within) {
+  border-color: var(--default-main);
+  box-shadow: var(--default-shadow-main);
+}
+body.default #recent-posts #catalog-bar {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  margin: -.2rem 0;
+  overflow: hidden;
+}
+body.default #recent-posts #catalog-list {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  gap: 6px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+body.default #recent-posts #catalog-list::-webkit-scrollbar { display: none; }
+body.default #recent-posts .catalog-list-item a {
+  display: inline-block;
+  padding: 4px 10px;
+  border-radius: 8px;
+  color: var(--default-secondtext);
+  font-size: .9rem;
+  font-weight: 600;
+  transition: background .3s, color .3s;
+}
+body.default #recent-posts .catalog-list-item:is(:hover, :focus-within) a,
+body.default #recent-posts .catalog-list-item a[aria-current="page"] {
+  background: var(--default-main);
+  color: var(--default-on-main);
+}
+body.default #recent-posts .catalog-list-item.category-bar-more a { font-weight: 700; }
+body.default #recent-posts .category-bar-publish {
+  flex: none;
+  margin-left: 12px;
+  padding: 5px 14px;
+  border-radius: 8px;
+  background: var(--default-main);
+  color: var(--default-on-main);
+  font-size: .85rem;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: filter .3s;
+}
+body.default #recent-posts .category-bar-publish:hover { filter: brightness(1.08); }
+@media (max-width: 768px) {
+  body.default #recent-posts #categoryBar {
+    position: sticky;
+    top: 60px;
+    z-index: 5;
+    margin-bottom: .75rem;
+  }
+  body.default #recent-posts #category-bar.category-bar {
+    border-left: 0;
+    border-right: 0;
+    border-radius: 0;
+  }
+}
+
+/* On the home index the category bar replaces the core "讨论" heading. */
+body.default #recent-posts:has(> #categoryBar) > .home-heading { display: none; }
+
+/* Anzhiyu-like meta line (home only): keep category + date + reply count. */
+body.default #recent-posts:has(> #categoryBar) .recent-post-info .article-meta-wrap :where(.topic-author, .topic-views, .topic-reply-author, .topic-activity, .topic-replied) {
+  display: none;
+}
+/* Tidy single-row meta pinned to the card bottom: category/date left, replies right. */
+body.default #recent-posts:has(> #categoryBar) .recent-post-info .article-meta-wrap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 4px 12px;
+  margin-top: auto;
+  padding-top: .75rem;
+  font-size: .8rem;
+  line-height: 1.4;
+  color: var(--default-secondtext);
+}
+body.default #recent-posts:has(> #categoryBar) .recent-post-info .article-meta-wrap .topic-category {
+  color: var(--default-main);
+  font-weight: 600;
+}
+body.default #recent-posts:has(> #categoryBar) .recent-post-info .article-meta-wrap .topic-pinned {
+  margin: 0;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: rgba(171, 72, 35, .12);
+  font-size: .72rem;
+  font-weight: 700;
+}
+body.default #recent-posts:has(> #categoryBar) .recent-post-info .article-meta-wrap .topic-created {
+  color: var(--default-secondtext);
+  white-space: nowrap;
+}
+body.default #recent-posts:has(> #categoryBar) .recent-post-info .article-meta-wrap .topic-replies {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  padding: 0;
+  background: none;
+  color: var(--default-secondtext);
+  font-size: .8rem;
+  white-space: nowrap;
+}
+body.default #recent-posts:has(> #categoryBar) .recent-post-info .article-meta-wrap .topic-replies strong {
+  color: var(--default-fontcolor);
+  font-weight: 600;
+}
+body.default #recent-posts:has(> #categoryBar) .recent-post-info .article-meta-wrap .topic-replies:hover {
+  color: var(--default-main);
+}
+body.default #recent-posts .recent-post-info > .content {
+  margin: .25rem 0 .1rem;
+  color: var(--default-secondtext);
+  font-size: .85rem;
+  line-height: 1.55;
+}
 
 @media (min-width: 1201px) {
   body.default #recent-posts .topic-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

@@ -1,4 +1,15 @@
 (() => {
+  // Open external links in post bodies in a new tab; in-site links and
+  // same-page anchors stay in the current tab.
+  document.querySelectorAll('.post .body a[href]').forEach((a) => {
+    let url;
+    try { url = new URL(a.getAttribute('href'), location.href); } catch { return; }
+    if ((url.protocol === 'http:' || url.protocol === 'https:') && url.origin !== location.origin) {
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+    }
+  });
+
   const topic = window.location.pathname.match(/^\/(?:t\/(\d+)|topic-(\d+)(?:-\d+)?)$/);
   if (topic) {
     const recordView = () => fetch(`/topic-views/${topic[1] || topic[2]}`, {

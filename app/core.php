@@ -1536,7 +1536,7 @@ function read_feed_rows(?array $cursor, int $pageSize, ?int $categoryId, ?array 
         array_push($args, ...$selectedIds);
     }
     $from = ' FROM topics t JOIN categories c ON c.id=t.category_id JOIN users u ON u.id=t.user_id '.topic_last_post_join_sql().' LEFT JOIN users ru ON ru.id=rp.user_id';
-    $fields = 't.id,t.title,t.reply_count,t.view_count,t.created_at,t.last_post_at,t.is_pinned,c.id category_id,c.title category,u.username,ru.username reply_username,rp.created_at reply_created_at';
+    $fields = 't.id,t.title,t.reply_count,t.view_count,t.created_at,t.last_post_at,t.is_pinned,t.slug,c.id category_id,c.title category,c.slug category_slug,u.username,ru.username reply_username,rp.created_at reply_created_at';
     $rows = h('SELECT '.$fields.$from.' WHERE '.$where.' ORDER BY t.is_pinned DESC,t.last_post_at DESC,t.id DESC LIMIT '.($pageSize + 1), $args)->fetchAll();
     if (extension_candidate_plugins('policies', 'category.view') === []) return $rows;
     return array_values(array_filter($rows, static fn(array $row): bool => extension_permits('category.view', ['actor'=>$viewer, 'category'=>['id'=>(int)$row['category_id'], 'title'=>(string)$row['category']]])));
@@ -1897,8 +1897,16 @@ function page(string $title, string $body, string $description='轻量、开放�
 
     $scheme = request_is_https() ? 'https' : 'http';
     $host = (string)($_SERVER['HTTP_HOST'] ?? 'localhost');
-    $requestPath = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/';
-    $canonical = rtrim((string)($config['url'] ?? ($scheme.'://'.$host)), '/').$requestPath;
+    // $rawPath is the public URL the visitor requested (e.g. /t/19.html) — it
+    // drives the canonical link and the view.document filter so plugins see the
+    // real URL. $internalPath is the permalink-rewritten default shape (/t/19)
+    // used for theme surface matching, nav active-state and the requestPath
+    // variable handed to layouts; anchored regexes (theme_asset_surface, the
+    // topic.* asset binding) only match the default shape, so feeding them the
+    // raw .html path made /t/19.html miss topic.css/topic.js/editor.* entirely.
+    $rawPath = request_raw_path();
+    $internalPath = request_internal_path();
+    $canonical = rtrim((string)($config['url'] ?? ($scheme.'://'.$host)), '/').$rawPath;
     $nav = '';
     if ($installed) {
         $version = cache_version('categories');
@@ -1908,7 +1916,7 @@ function page(string $title, string $body, string $description='轻量、开放�
         foreach ($categories as $category) {
             if (!extension_permits('category.view', ['actor'=>$user, 'category'=>$category])) continue;
             $id = (int)$category['id'];
-            $nav .= '<a class="nav-item'.($requestPath === '/c/'.$id ? ' active' : '').'" href="/c/'.$id.'"><span>'.e($category['title']).'</span></a>';
+            $nav .= '<a class="nav-item'.($internalPath === '/c/'.$id ? ' active' : '').'" href="/c/'.$id.'"><span>'.e($category['title']).'</span></a>';
         }
     }
 
@@ -1918,15 +1926,15 @@ function page(string $title, string $body, string $description='轻量、开放�
         'description'=>$description,
         'indexable'=>$indexable,
         'canonical'=>$canonical,
-        'requestPath'=>$requestPath,
+        'requestPath'=>$internalPath,
         'c'=>[
             'site'=>(string)($config['site'] ?? 'LiteBBS'),
             'url'=>(string)($config['url'] ?? ''),
             'theme'=>$theme,
             'locale'=>(string)($config['locale'] ?? 'zh-CN'),
         ],
-        'isHomePage'=>$requestPath === '/',
-        'isTopicPage'=>preg_match('~^/t/\d+~', $requestPath) === 1,
+        'isHomePage'=>$internalPath === '/',
+        'isTopicPage'=>preg_match('~^/t/\d+~', $internalPath) === 1,
         'user'=>$user,
         'safe'=>$theme,
         'nav'=>$nav,
@@ -1934,7 +1942,7 @@ function page(string $title, string $body, string $description='轻量、开放�
     ];
 
     $html = render_core_layout($variables, $installed);
-    if ($installed) $html = extension_filter('view.document', $html, ['path'=>$requestPath, 'title'=>$title, 'viewer'=>plugin_viewer_summary($user)]);
+    if ($installed) $html = extension_filter('view.document', $html, ['path'=>$rawPath, 'title'=>$title, 'viewer'=>plugin_viewer_summary($user)]);
     echo seo_inject_head($html, $variables);
 }
 
@@ -2353,9 +2361,7 @@ if ($request->path === '/me' && in_array($request->method, ['GET', 'POST'], true
     $themeTabs = [];
     foreach ($tabs as $key=>$label) $themeTabs[] = ['id'=>$key,'label'=>$label,'href'=>$key === 'messages' ? '/messages' : '/me?tab='.rawurlencode($key),'active'=>$tab === $key];
     $themeOverview = ['unread_notifications'=>0,'unread_messages'=>0,'bookmark_count'=>0,'recent_posts'=>[]];
-    $body = '<section class="member-center"><header class="member-hero"><span class="member-avatar">'.e(text_slice($user['username'], 0, 1)).'</span><div><p class="eyebrow">ACCOUNT CENTER</p><h1>'.e($user['username']).'</h1><p>'.e($user['email']).' · 积分 '.(int)$user['points'].'</p></div><a href="/u/'.rawurlencode($user['username']).'">公开资料</a></header><nav class="member-tabs" aria-label="会员中心">';
-    foreach ($tabs as $key=>$label) $body .= '<a href="'.($key === 'messages' ? '/messages' : '/me?tab='.$key).'"'.($tab === $key ? ' aria-current="page"' : '').'>'.$label.'</a>';
-    $body .= '</nav><div class="member-panel">';
+    $body = member_center_start($tab, $user);
     if ($activePluginTab !== null) {
         $content = extension_item_callback($activePluginTab['plugin'], 'profile tab renderer', $activePluginTab['tab']->renderer, [['user'=>$user, 'viewer'=>$user, 'tab'=>$tab], new PluginPreloadContext($activePluginTab['plugin'], 'profile-tab', ['user'=>$user])]);
         if ($content === null) $content = '';
@@ -2385,7 +2391,7 @@ if ($request->path === '/me' && in_array($request->method, ['GET', 'POST'], true
         foreach ($rows as $row) {
             $presentation = str_starts_with((string)$row['kind'], 'plugin.') ? extension_notification_presentation($row, $user) : null;
             if (str_starts_with((string)$row['kind'], 'plugin.') && $presentation === null) continue;
-            $href = $presentation?->href ?? ($row['kind'] === 'message' ? '/messages?to='.rawurlencode($row['username']) : '/t/'.(int)$row['topic_id'].'#p'.(int)$row['post_id']);
+            $href = $presentation?->href ?? ($row['kind'] === 'message' ? '/messages?to='.rawurlencode($row['username']) : topic_url(['topic_id'=>(int)$row['topic_id']]).'#p'.(int)$row['post_id']);
             $title = $presentation?->title ?? ((string)$row['username'].' '.($row['kind'] === 'message' ? '给你发送了私信' : '回复了你的主题'));
             $summary = $presentation?->summary ?? (string)($row['title'] ?? '');
             $body .= '<a class="member-row" href="'.e($href).'"><span>'.e($title).'</span><span>'.e($summary).'</span><time>'.e(substr((string)$row['created_at'], 0, 16)).'</time></a>';
@@ -2397,13 +2403,13 @@ if ($request->path === '/me' && in_array($request->method, ['GET', 'POST'], true
     } elseif ($tab === 'bookmarks') {
         $rows = h('SELECT t.id,t.title,t.reply_count,t.last_post_at FROM bookmarks b JOIN topics t ON t.id=b.topic_id JOIN categories c ON c.id=t.category_id WHERE b.user_id=? AND t.status="normal" AND c.is_visible=1 ORDER BY b.created_at DESC LIMIT 50', [$user['id']])->fetchAll();
         $body .= '<h2>收藏的主题</h2><div class="member-list">';
-        foreach ($rows as $row) $body .= '<a class="member-row" href="/t/'.(int)$row['id'].'"><strong>'.e($row['title']).'</strong><span>'.(int)$row['reply_count'].' 条回复</span><time>'.e(substr((string)$row['last_post_at'], 0, 16)).'</time></a>';
+        foreach ($rows as $row) $body .= '<a class="member-row" href="'.e(topic_url($row)).'"><strong>'.e($row['title']).'</strong><span>'.(int)$row['reply_count'].' 条回复</span><time>'.e(substr((string)$row['last_post_at'], 0, 16)).'</time></a>';
         $body .= $rows ? '' : '<p class="empty-state">还没有收藏主题</p>';
         $body .= '</div>';
     } elseif ($tab === 'blocks') {
         $rows = h('SELECT u.id,u.username FROM user_blocks b JOIN users u ON u.id=b.blocked_user_id WHERE b.user_id=? ORDER BY b.created_at DESC', [$user['id']])->fetchAll();
         $body .= '<h2>屏蔽用户</h2><div class="member-list">';
-        foreach ($rows as $row) $body .= '<div class="member-row"><a href="/u/'.rawurlencode($row['username']).'">'.e($row['username']).'</a><form method="post" action="/user/'.(int)$row['id'].'/unblock"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>取消屏蔽</button></form></div>';
+        foreach ($rows as $row) $body .= '<div class="member-row"><a href="'.e(user_url((string)$row['username'])).'">'.e($row['username']).'</a><form method="post" action="/user/'.(int)$row['id'].'/unblock"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>取消屏蔽</button></form></div>';
         $body .= $rows ? '' : '<p class="empty-state">没有屏蔽用户</p>';
         $body .= '</div>';
     } else {
@@ -2411,13 +2417,13 @@ if ($request->path === '/me' && in_array($request->method, ['GET', 'POST'], true
         [$unreadNotifications,$unreadMessages] = unread_counts((int)$user['id']);
         $bookmarks = (int)h('SELECT COUNT(*) FROM bookmarks WHERE user_id=?', [$user['id']])->fetchColumn();
         $body .= '<div class="member-stats"><a href="/me?tab=notifications"><strong>'.$unreadNotifications.'</strong><span>未读通知</span></a><a href="/me?tab=bookmarks"><strong>'.$bookmarks.'</strong><span>收藏主题</span></a><a href="/messages"><strong>'.$unreadMessages.'</strong><span>未读私信</span></a></div><h2>最近发帖</h2><div class="member-list">';
-        foreach ($posts as $post) $body .= '<article class="member-row"><a href="/t/'.(int)$post['topic_id'].'">'.e($post['title']).'</a><span>'.e(text_slice($post['body_markdown'], 0, 100)).'</span><a href="/p/'.(int)$post['id'].'/edit">编辑</a></article>';
+        foreach ($posts as $post) $body .= '<article class="member-row"><a href="'.e(topic_url(['topic_id'=>(int)$post['topic_id']])).'">'.e($post['title']).'</a><span>'.e(text_slice((string)$post['body_markdown'], 0, 100)).'</span><a href="'.e(post_edit_url((int)$post['id'])).'">编辑</a></article>';
         $body .= $posts ? '' : '<p class="empty-state">还没有发布内容</p>';
         $body .= '</div>';
     }
     $coreBody = $body.'</div></section>';
     if ($tab === 'overview') {
-        $themeOverview = ['unread_notifications'=>$unreadNotifications ?? 0,'unread_messages'=>$unreadMessages ?? 0,'bookmark_count'=>$bookmarks ?? 0,'recent_posts'=>array_map(static fn(array $post): array => ['topic'=>['id'=>(int)$post['topic_id'],'title'=>(string)$post['title'],'href'=>'/t/'.(int)$post['topic_id']],'excerpt'=>text_slice((string)$post['body_markdown'], 0, 100),'created_at'=>(string)$post['created_at'],'edit_href'=>'/p/'.(int)$post['id'].'/edit'], $posts ?? [])];
+        $themeOverview = ['unread_notifications'=>$unreadNotifications ?? 0,'unread_messages'=>$unreadMessages ?? 0,'bookmark_count'=>$bookmarks ?? 0,'recent_posts'=>array_map(static fn(array $post): array => ['topic'=>['id'=>(int)$post['topic_id'],'title'=>(string)$post['title'],'href'=>topic_url(['topic_id'=>(int)$post['topic_id']])],'excerpt'=>text_slice((string)$post['body_markdown'], 0, 100),'created_at'=>(string)$post['created_at'],'edit_href'=>post_edit_url((int)$post['id'])], $posts ?? [])];
     }
     $body = theme_render_page('member', ['viewer'=>$themeViewer, 'tabs'=>$themeTabs, 'active_tab'=>['id'=>$tab,'label'=>(string)$tabs[$tab]], 'overview'=>$themeOverview, 'content'=>ThemeTrustedHtml::fromCore($coreBody)], static fn(array $view): string => $coreBody);
     page('会员中心', $body);
@@ -2726,6 +2732,17 @@ function market_package_response(\LiteBBS\Framework\Request $request, int $submi
 namespace {
 // ===== messages.php =====
 
+// Shared account-center shell (hero + tabs + open panel) used by both the /me
+// member center and the /messages pages, so private messages render with the
+// same account navigation instead of a standalone, inconsistent layout.
+function member_center_start(string $activeTab, array $user): string
+{
+    $tabs = ['overview'=>'概览','profile'=>'个人资料','security'=>'账户安全','notifications'=>'通知','messages'=>'私信','bookmarks'=>'收藏','blocks'=>'屏蔽用户'];
+    foreach (extension_profile_tabs() as $entry) $tabs[$entry['tab']->id] = $entry['tab']->label;
+    $html = '<section class="member-center"><header class="member-hero"><span class="member-avatar">'.e(text_slice($user['username'], 0, 1)).'</span><div><p class="eyebrow">ACCOUNT CENTER</p><h1>'.e($user['username']).'</h1><p>'.e($user['email'] ?? '').' · 积分 '.(int)($user['points'] ?? 0).'</p></div><a href="/u/'.rawurlencode($user['username']).'">公开资料</a></header><nav class="member-tabs" aria-label="会员中心">';
+    foreach ($tabs as $key=>$label) $html .= '<a href="'.($key === 'messages' ? '/messages' : '/me?tab='.$key).'"'.($activeTab === $key ? ' aria-current="page"' : '').'>'.$label.'</a>';
+    return $html.'</nav><div class="member-panel">';
+}
 
 function handle_messages(\LiteBBS\Framework\Request $request): void
 {
@@ -2770,10 +2787,10 @@ if ($recipientName !== '') {
     if ($recipientId === $viewerId) fail(400, '不能查看与自己的私信');
     $messages = h('SELECT m.id message_id,m.sender_id,m.recipient_id,m.body,m.created_at,u.username sender_name FROM (SELECT id,sender_id,recipient_id,body,created_at FROM private_messages WHERE sender_id=? AND recipient_id=? ORDER BY id DESC LIMIT 100) m JOIN users u ON u.id=m.sender_id UNION ALL SELECT m.id message_id,m.sender_id,m.recipient_id,m.body,m.created_at,u.username sender_name FROM (SELECT id,sender_id,recipient_id,body,created_at FROM private_messages WHERE sender_id=? AND recipient_id=? ORDER BY id DESC LIMIT 100) m JOIN users u ON u.id=m.sender_id ORDER BY created_at DESC,message_id DESC LIMIT 100', [$viewerId, $recipientId, $recipientId, $viewerId])->fetchAll();
     $messages = array_reverse($messages);
-    $body = '<section class="messages"><a class="messages-back" href="/messages">返回私信列表</a><header><h1>与 '.e($recipient['username']).' 的私信</h1></header><div class="message-thread">';
+    $body = member_center_start('messages', $user).'<a class="messages-back" href="/messages">返回私信列表</a><h2>与 '.e($recipient['username']).' 的私信</h2><div class="message-thread">';
     foreach ($messages as $message) $body .= '<article class="message'.((int)$message['sender_id'] === $viewerId ? ' message-sent' : '').'"><strong>'.e($message['sender_name']).'</strong><p>'.nl2br(e($message['body'])).'</p><time>'.e(substr((string)$message['created_at'], 0, 16)).'</time></article>';
     if (!$messages) $body .= '<p class="empty-state">还没有私信，发一条消息开始对话。</p>';
-    $body .= '</div><form method="post" action="/messages"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="mark_read"><input type="hidden" name="to" value="'.e($recipient['username']).'"><button type="submit">标记会话已读</button></form><form class="message-compose" method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="send"><input type="hidden" name="to" value="'.e($recipient['username']).'"><label>发送给 '.e($recipient['username']).'<textarea name="body" maxlength="100" rows="4" required></textarea><small>最多 100 字</small></label><button class="primary">发送私信</button></form></section>';
+    $body .= '</div><form method="post" action="/messages"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="mark_read"><input type="hidden" name="to" value="'.e($recipient['username']).'"><button type="submit">标记会话已读</button></form><form class="message-compose member-form" method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="send"><input type="hidden" name="to" value="'.e($recipient['username']).'"><label>发送给 '.e($recipient['username']).'<textarea name="body" maxlength="100" rows="4" required></textarea><small>最多 100 字</small></label><button class="primary">发送私信</button></form></div></section>';
     $coreBody = $body;
     $themeMessages = array_map(static fn(array $message): array => ['id'=>(int)$message['message_id'],'sender'=>['username'=>(string)$message['sender_name'],'profile_href'=>'/u/'.rawurlencode((string)$message['sender_name'])],'body'=>(string)$message['body'],'created_at'=>(string)$message['created_at'],'sent_by_viewer'=>(int)$message['sender_id'] === $viewerId], $messages);
     $body = theme_render_page('messages', ['viewer'=>['id'=>$viewerId,'username'=>(string)$user['username']], 'mode'=>'thread', 'conversation'=>['participant'=>['username'=>(string)$recipient['username'],'profile_href'=>'/u/'.rawurlencode((string)$recipient['username'])],'href'=>'/messages?to='.rawurlencode((string)$recipient['username'])], 'conversations'=>[], 'messages'=>$themeMessages, 'content'=>ThemeTrustedHtml::fromCore($coreBody)], static fn(array $view): string => $coreBody);
@@ -2800,10 +2817,10 @@ foreach ($rows as $message) {
     $unread = (int)$message['recipient_id'] === $viewerId && $message['read_at'] === null;
     $conversations[$otherId] = ['name'=>$name, 'body'=>(string)$message['body'], 'created_at'=>(string)$message['created_at'], 'unread'=>$unread];
 }
-$body = '<section class="messages"><header><h1>私信</h1></header><div class="member-list">';
+$body = member_center_start('messages', $user).'<h2>私信</h2><div class="member-list">';
 foreach ($conversations as $conversation) $body .= '<a class="member-row" href="/messages?to='.rawurlencode($conversation['name']).'"><span><strong>'.e($conversation['name']).'</strong>'.($conversation['unread'] ? ' <b class="message-unread">未读</b>' : '').'</span><span>'.e(text_slice($conversation['body'], 0, 100)).'</span><time>'.e(substr($conversation['created_at'], 0, 16)).'</time></a>';
 if (!$conversations) $body .= '<p class="empty-state">暂无私信。可在用户主页选择“发送私信”。</p>';
-$body .= '</div></section>';
+$body .= '</div></div></section>';
 $coreBody = $body;
 $themeConversations = array_map(static fn(array $conversation): array => ['participant'=>['username'=>(string)$conversation['name'],'profile_href'=>'/u/'.rawurlencode((string)$conversation['name'])],'href'=>'/messages?to='.rawurlencode((string)$conversation['name']),'preview'=>text_slice((string)$conversation['body'], 0, 100),'updated_at'=>(string)$conversation['created_at'],'unread'=>(bool)$conversation['unread']], array_values($conversations));
 $body = theme_render_page('messages', ['viewer'=>['id'=>$viewerId,'username'=>(string)$user['username']], 'mode'=>'inbox', 'conversation'=>null, 'conversations'=>$themeConversations, 'messages'=>[], 'content'=>ThemeTrustedHtml::fromCore($coreBody)], static fn(array $view): string => $coreBody);
@@ -3045,19 +3062,20 @@ function topic_feed_item_html(array $topic, ?array $viewer, string $context, boo
     $created = (string)$topic['created_at'];
     $replied = (string)$topic['reply_created_at'];
     $item = new TopicListItem($topic, $viewer, $context);
+    $topicHref = topic_url($topic);
     return '<article class="topic topic-feed-item'.($topic['is_pinned'] ? ' is-pinned' : '').'" data-topic-id="'.(int)$topic['id'].'">'
         .'<span class="topic-avatar" aria-hidden="true">'.e(text_slice($topic['username'], 0, 1)).'</span>'
-        .'<div class="topic-feed-main"><h2><a href="/t/'.(int)$topic['id'].'">'.e($topic['title']).'</a>'.extension_topic_title_suffix($item).'</h2>'
+        .'<div class="topic-feed-main"><h2><a href="'.e($topicHref).'">'.e($topic['title']).'</a>'.extension_topic_title_suffix($item).'</h2>'
         .'<div class="topic-feed-meta">'
-        .($withCategory ? '<a class="topic-category" href="/c/'.(int)$topic['category_id'].'">'.e($topic['category']).'</a>' : '')
+        .($withCategory ? '<a class="topic-category" href="'.e(category_url($topic)).'">'.e($topic['category']).'</a>' : '')
         .($topic['is_pinned'] ? '<span class="topic-pinned">置顶</span>' : '')
-        .'<a class="topic-author" href="/u/'.rawurlencode($topic['username']).'">'.e($topic['username']).'</a>'
+        .'<a class="topic-author" href="'.e(user_url((string)$topic['username'])).'">'.e($topic['username']).'</a>'
         .'<span class="topic-views" aria-label="'.(int)$topic['view_count'].' 次浏览"><i aria-hidden="true"></i>'.(int)$topic['view_count'].'</span>'
         .'<time class="topic-created aurora-time-ready" datetime="'.e(str_replace(' ', 'T', substr($created, 0, 19))).'" title="'.e(substr($created, 0, 16)).'">'.e(relative_time_label($created)).'</time>'
         .((int)$topic['reply_count'] > 0
-            ? '<a class="topic-reply-author" href="/u/'.rawurlencode((string)$topic['reply_username']).'">'.e((string)$topic['reply_username']).'</a><span class="topic-activity">回复</span><time class="topic-replied aurora-time-ready" datetime="'.e(str_replace(' ', 'T', substr($replied, 0, 19))).'" title="'.e(substr($replied, 0, 16)).'">'.e(relative_time_label($replied)).'</time>'
+            ? '<a class="topic-reply-author" href="'.e(user_url((string)$topic['reply_username'])).'">'.e((string)$topic['reply_username']).'</a><span class="topic-activity">回复</span><time class="topic-replied aurora-time-ready" datetime="'.e(str_replace(' ', 'T', substr($replied, 0, 19))).'" title="'.e(substr($replied, 0, 16)).'">'.e(relative_time_label($replied)).'</time>'
             : '')
-        .extension_topic_list_columns($item).'</div></div><a class="topic-replies" href="/t/'.(int)$topic['id'].'#replies" aria-label="'.(int)$topic['reply_count'].' 条回复"><strong>'.(int)$topic['reply_count'].'</strong><span>回复</span></a></article>';
+        .extension_topic_list_columns($item).'</div></div><a class="topic-replies" href="'.e($topicHref).'#replies" aria-label="'.(int)$topic['reply_count'].' 条回复"><strong>'.(int)$topic['reply_count'].'</strong><span>回复</span></a></article>';
 }
 
 
@@ -3070,6 +3088,11 @@ $method = $request->method;
 $query = $request->query;
 $cookies = $request->cookies;
 if ($method !== 'GET') return;
+
+// Note: permalink rewriting (custom structures, legacy 301s) happens once at
+// the entry point in index.php, before route dispatch. Doing it again here would
+// cause a redirect loop: the entry point rewrites /t/35.html to /t/35, and this
+// function would then 301 /t/35 back to /t/35.html.
 
 if (preg_match('~^/(?:t/(\d+)|topic-(\d+)(?:-(\d+))?)$~', $path, $match)) {
     $topicId = (string)($match[1] ?? '');
@@ -3119,7 +3142,7 @@ if (preg_match('~^/(?:t/(\d+)|topic-(\d+)(?:-(\d+))?)$~', $path, $match)) {
     }
     if ($cachePage && ($cachedPage = page_cache_read($pageCacheKey, 120)) !== null) {
         header('X-LiteBBS-Page-Cache: HIT');
-        html_mirror_store($path, $pageEtag, (string)($cachedPage[0] ?? ''), $versions);
+        html_mirror_store(request_raw_path(), $pageEtag, (string)($cachedPage[0] ?? ''), $versions);
         echo (string)($cachedPage[0] ?? '');
         return;
     }
@@ -3194,7 +3217,7 @@ if (preg_match('~^/(?:t/(\d+)|topic-(\d+)(?:-(\d+))?)$~', $path, $match)) {
         $bookmarked=$viewerState['bookmarked'];
         $subscribed=$viewerState['subscribed'];
          $threadView=['topic'=>$topic,'posts'=>$rows,'viewer'=>$user,'after_id'=>$afterId];
-        $body = '<header class="topic-page-heading"><div class="topic-heading-topline"><a class="topic-category" href="/c/'.(int)$topic['category_id'].'">'.e($topic['category']).'</a><span class="topic-state'.(!empty($topic['is_locked'])?' is-locked':'').'">'.(!empty($topic['is_locked'])?'已锁定':'开放讨论').'</span></div><div class="topic-title-row"><h1>'.e($topic['title']).'</h1>'.($canEditTopic?'<a class="post-edit" href="/p/'.(int)$topic['original_post_id'].'/edit">编辑</a>':'').'</div><div class="topic-page-meta"><span class="topic-owner-avatar" aria-hidden="true">'.e(text_slice($topic['username'], 0, 1)).'</span><a href="/u/'.rawurlencode($topic['username']).'">'.e($topic['username']).'</a><time class="aurora-time-ready" datetime="'.e(str_replace(' ', 'T', substr($createdAt, 0, 19))).'" title="发布于 '.e(substr($createdAt, 0, 16)).'">'.e(relative_time_label($createdAt)).'</time><span class="topic-views" aria-label="'.(int)$topic['view_count'].' 次浏览"><i aria-hidden="true"></i>'.(int)$topic['view_count'].'</span><span class="topic-meta-count">'.(int)$topic['reply_count'].' 条回复</span>'.($topic['reply_count']?'<time class="aurora-time-ready" datetime="'.e(str_replace(' ', 'T', substr($lastPostAt, 0, 19))).'" title="最近更新 '.e(substr($lastPostAt, 0, 16)).'">最近更新 '.e(relative_time_label($lastPostAt)).'</time>':'').'</div>'.extension_slot('topic.header.after', ['topic'=>$topic, 'viewer'=>$user]).($user?'<div class="topic-actions"><form method="post" action="/topic/'.$id.'/bookmark"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>'.($bookmarked?'取消收藏':'收藏主题').'</button></form><form method="post" action="/topic/'.$id.'/subscribe"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>'.($subscribed?'取消订阅':'订阅回复').'</button></form><details class="report-control"><summary>举报主题</summary><form method="post" action="/report"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="target_type" value="topic"><input type="hidden" name="target_id" value="'.$id.'"><textarea name="reason" minlength="5" maxlength="1000" placeholder="请填写举报原因" required></textarea><button>提交举报</button></form></details></div>':'').'</header><section class="topic-thread" id="replies">';
+        $body = '<header class="topic-page-heading"><div class="topic-heading-topline"><a class="topic-category" href="'.e(category_url(['category_id'=>(int)$topic['category_id'],'slug'=>(string)($topic['category_slug'] ?? '')])).'">'.e($topic['category']).'</a><span class="topic-state'.(!empty($topic['is_locked'])?' is-locked':'').'">'.(!empty($topic['is_locked'])?'已锁定':'开放讨论').'</span></div><div class="topic-title-row"><h1>'.e($topic['title']).'</h1>'.($canEditTopic?'<a class="post-edit" href="'.e(post_edit_url((int)$topic['original_post_id'])).'">编辑</a>':'').'</div><div class="topic-page-meta"><span class="topic-owner-avatar" aria-hidden="true">'.e(text_slice($topic['username'], 0, 1)).'</span><a href="'.e(user_url((string)$topic['username'])).'">'.e($topic['username']).'</a><time class="aurora-time-ready" datetime="'.e(str_replace(' ', 'T', substr($createdAt, 0, 19))).'" title="发布于 '.e(substr($createdAt, 0, 16)).'">'.e(relative_time_label($createdAt)).'</time><span class="topic-views" aria-label="'.(int)$topic['view_count'].' 次浏览"><i aria-hidden="true"></i>'.(int)$topic['view_count'].'</span><span class="topic-meta-count">'.(int)$topic['reply_count'].' 条回复</span>'.($topic['reply_count']?'<time class="aurora-time-ready" datetime="'.e(str_replace(' ', 'T', substr($lastPostAt, 0, 19))).'" title="最近更新 '.e(substr($lastPostAt, 0, 16)).'">最近更新 '.e(relative_time_label($lastPostAt)).'</time>':'').'</div>'.extension_slot('topic.header.after', ['topic'=>$topic, 'viewer'=>$user]).($user?'<div class="topic-actions"><form method="post" action="/topic/'.$id.'/bookmark"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>'.($bookmarked?'取消收藏':'收藏主题').'</button></form><form method="post" action="/topic/'.$id.'/subscribe"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>'.($subscribed?'取消订阅':'订阅回复').'</button></form><details class="report-control"><summary>举报主题</summary><form method="post" action="/report"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="target_type" value="topic"><input type="hidden" name="target_id" value="'.$id.'"><textarea name="reason" minlength="5" maxlength="1000" placeholder="请填写举报原因" required></textarea><button>提交举报</button></form></details></div>':'').'</header><section class="topic-thread" id="replies">';
          $body = extension_slot('topic.thread.before', $threadView).$body;
          $body .= extension_slot('topic.actions.after', ['topic'=>$topic, 'viewer'=>$user]);
         $filterPostRows = extension_candidate_plugins('filter', 'post.row') !== [];
@@ -3216,7 +3239,7 @@ if (preg_match('~^/(?:t/(\d+)|topic-(\d+)(?:-(\d+))?)$~', $path, $match)) {
             $body .= extension_slot('post.before', ['post'=>$post, 'topic'=>$topic, 'viewer'=>$user, 'floor'=>$floor]);
             if ($filterPostRows) $rowStart = strlen($body);
             $body .= '<article class="post '.$kind.'" id="p'.(int)$post['id'].'">';
-            if ($floor > 1) $body .= '<div class="reply-author"><span class="reply-avatar" aria-hidden="true">'.e(text_slice($post['username'], 0, 1)).'</span><div class="reply-author-meta"><a href="/u/'.rawurlencode($post['username']).'">'.e($post['username']).'</a><time class="aurora-time-ready" datetime="'.e(str_replace(' ', 'T', substr($postCreatedAt, 0, 19))).'" title="'.e(substr($postCreatedAt, 0, 16)).'">'.e(relative_time_label($postCreatedAt)).'</time></div>'.($canEditPost?'<a class="post-edit" href="/p/'.(int)$post['id'].'/edit">编辑</a>':'').($canDeletePost?'<form class="post-delete" method="post" action="/post/'.(int)$post['id'].'/delete"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button type="submit">删除</button></form>':'').'<button class="reply-floor" type="button" data-floor="'.(int)$floor.'" aria-label="回复 '.$floor.' 楼">回复</button></div>';
+            if ($floor > 1) $body .= '<div class="reply-author"><span class="reply-avatar" aria-hidden="true">'.e(text_slice($post['username'], 0, 1)).'</span><div class="reply-author-meta"><a href="'.e(user_url((string)$post['username'])).'">'.e($post['username']).'</a><time class="aurora-time-ready" datetime="'.e(str_replace(' ', 'T', substr($postCreatedAt, 0, 19))).'" title="'.e(substr($postCreatedAt, 0, 16)).'">'.e(relative_time_label($postCreatedAt)).'</time></div>'.($canEditPost?'<a class="post-edit" href="'.e(post_edit_url((int)$post['id'])).'">编辑</a>':'').($canDeletePost?'<form class="post-delete" method="post" action="/post/'.(int)$post['id'].'/delete"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button type="submit">删除</button></form>':'').'<button class="reply-floor" type="button" data-floor="'.(int)$floor.'" aria-label="回复 '.$floor.' 楼">回复</button></div>';
             $body .= '<div class="body">'.$post['body_html'].'</div>';
             $body .= extension_slot('post.after-body', ['post'=>$post, 'topic'=>$topic, 'viewer'=>$user]);
              if($user && $floor > 1){$likes=(int)($viewerState['likes'][(int)$post['id']]??0);$body.='<div class="post-tools"><form method="post" action="/post/'.(int)$post['id'].'/like"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>'.($liked?'已点赞':'点赞').' · '.$likes.'</button></form><details class="report-control"><summary>举报</summary><form method="post" action="/report"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="target_type" value="post"><input type="hidden" name="target_id" value="'.(int)$post['id'].'"><textarea name="reason" minlength="5" maxlength="1000" placeholder="请填写举报原因" required></textarea><button>提交举报</button></form></details><form method="post" action="/user/'.(int)$post['user_id'].'/block"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>屏蔽用户</button></form>'.extension_render_post_actions($postView).'</div>';}
@@ -3231,8 +3254,8 @@ if (preg_match('~^/(?:t/(\d+)|topic-(\d+)(?:-(\d+))?)$~', $path, $match)) {
         $currentPage = (int)ceil(max(1, $afterFloor + 1) / $pageSize);
         $nextUrl = '';
         if ($nextAfter > 0) $nextUrl = '/topic-'.$id.'-'.($currentPage + 1);
-        $pagination = ['context'=>'topic','page_size'=>$pageSize,'first_url'=>'/t/'.$id,'current_page'=>$currentPage,'has_more'=>$nextAfter > 0,'next_url'=>$nextUrl];
-        $pagination += \LiteBBS\Application\Pagination::forView($currentPage, $selection === null ? (int)$topic['reply_count'] + 1 : null, $pageSize, '/t/'.$id, '/topic-'.$id);
+        $pagination = ['context'=>'topic','page_size'=>$pageSize,'first_url'=>topic_url($topic),'current_page'=>$currentPage,'has_more'=>$nextAfter > 0,'next_url'=>$nextUrl];
+        $pagination += \LiteBBS\Application\Pagination::forView($currentPage, $selection === null ? (int)$topic['reply_count'] + 1 : null, $pageSize, topic_url($topic), '/topic-'.$id);
         $body .= theme_render_standard('pagination', ['pagination'=>$pagination], static fn(array $view): string => template_pagination_fallback($view['pagination']));
         if (!empty($topic['is_locked'])) $body .= '<p class="locked-note">该主题已锁定，暂不能回复。</p>';
         elseif ($user) $body .= '<section class="reply-composer" id="reply-composer" aria-labelledby="reply-composer-title"><div class="reply-composer-heading"><div><p class="eyebrow">YOUR REPLY</p><h2 id="reply-composer-title">参与讨论</h2></div><span>以 '.e($user['username']).' 的身份回复</span></div><div class="reply-quote-note" hidden><strong></strong><blockquote></blockquote></div><form method="post" action="/t/'.$id.'/reply"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" id="reply-to-post" name="reply_to_post" value=""><label class="reply-editor" for="reply-body"><span>回复内容</span><textarea id="reply-body" name="body" maxlength="'.LITEBBS_BODY_MAX_CHARS.'" rows="7" placeholder="写下清晰、友善且有帮助的回复…" required></textarea></label>'.extension_slot('reply.create.fields', ['topic'=>$topic, 'user'=>$user]).extension_slot('reply.create.sidebar', ['topic'=>$topic, 'user'=>$user]).'<div class="reply-composer-actions"><small>支持换行纯文本，最多 '.number_format(LITEBBS_BODY_MAX_CHARS).' 字</small><button class="primary">发布回复</button></div>'.extension_slot('reply.form.after', ['topic'=>$topic, 'user'=>$user]).'</form></section>';
@@ -3244,7 +3267,7 @@ if (preg_match('~^/(?:t/(\d+)|topic-(\d+)(?:-(\d+))?)$~', $path, $match)) {
         page($topic['title'], $body, '讨论主题：'.$topic['title'], true);
         $html = (string)ob_get_clean();
         page_cache_write($pageCacheKey, [$html], 120);
-        html_mirror_store($path, $pageEtag, $html, $versions);
+        html_mirror_store(request_raw_path(), $pageEtag, $html, $versions);
         echo $html;
     } else {
         page($topic['title'], $body, '讨论主题：'.$topic['title'], true);
@@ -3308,7 +3331,7 @@ if (preg_match('~^/(?:c/(\d+)|category-(\d+)(?:-(\d+))?)$~', $path, $match)) {
     }
     if ($cachePage && ($cachedPage = page_cache_read($pageCacheKey, 120)) !== null) {
         header('X-LiteBBS-Page-Cache: HIT');
-        html_mirror_store($path, $pageEtag, (string)($cachedPage[0] ?? ''), $versions);
+        html_mirror_store(request_raw_path(), $pageEtag, (string)($cachedPage[0] ?? ''), $versions);
         echo (string)($cachedPage[0] ?? '');
         return;
     }
@@ -3347,7 +3370,7 @@ if (preg_match('~^/(?:c/(\d+)|category-(\d+)(?:-(\d+))?)$~', $path, $match)) {
     if ($cachePage) {
         $html = (string)ob_get_clean();
         page_cache_write($pageCacheKey, [$html], 120);
-        html_mirror_store($path, $pageEtag, $html, $versions);
+        html_mirror_store(request_raw_path(), $pageEtag, $html, $versions);
         echo $html;
     }
     return;
@@ -3614,6 +3637,345 @@ final class NumericPageCursor
         });
         return (int)($cached[0] ?? 0);
     }
+}
+
+}
+
+namespace LiteBBS\Application {
+
+/** A compiled permalink template: a URL generator plus a request-path matcher. */
+final class PermalinkRule {
+    public string $kind;
+    public string $template;
+    public string $regex;
+    /** @var list<string> Ordered tags present in the template. */
+    public array $tags;
+    public function __construct(string $kind, string $template, string $regex, array $tags) {
+        $this->kind = $kind;
+        $this->template = $template;
+        $this->regex = $regex;
+        $this->tags = $tags;
+    }
+}
+
+/**
+ * Configurable permalink engine (WordPress-style structures, native design).
+ *
+ * Caching contract: every read goes through \cached(), whose request-level memo
+ * lives in request_cache_state() and is cleared by reset_request_scoped_cache().
+ * This class therefore holds NO static state of its own, so long-lived PHP-FPM
+ * workers never leak structures across requests, memory stays flat, and warm
+ * cache hits run zero SQL. Compilation is pure CPU (preg_quote + concat) and is
+ * only paid for non-default structures during request-path matching.
+ */
+final class Permalink {
+    // Default structures reproduce the existing hard-coded URLs byte-for-byte.
+    private const DEFAULTS = [
+        'topic'     => '/t/%post_id%',
+        'category'  => '/c/%category_id%',
+        'user'      => '/u/%author%',
+        'home'      => '/forum-%page%',
+        'post_edit' => '/p/%post_id%/edit',
+    ];
+
+    // Named captures used when matching a request path. Identifiers/pages stay
+    // strict numeric; slug/author match a single non-slash segment so encoded or
+    // non-ASCII values still resolve.
+    private const MATCHERS = [
+        'post_id'     => '(?P<post_id>[1-9][0-9]*)',
+        'category_id' => '(?P<category_id>[1-9][0-9]*)',
+        'page'        => '(?P<page>[1-9][0-9]*)',
+        'postname'    => '(?P<postname>[^/]+)',
+        'category'    => '(?P<category>[^/]+)',
+        'author'      => '(?P<author>[^/]+)',
+        'year'        => '(?P<year>[0-9]{4})',
+        'monthnum'    => '(?P<monthnum>(?:0[1-9]|1[0-2]))',
+        'day'         => '(?P<day>(?:0[1-9]|[12][0-9]|3[01]))',
+        'hour'        => '(?P<hour>(?:[01][0-9]|2[0-3]))',
+        'minute'      => '(?P<minute>[0-5][0-9])',
+        'second'      => '(?P<second>[0-5][0-9])',
+    ];
+
+    // Tags that can uniquely locate a resource when matching a path.
+    private const IDENTIFIERS = [
+        'topic'     => ['post_id', 'postname'],
+        'category'  => ['category_id', 'category'],
+        'user'      => ['author'],
+        'home'      => ['page'],
+        'post_edit' => ['post_id'],
+    ];
+
+    public static function defaults(): array { return self::DEFAULTS; }
+
+    /** @return array<string,string> all structures with settings overrides applied. */
+    public static function structures(): array {
+        $cached = \cached('permalink:structures:v2:'.\cache_version('permalink'), 300, static function (): array {
+            $row = \h('SELECT setting_value FROM settings WHERE setting_key="permalink_structures"')->fetchColumn();
+            $overrides = is_string($row) ? (json_decode($row, true) ?: []) : [];
+            $structures = self::DEFAULTS;
+            foreach ((array)$overrides as $kind => $template) {
+                if (isset(self::DEFAULTS[$kind]) && is_string($template) && $template !== '') $structures[$kind] = $template;
+            }
+            return [$structures];
+        });
+        return (array)($cached[0] ?? self::DEFAULTS);
+    }
+
+    public static function structure(string $kind): string {
+        $structures = self::structures();
+        return $structures[$kind] ?? self::DEFAULTS[$kind] ?? '';
+    }
+
+    public static function isDefault(string $kind): bool {
+        return self::structure($kind) === (self::DEFAULTS[$kind] ?? '');
+    }
+
+    /** Fast path: true when every kind still uses its default structure. */
+    public static function allDefault(): bool {
+        $structures = self::structures();
+        foreach (self::DEFAULTS as $kind => $template) {
+            if (($structures[$kind] ?? $template) !== $template) return false;
+        }
+        return true;
+    }
+
+    /** Validate a template. Returns an error message, or null when acceptable. */
+    public static function validate(string $kind, string $template): ?string {
+        if (!isset(self::DEFAULTS[$kind])) return '未知资源类型';
+        if ($template === '' || $template[0] !== '/') return '结构必须以 / 开头';
+        if (strlen($template) > 200) return '结构过长';
+        if (str_contains($template, '?') || str_contains($template, '#')) return '结构不能包含查询串或锚点';
+        if (str_contains($template, '..')) return '结构不能包含目录穿越';
+        if (!preg_match_all('/%([a-z_]+)%/', $template, $m)) return '结构必须包含标签';
+        $tags = $m[1];
+        foreach ($tags as $tag) if (!isset(self::MATCHERS[$tag])) return '不支持的标签 %'.$tag.'%';
+        if (count($tags) !== count(array_unique($tags))) return '同一标签不能重复使用';
+        $hasIdentifier = false;
+        foreach (self::IDENTIFIERS[$kind] as $idTag) if (in_array($idTag, $tags, true)) { $hasIdentifier = true; break; }
+        if (!$hasIdentifier) {
+            $allowed = implode('、', array_map(static fn(string $t): string => '%'.$t.'%', self::IDENTIFIERS[$kind]));
+            return '结构必须包含可唯一定位的标签（'.$allowed.'）';
+        }
+        return null;
+    }
+
+    /** Compile a template into a matcher rule. Throws on invalid templates. */
+    public static function compile(string $kind, string $template): PermalinkRule {
+        if (($error = self::validate($kind, $template)) !== null) throw new \InvalidArgumentException($error);
+        $regex = '';
+        $offset = 0;
+        preg_match_all('/%([a-z_]+)%/', $template, $m, PREG_OFFSET_CAPTURE);
+        $tags = [];
+        foreach ($m[0] as $i => $whole) {
+            [$text, $pos] = $whole;
+            $tag = $m[1][$i][0];
+            $regex .= preg_quote(substr($template, $offset, $pos - $offset), '~');
+            $regex .= self::MATCHERS[$tag];
+            $tags[] = $tag;
+            $offset = $pos + strlen($text);
+        }
+        $regex .= preg_quote(substr($template, $offset), '~');
+        return new PermalinkRule($kind, $template, '~^'.$regex.'$~D', $tags);
+    }
+
+    /** Build a resource URL. Pure string substitution, never queries. */
+    public static function url(string $kind, array $context): string {
+        $template = self::structure($kind);
+        if ($template === '') return '/';
+        return preg_replace_callback('/%([a-z_]+)%/', static function (array $m) use ($context): string {
+            $value = $context[$m[1]] ?? '';
+            if (is_int($value) || (is_string($value) && $value !== '' && ctype_digit($value))) return (string)$value;
+            return rawurlencode((string)$value);
+        }, $template) ?? '/';
+    }
+
+    /** Match a request path against a kind's structure. Returns params or null. */
+    public static function match(string $kind, string $path): ?array {
+        $template = self::structure($kind);
+        if ($template === '' || $template === (self::DEFAULTS[$kind] ?? '')) return null;
+        try { $rule = self::compile($kind, $template); } catch (\InvalidArgumentException) { return null; }
+        if (!preg_match($rule->regex, $path, $m)) return null;
+        $params = [];
+        foreach ($rule->tags as $tag) if (isset($m[$tag]) && $m[$tag] !== '') $params[$tag] = $m[$tag];
+        return $params;
+    }
+
+    /** Resolve a topic id from matched params (post_id direct, postname via cached slug lookup). */
+    public static function resolveTopicId(array $params): int {
+        if (!empty($params['post_id'])) return (int)$params['post_id'];
+        // Path segments arrive percent-encoded; the slug column stores raw
+        // values, so decode before the lookup and before hashing the cache key
+        // so encoded/raw variants share one cache entry.
+        $slug = rawurldecode((string)($params['postname'] ?? ''));
+        if ($slug === '') return 0;
+        $cached = \cached('permalink:topic-slug:v1:'.\cache_version('topics').':'.hash('sha256', $slug), 300, static function () use ($slug): array {
+            return [(int)(\h('SELECT id FROM topics WHERE slug=? LIMIT 1', [$slug])->fetchColumn() ?: 0)];
+        });
+        return (int)($cached[0] ?? 0);
+    }
+
+    /** Resolve a category id from matched params (category_id direct, slug via cached lookup). */
+    public static function resolveCategoryId(array $params): int {
+        if (!empty($params['category_id'])) return (int)$params['category_id'];
+        $slug = rawurldecode((string)($params['category'] ?? ''));
+        if ($slug === '') return 0;
+        $cached = \cached('permalink:category-slug:v1:'.\cache_version('categories').':'.hash('sha256', $slug), 300, static function () use ($slug): array {
+            return [(int)(\h('SELECT id FROM categories WHERE slug=? LIMIT 1', [$slug])->fetchColumn() ?: 0)];
+        });
+        return (int)($cached[0] ?? 0);
+    }
+}
+
+}
+
+namespace {
+
+/** Build a topic URL. Default structure needs only the id (no extra fields). */
+function topic_url(array $topic): string {
+    $context = [
+        'post_id'     => (int)($topic['id'] ?? $topic['topic_id'] ?? 0),
+        'postname'    => (string)($topic['slug'] ?? ''),
+        'category'    => (string)($topic['category_slug'] ?? ''),
+        'category_id' => (int)($topic['category_id'] ?? 0),
+        'author'      => (string)($topic['author'] ?? $topic['username'] ?? ''),
+    ];
+    if (!empty($topic['created_at'])) {
+        $ts = strtotime((string)$topic['created_at']);
+        if ($ts) $context += ['year'=>date('Y',$ts),'monthnum'=>date('m',$ts),'day'=>date('d',$ts),'hour'=>date('H',$ts),'minute'=>date('i',$ts),'second'=>date('s',$ts)];
+    }
+    return \LiteBBS\Application\Permalink::url('topic', $context);
+}
+
+/** Build a category URL. Default structure needs only the id. */
+function category_url(array $category): string {
+    return \LiteBBS\Application\Permalink::url('category', [
+        'category_id' => (int)($category['id'] ?? $category['category_id'] ?? 0),
+        'category'    => (string)($category['slug'] ?? $category['category_slug'] ?? ''),
+    ]);
+}
+
+/** Build a user profile URL from a username. */
+function user_url(string $username): string {
+    return \LiteBBS\Application\Permalink::url('user', ['author' => $username]);
+}
+
+/** Build a home feed page URL. Page 1 is always the root, matching current behavior. */
+function home_page_url(int $page): string {
+    if ($page < 2) return '/';
+    return \LiteBBS\Application\Permalink::url('home', ['page' => $page]);
+}
+
+/** Build a post edit URL. */
+function post_edit_url(int $postId): string {
+    return \LiteBBS\Application\Permalink::url('post_edit', ['post_id' => $postId]);
+}
+
+/**
+ * Resolve custom-permalink requests in one place. When every structure is the
+ * default this returns immediately, so a stock install is byte-for-byte
+ * unchanged. With a custom structure active it (a) 301-redirects the legacy
+ * default URL to the new canonical URL, and (b) rewrites a request matching the
+ * custom structure to its default internal path so the existing read pipeline
+ * renders it unchanged. Redirects are skipped when the target equals the current
+ * path, preventing self-redirect loops. Runs only for GET read pages.
+ */
+function permalink_resolve_custom_request(string &$path): void {
+    if (\LiteBBS\Application\Permalink::allDefault()) return;
+
+    if (!\LiteBBS\Application\Permalink::isDefault('topic')) {
+        if (preg_match('~^/t/(\d+)$~', $path, $m)) {
+            $t = h('SELECT t.id,t.slug,t.created_at,t.category_id,c.slug category_slug,u.username FROM topics t JOIN categories c ON c.id=t.category_id JOIN users u ON u.id=t.user_id WHERE t.id=?', [(int)$m[1]])->fetch();
+            if ($t) { $target = topic_url($t); if ($target !== $path) redirect($target, 301); return; }
+        } elseif (($p = \LiteBBS\Application\Permalink::match('topic', $path)) !== null) {
+            $id = \LiteBBS\Application\Permalink::resolveTopicId($p);
+            if ($id > 0) { $path = '/t/'.$id; return; }
+        }
+    }
+
+    if (!\LiteBBS\Application\Permalink::isDefault('category')) {
+        if (preg_match('~^/c/(\d+)$~', $path, $m)) {
+            $c = h('SELECT id,slug FROM categories WHERE id=?', [(int)$m[1]])->fetch();
+            if ($c) { $target = category_url($c); if ($target !== $path) redirect($target, 301); return; }
+        } elseif (($p = \LiteBBS\Application\Permalink::match('category', $path)) !== null) {
+            $id = \LiteBBS\Application\Permalink::resolveCategoryId($p);
+            if ($id > 0) { $path = '/c/'.$id; return; }
+        }
+    }
+
+    if (!\LiteBBS\Application\Permalink::isDefault('user')) {
+        if (preg_match('~^/u/([^/]+)$~', $path, $m)) {
+            $target = user_url(rawurldecode($m[1]));
+            if ($target !== $path) redirect($target, 301);
+            return;
+        }
+        if (($p = \LiteBBS\Application\Permalink::match('user', $path)) !== null && !empty($p['author'])) {
+            $path = '/u/'.rawurlencode((string)$p['author']);
+            return;
+        }
+    }
+
+    if (!\LiteBBS\Application\Permalink::isDefault('home')) {
+        // Page 1 is always the root (/); only page 2+ has a /forum-N path.
+        if (preg_match('~^/forum-([2-9]|[1-9][0-9]+)$~', $path, $m)) {
+            $target = home_page_url((int)$m[1]);
+            if ($target !== $path) redirect($target, 301);
+            return;
+        }
+        if (($p = \LiteBBS\Application\Permalink::match('home', $path)) !== null && !empty($p['page'])) {
+            $page = (int)$p['page'];
+            if ($page >= 2) { $path = '/forum-'.$page; return; }
+        }
+    }
+
+    if (!\LiteBBS\Application\Permalink::isDefault('post_edit')) {
+        if (preg_match('~^/p/([1-9][0-9]*)/edit$~', $path, $m)) {
+            $target = post_edit_url((int)$m[1]);
+            if ($target !== $path) redirect($target, 301);
+            return;
+        }
+        if (($p = \LiteBBS\Application\Permalink::match('post_edit', $path)) !== null && !empty($p['post_id'])) {
+            $id = (int)$p['post_id'];
+            if ($id > 0) { $path = '/p/'.$id.'/edit'; return; }
+        }
+    }
+}
+
+/**
+ * Raw path component of the current request URL, before any permalink rewrite.
+ * Memoized per request in request_cache_state() — cleared every request by
+ * reset_request_scoped_cache() — so it is computed once and cannot leak across
+ * PHP-FPM worker requests. This is the public URL path; use it for canonical
+ * links, the view.document filter, and HTML-mirror keys (the pre-boot mirror
+ * reader derives its key from $_SERVER['REQUEST_URI'], so writes must match).
+ */
+function request_raw_path(): string
+{
+    $state =& request_cache_state();
+    if (isset($state['@raw-path'])) return (string)$state['@raw-path'];
+    $path = parse_url((string)($_SERVER['REQUEST_URI'] ?? '/'), PHP_URL_PATH);
+    if (!is_string($path) || $path === '') $path = '/';
+    return $state['@raw-path'] = $path;
+}
+
+/**
+ * Request path rewritten to its default internal form (/t/N, /c/N, /u/name,
+ * /forum-N, /p/N/edit) so route dispatch, theme surface matching, and nav
+ * active-state all see the shapes their regexes are anchored on. Idempotent
+ * and cached per request: the entry point and page()/render_core_layout share
+ * one resolution. Non-GET/HEAD methods are left untouched so POST form actions
+ * keep the exact path they submit to (the router only accepts default shapes,
+ * and forms must post to the default action, not the custom canonical URL).
+ */
+function request_internal_path(): string
+{
+    $state =& request_cache_state();
+    if (isset($state['@internal-path'])) return (string)$state['@internal-path'];
+    $path = request_raw_path();
+    $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+    if ($method === 'GET' || $method === 'HEAD') {
+        permalink_resolve_custom_request($path);
+    }
+    return $state['@internal-path'] = $path;
 }
 
 }
