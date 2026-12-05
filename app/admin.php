@@ -265,13 +265,13 @@ $siteName = $c['site'] ?? 'LiteBBS';
 <title><?=e($title)?> · <?=e($siteName)?></title>
 <meta name="robots" content="noindex,follow">
 <link rel="stylesheet" href="/assets/css/admin.css?v=<?=asset_version(__DIR__.'/../assets/css/admin.css')?>">
-<link rel="stylesheet" href="/assets/css/admin-settings.css?v=<?=filemtime(__DIR__.'/../assets/css/admin-settings.css')?>">
-<link rel="stylesheet" href="/assets/css/admin-management.css?v=<?=filemtime(__DIR__.'/../assets/css/admin-management.css')?>">
-<link rel="stylesheet" href="/assets/css/admin-catalog.css?v=<?=filemtime(__DIR__.'/../assets/css/admin-catalog.css')?>">
-<link rel="stylesheet" href="/assets/css/admin-audit.css?v=<?=filemtime(__DIR__.'/../assets/css/admin-audit.css')?>">
-<link rel="stylesheet" href="/assets/css/admin-confirm.css?v=<?=filemtime(__DIR__.'/../assets/css/admin-confirm.css')?>">
-<link rel="stylesheet" href="/assets/css/admin-extensions.css?v=<?=filemtime(__DIR__.'/../assets/css/admin-extensions.css')?>">
-<link rel="stylesheet" href="/assets/css/admin-scanner.css?v=<?=filemtime(__DIR__.'/../assets/css/admin-scanner.css')?>">
+<link rel="stylesheet" href="/assets/css/admin-settings.css?v=<?=asset_version(__DIR__.'/../assets/css/admin-settings.css')?>">
+<link rel="stylesheet" href="/assets/css/admin-management.css?v=<?=asset_version(__DIR__.'/../assets/css/admin-management.css')?>">
+<link rel="stylesheet" href="/assets/css/admin-catalog.css?v=<?=asset_version(__DIR__.'/../assets/css/admin-catalog.css')?>">
+<link rel="stylesheet" href="/assets/css/admin-audit.css?v=<?=asset_version(__DIR__.'/../assets/css/admin-audit.css')?>">
+<link rel="stylesheet" href="/assets/css/admin-confirm.css?v=<?=asset_version(__DIR__.'/../assets/css/admin-confirm.css')?>">
+<link rel="stylesheet" href="/assets/css/admin-extensions.css?v=<?=asset_version(__DIR__.'/../assets/css/admin-extensions.css')?>">
+<link rel="stylesheet" href="/assets/css/admin-scanner.css?v=<?=asset_version(__DIR__.'/../assets/css/admin-scanner.css')?>">
 <?=extension_stylesheets($requestPath, $pluginManagementId)?>
 <?=$showAdminSlots ? extension_slot('admin.head', $adminExtensionView) : ''?>
 </head>
@@ -339,7 +339,7 @@ $siteName = $c['site'] ?? 'LiteBBS';
         <footer class="admin-footer"><span>LiteBBS <?=e(LITEBBS_VERSION)?></span></footer>
     </main>
 </div>
-<script src="/assets/js/admin-menu.js?v=<?=filemtime(__DIR__.'/../assets/js/admin-menu.js')?>" defer></script>
+<script src="/assets/js/admin-menu.js?v=<?=asset_version(__DIR__.'/../assets/js/admin-menu.js')?>" defer></script>
 <script src="/assets/js/admin-forum-share.js?v=<?=asset_version(__DIR__.'/../assets/js/admin-forum-share.js')?>" defer></script>
 <?=extension_javascripts($requestPath, $pluginManagementId)?>
 </body></html>

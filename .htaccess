@@ -23,18 +23,10 @@ RewriteRule ^assets/index\.svg$ - [L]
 <IfModule mod_deflate.c>
  AddOutputFilterByType DEFLATE text/html text/plain text/css text/xml application/javascript application/json application/xml image/svg+xml
 </IfModule>
-# Theme CSS/JS: serve the flat, version-suffixed files straight from disk so
-# these requests never boot PHP. Only versioned URLs take this path; the
-# manifest-checked PHP route still handles unversioned or undeclared files.
-# [END] is required: a plain [L] would re-enter this ruleset and match the
-# ^templates/ deny rule below, turning every theme asset into a 404.
-RewriteCond %{QUERY_STRING} (?:^|&)v=[A-Za-z0-9._-]+(?:&|$)
-RewriteCond %{DOCUMENT_ROOT}/templates/$1/assets/$2 -f
-RewriteRule ^theme-assets/([a-z][a-z0-9_-]{1,31})/([A-Za-z0-9][A-Za-z0-9._-]*\.(?:css|js))$ templates/$1/assets/$2 [END,E=LITEBBS_THEME_ASSET:1]
-<IfModule mod_headers.c>
- Header set Cache-Control "public, max-age=31536000, immutable" env=LITEBBS_THEME_ASSET
- Header set X-Content-Type-Options "nosniff" env=LITEBBS_THEME_ASSET
-</IfModule>
+# Theme and plugin assets are virtual routes (/theme-assets, /plugin-assets):
+# they must be served by index.php so their manifests are enforced, and are
+# never rewritten to templates/ or plugins/ here. Only real /assets files are
+# served statically.
 <IfModule mod_expires.c>
  ExpiresActive On
  ExpiresByType text/css "access plus 1 year"

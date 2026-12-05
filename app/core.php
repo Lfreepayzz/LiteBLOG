@@ -811,11 +811,11 @@ function h(string $sql, array $args = []): PDOStatement
     }
 }
 function redirect(string $to, int $status=303): void { $location=preg_match('~^/(?!/)~',$to)?$to:'/';if(defined('LITEBBS_FRAMEWORK_DISPATCH'))throw new \LiteBBS\Framework\ResponseHalt((new \LiteBBS\Framework\Response('', $status))->header('Location',$location));header('Location: '.$location,true,$status);exit; }
-function csrf(): string { static $token=null;if($token!==null)return $token;start_session();if(empty($_SESSION['csrf']))$_SESSION['csrf']=bin2hex(random_bytes(32));$token=(string)$_SESSION['csrf'];release_session();return $token; }
+function csrf(): string { $state=&request_cache_state();if(isset($state['@csrf'])&&is_string($state['@csrf']))return $state['@csrf'];start_session();if(empty($_SESSION['csrf']))$_SESSION['csrf']=bin2hex(random_bytes(32));$token=(string)$_SESSION['csrf'];release_session();$state['@csrf']=$token;return $token; }
 function verify_csrf_token(string $submitted): bool { start_session();$stored=$_SESSION['csrf']??null;$valid=is_string($stored)&&$stored!==''&&$submitted!==''&&hash_equals($stored,$submitted);if(!$valid)error_log('csrf rejected: '.(!isset($_COOKIE[session_name()])?'session cookie missing':(!is_string($stored)||$stored===''?'session token missing':'token mismatch')));release_session();return $valid; }
 function confirmation_token(string $action,string $subject): string { start_session();$token=bin2hex(random_bytes(32));$_SESSION['confirmations'][$token]=['action'=>$action,'subject'=>$subject,'expires'=>time()+300];release_session();return $token; }
 function require_confirmation(string $action,string $subject,string $token): void { start_session();$item=$_SESSION['confirmations'][$token]??null;unset($_SESSION['confirmations'][$token]);release_session();if(!is_array($item)||($item['expires']??0)<time()||!hash_equals((string)($item['action']??''),$action)||!hash_equals((string)($item['subject']??''),$subject))fail(403,'确认令牌无效或已过期'); }
-function setting(string $key, string $default=''): string { static $values=null,$version=null;$current=cache_version('settings');if($values===null||$version!==$current){$values=cached('settings:all:'.$current,30,static function(): array {$out=[];foreach(h('SELECT setting_key,setting_value FROM settings')->fetchAll() as $row)$out[$row['setting_key']]=$row['setting_value'];return $out;});$version=$current;}return (string)($values[$key]??$default); }
+function setting(string $key, string $default=''): string { $state=&request_cache_state();$current=cache_version('settings');$memo=$state['@settings']??null;if(!is_array($memo)||($memo['version']??null)!==$current){$values=cached('settings:all:'.$current,30,static function(): array {$out=[];foreach(h('SELECT setting_key,setting_value FROM settings')->fetchAll() as $row)$out[$row['setting_key']]=$row['setting_value'];return $out;});$memo=['version'=>$current,'values'=>$values];$state['@settings']=$memo;}return (string)($memo['values'][$key]??$default); }
 function install_token(): string { start_session();$token=time().'.'.bin2hex(random_bytes(16));$_SESSION['install_token']=$token;release_session();return $token; }
 function verify_install_token(string $token): bool { start_session();$valid=isset($_SESSION['install_token']) && hash_equals($_SESSION['install_token'],$token) && abs(time()-(int)explode('.',$token)[0])<3600;release_session();return $valid; }
 function request_url_parts(string $url): ?array { if($url===''||preg_match('/[\x00-\x20\\\\@]/',$url))return null;$parts=parse_url($url);if(!is_array($parts)||isset($parts['user'])||isset($parts['pass'])||strtolower((string)($parts['scheme']??''))!=='https'||!isset($parts['host']))return null;$host=strtolower((string)$parts['host']);if($host===''||strlen($host)>253)return null;$port=(int)($parts['port']??443);if($port<1||$port>65535)return null;return ['scheme'=>'https','host'=>$host,'port'=>$port]; }
@@ -837,9 +837,14 @@ function fail(int $status, string $message): never
 }
 function session_auth_state(array $session): string { $present=array_map(static fn(string $key):bool=>array_key_exists($key,$session),['sid','uid','token']);if(!in_array(true,$present,true))return 'anonymous';return !in_array(false,$present,true)&&(int)$session['sid']>0&&(int)$session['uid']>0&&is_string($session['token'])&&$session['token']!==''?'complete':'invalid'; }
 function current_user(): ?array {
-    static $loaded=false,$user=null;
-    if($loaded)return $user;
-    $loaded=true;
+    // Memoized per request in request_cache_state(), which
+    // reset_request_scoped_cache() clears at the start of every request.
+    // A process-static memo would leak the authenticated user across requests
+    // handled by the same PHP-FPM worker.
+    $state =& request_cache_state();
+    if (isset($state['@current-user:loaded'])) return $state['@current-user:user'] ?? null;
+    $state['@current-user:loaded'] = true;
+    $state['@current-user:user'] = null;
     if(!is_file(install_lock_file())||!is_file(config_file())||empty($_COOKIE[session_name()]))return null;
 
     start_session();
@@ -880,6 +885,7 @@ function current_user(): ?array {
     }
     if(strtotime((string)$user['last_seen_at'])<time()-300)h('UPDATE sessions SET last_seen_at=UTC_TIMESTAMP(6) WHERE id=?',[$sid]);
     unset($user['user_agent_hash'],$user['last_seen_at']);
+    $state['@current-user:user'] = $user;
     return $user;
 }
 function login_user(int $id): void { start_session();if(!session_regenerate_id(true))throw new RuntimeException('PHP session ID regeneration failed');$token=bin2hex(random_bytes(32));$ip=(string)($_SERVER['REMOTE_ADDR']??'');$prefix=strpos($ip,':')!==false?substr($ip,0,strrpos($ip,':')):$ip;h('INSERT INTO sessions(user_id,token_hash,expires_at,last_seen_at,user_agent_hash,ip_prefix_hash) VALUES(?,?,DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 30 DAY),UTC_TIMESTAMP(6),?,?)',[$id,hash('sha256',$token),hash('sha256',substr((string)($_SERVER['HTTP_USER_AGENT']??''),0,200)),hash('sha256',$prefix)]);$_SESSION=['uid'=>$id,'sid'=>(int)db()->lastInsertId(),'token'=>$token,'csrf'=>bin2hex(random_bytes(32))];release_session(); }
@@ -912,14 +918,65 @@ function request_timing_headers(\LiteBBS\Framework\Response $response, float $st
     $dispatch = max(0.0, ($now - $startedAt) * 1000);
     $requestStartedAt = defined('LITEBBS_REQUEST_STARTED_AT') ? (float)LITEBBS_REQUEST_STARTED_AT : $startedAt;
     $php = max($dispatch, ($now - $requestStartedAt) * 1000);
-    // 暴露决定服务端耗时的运行时配置，便于仅凭响应头验证部署优化是否生效。
-    $cache = getenv('LITEBBS_REDIS_HOST') ? 'redis' : ((function_exists('apcu_enabled') && apcu_enabled()) ? 'apcu' : 'file');
-    $opcache = function_exists('opcache_get_status') && @opcache_get_status(false) !== false ? 'on' : 'off';
-    $node = substr(hash('sha256', (string)@gethostname().'|'.dirname(__DIR__)), 0, 8);
+    // These probes are node-stable but comparatively expensive (opcache_get_status()
+    // takes the opcache lock, gethostname() is a syscall). Cache the labels in the
+    // shared L1 (APCu) first, then fall back to the shared file/Redis cache so that
+    // even without APCu only one request per node/TTL pays for them.
+    // Per-process memo: these labels only change on a worker restart, so a warm
+    // worker avoids even the APCu/file lookup on every timed response.
+    static $badgesMemo = null;
+    $badges = $badgesMemo;
+    $haveBadges = is_array($badges);
+    if (!$haveBadges) {
+        $badges = null;
+        $haveBadges = \LiteBBS\Framework\RuntimeCache::get('diagnostics:badges', $badges) && is_array($badges);
+    }
+    if (!$haveBadges) {
+        $stored = read_cache('diagnostics:badges', 300);
+        if (isset($stored[0]) && is_array($stored[0])) {
+            $badges = $stored[0];
+            $haveBadges = true;
+            \LiteBBS\Framework\RuntimeCache::put('diagnostics:badges', $badges, 300);
+        }
+    }
+    if (!$haveBadges) {
+        $badges = [
+            'cache' => getenv('LITEBBS_REDIS_HOST') ? 'redis' : ((function_exists('apcu_enabled') && apcu_enabled()) ? 'apcu' : 'file'),
+            'opcache' => function_exists('opcache_get_status') && @opcache_get_status(false) !== false ? 'on' : 'off',
+            'node' => substr(hash('sha256', (string)@gethostname().'|'.dirname(__DIR__)), 0, 8),
+        ];
+        write_cache('diagnostics:badges', [$badges], 300);
+        \LiteBBS\Framework\RuntimeCache::put('diagnostics:badges', $badges, 300);
+    }
+    $badgesMemo = is_array($badges) ? $badges : null;
+    $cache = (string)($badges['cache'] ?? 'file');
+    $opcache = (string)($badges['opcache'] ?? 'off');
+    $node = (string)($badges['node'] ?? '');
     // Keep app as the complete PHP duration for older performance-check pages.
     $response->header('Server-Timing', 'php;dur='.round($php, 1).', app;dur='.round($php, 1).', dispatch;dur='.round($dispatch, 1).', db;dur='.round((float)($state['@sql-ms'] ?? 0), 1).';desc="'.(int)($state['@sql-count'] ?? 0).' queries", connect;dur='.round((float)($state['@db-connect-ms'] ?? 0), 1).', cachewait;dur='.round((float)($state['@cache-wait-ms'] ?? 0), 1).', cache;desc="'.$cache.'", opcache;desc="'.$opcache.'", node;desc="'.$node.'"');
 }
 function asset_version(string $file): string { static $versions=[];if(isset($versions[$file]))return $versions[$file];$modified=@filemtime($file);$size=@filesize($file);if($modified===false||$size===false)throw new RuntimeException('Asset is unavailable.');$key='asset-version:v1:'.hash('sha256',$file.'|'.$modified.'|'.$size);$value=cached($key,86400,static function()use($file):array{$hash=hash_file('sha256',$file);if($hash===false)throw new RuntimeException('Cannot hash asset.');return [substr($hash,0,12)];});return $versions[$file]=(string)($value[0]??''); }
+function redis_circuit_flag_path(): string { return dirname(__DIR__).'/cache/redis-down.flag'; }
+function redis_circuit_is_open(): bool
+{
+    // A shared flag short-circuits connection attempts for a few seconds after
+    // a Redis outage, so every request does not pay the 250ms connect timeout.
+    static $open = null;
+    if ($open !== null) return $open;
+    $modified = @filemtime(redis_circuit_flag_path());
+    return $open = $modified !== false && $modified >= time() - 5;
+}
+function redis_circuit_trip(): void
+{
+    $file = redis_circuit_flag_path();
+    $dir = dirname($file);
+    if (!is_dir($dir)) @mkdir($dir, 0700, true);
+    @file_put_contents($file, (string)time(), LOCK_EX);
+}
+function redis_circuit_reset(): void
+{
+    @unlink(redis_circuit_flag_path());
+}
 function redis_cache_client(): ?Redis {
     static $client = false;
     if ($client instanceof Redis) {
@@ -929,6 +986,7 @@ function redis_cache_client(): ?Redis {
     if ($client !== false) return $client;
     $host = getenv('LITEBBS_REDIS_HOST');
     if ($host === false || $host === '') return $client = null;
+    if (redis_circuit_is_open()) return $client = null;
     if (!class_exists(Redis::class)) { cache_error('Redis is configured but ext-redis is unavailable'); return $client = null; }
     try {
         $redis = new Redis();
@@ -944,11 +1002,41 @@ function redis_cache_client(): ?Redis {
         if ($password !== false && $password !== '' && !$redis->auth($password)) throw new RuntimeException('authentication failed');
         $database = (int)(getenv('LITEBBS_REDIS_DATABASE') ?: 0);
         if ($database !== 0 && !$redis->select($database)) throw new RuntimeException('database selection failed');
+        redis_circuit_reset();
         return $client = $redis;
-    } catch (Throwable $error) { $state=&request_cache_state();$state['@redis-failed']=true;cache_error('Redis unavailable: '.$error->getMessage()); return $client = null; }
+    } catch (Throwable $error) { redis_circuit_trip(); $state=&request_cache_state();$state['@redis-failed']=true;cache_error('Redis unavailable: '.$error->getMessage()); return $client = null; }
 }
 function shared_cache_key(string $key): string { return (getenv('LITEBBS_REDIS_PREFIX') ?: 'litebbs').':'.hash('sha256', $key); }
 function &request_cache_state(): array { static $state=[];return $state; }
+/**
+ * Clears per-request memoized state at the start of every request.
+ *
+ * PHP-FPM workers are long-lived, so function-level static state would
+ * otherwise persist across requests. That causes two classes of defects:
+ *  - request-scoped data (the authenticated user, CSRF token, per-request
+ *    cache entries) bleeding from one visitor into the next;
+ *  - cache version memos stored with PHP_INT_MAX expiry never observing
+ *    invalidations made by other workers, plus unbounded memory growth from
+ *    orphaned versioned keys and per-post slot memos accumulating in the
+ *    worker.
+ * Page-cache single-flight locks are normally released by the request-end
+ * shutdown handler; leftover locks from a fatally terminated previous request
+ * are released here first so file handles cannot leak.
+ */
+function reset_request_scoped_cache(): void
+{
+    $state =& request_cache_state();
+    foreach (array_keys($state) as $key) {
+        if (str_starts_with($key, '@page-lock:')) page_cache_release($key);
+    }
+    $state = [];
+
+    $config =& config_runtime_cache();
+    $config = ['loaded' => false, 'data' => []];
+
+    $session =& session_runtime_state();
+    $session = ['migrate_legacy_cookie' => false];
+}
 function write_cache(string $key,array $data,int $ttl=300): void { $state=&request_cache_state();$state[$key]=['expires'=>time()+min($ttl,300),'value'=>$data];\LiteBBS\Framework\RuntimeCache::put('value:'.$ttl.':'.$key,$data,$ttl);try{$encoded=json_encode($data,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR);}catch(Throwable $error){cache_error('cannot encode cache value');return;}$redis=redis_cache_client();if($redis){try{$redis->setex(shared_cache_key($key),max(1,$ttl),$encoded);return;}catch(Throwable $error){$state['@redis-failed']=true;cache_error('Redis write failed; using local cache: '.$error->getMessage());}}$dir=dirname(__DIR__).'/cache';if(!is_dir($dir)&&!@mkdir($dir,0700,true)){cache_error('cannot create cache directory');return;}$path=$dir.'/'.hash('sha256',$key).'.cache';$tmp=$path.'.'.bin2hex(random_bytes(4)).'.tmp';if(@file_put_contents($tmp,$encoded,LOCK_EX)===false){cache_error('cannot write cache temporary file');return;}if(!@rename($tmp,$path)){if(is_file($path))@unlink($path);if(!@rename($tmp,$path)){@unlink($tmp);cache_error('cannot rename cache temporary file');}} }
 function read_cache(string $key,int $ttl=300): ?array { $state=&request_cache_state();if(isset($state[$key])){if($state[$key]['expires']>=time())return $state[$key]['value'];unset($state[$key]);}$runtime=null;if(\LiteBBS\Framework\RuntimeCache::get('value:'.$ttl.':'.$key,$runtime)&&is_array($runtime)){$state[$key]=['expires'=>time()+min($ttl,300),'value'=>$runtime];return $runtime;}$redis=redis_cache_client();if($redis){try{$raw=$redis->get(shared_cache_key($key));$data=is_string($raw)?json_decode($raw,true):null;if(is_array($data)){\LiteBBS\Framework\RuntimeCache::put('value:'.$ttl.':'.$key,$data,$ttl);$state[$key]=['expires'=>time()+min($ttl,300),'value'=>$data];return $data;}return null;}catch(Throwable $error){$state['@redis-failed']=true;cache_error('Redis read failed; using local cache: '.$error->getMessage());}}$path=dirname(__DIR__).'/cache/'.hash('sha256',$key).'.cache';if(!is_file($path))return null;$modified=filemtime($path);if($modified===false||$modified<time()-$ttl){@unlink($path);return null;}$data=json_decode((string)@file_get_contents($path),true);if(!is_array($data))return null;$remaining=max(1,min($ttl,$modified+$ttl-time()));\LiteBBS\Framework\RuntimeCache::put('value:'.$ttl.':'.$key,$data,$remaining);$state[$key]=['expires'=>time()+$remaining,'value'=>$data];return $data; }
 function public_cached(string $key,int $ttl,callable $load): array { return cached($key,$ttl,$load); }
@@ -976,14 +1064,14 @@ function clean_old_cache_locks(): int {
     if(!is_dir($cacheDir))return 0;
     $cutoff=time()-172800;
     foreach(new DirectoryIterator($cacheDir) as $file){
-        if($removed>=200)break;
+        if($removed>=2000)break;
         if(!$file->isFile()||$file->isLink())continue;
         $name=$file->getFilename();
         $isLock=(bool)preg_match('/^active-lock-[a-f0-9]{3,64}\.lock$/',$name);
         // Versioned cache keys are never reused after an invalidation, so their
         // stale data files would otherwise accumulate forever. Remove expired
         // data files together with old single-flight locks.
-        $isData=(bool)preg_match('/^[a-f0-9]{64}\.cache(?:\.page)?$/',$name);
+        $isData=(bool)preg_match('/^(?:[a-f0-9]{64}\.cache(?:\.page)?|mirror-[a-f0-9]{64}\.html)$/',$name);
         if(!$isLock&&!$isData)continue;
         if($file->getMTime()>$cutoff)continue;
         if($isData){if(@unlink($file->getPathname()))$removed++;continue;}
@@ -993,6 +1081,41 @@ function clean_old_cache_locks(): int {
         finally{flock($lock,LOCK_UN);fclose($lock);}
     }
     return $removed;
+}
+function page_cache_etag(string $key): string { return '"'.substr(hash('sha256', $key), 0, 32).'"'; }
+function page_cache_browser_ttl(): int {
+    // Browser (and shared-cache) TTL for cached anonymous pages. Defaults to 120s
+    // to match the server-side page_cache_read() window, so repeat visitors do not
+    // revalidate every few seconds. Override with LITEBBS_PAGE_MAX_AGE if needed.
+    static $ttl = null;
+    if ($ttl === null) {
+        $v = (int)getenv('LITEBBS_PAGE_MAX_AGE');
+        $ttl = $v > 0 ? $v : 120;
+    }
+    return $ttl;
+}
+function page_cache_control_value(): string {
+    // max-age: serve from local cache without any network round-trip.
+    // stale-while-revalidate: once max-age elapses, keep serving the cached copy
+    // instantly while a background request refreshes it, so visitors on a slow
+    // (e.g. cross-border) link never block on a revalidate. Default window 90s;
+    // override with LITEBBS_PAGE_SWR (0 disables SWR entirely).
+    $ttl = page_cache_browser_ttl();
+    $raw = getenv('LITEBBS_PAGE_SWR');
+    $swr = $raw === false ? 90 : max(0, (int)$raw);
+    return $swr > 0
+        ? 'public, max-age='.$ttl.', stale-while-revalidate='.$swr.', s-maxage='.$ttl
+        : 'public, max-age='.$ttl.', s-maxage='.$ttl;
+}
+function page_cache_not_modified(string $etag): bool
+{
+    $header = trim((string)($_SERVER['HTTP_IF_NONE_MATCH'] ?? ''));
+    if ($header === '') return false;
+    foreach (explode(',', $header) as $candidate) {
+        $candidate = trim($candidate);
+        if ($candidate === $etag || $candidate === 'W/'.$etag) return true;
+    }
+    return false;
 }
 function page_cache_read(string $key, int $ttl): ?array {
     $value=read_cache($key,$ttl);if($value!==null)return $value;
@@ -1021,7 +1144,7 @@ function page_cache_read(string $key, int $ttl): ?array {
         // Give the single-flight owner a bounded opportunity to publish before
         // falling back to the loader. This avoids a cold-cache burst sending
         // every concurrent request through the same database query.
-        $waitMilliseconds = (int)(getenv('LITEBBS_PAGE_CACHE_WAIT_MS') ?: 50);
+        $waitMilliseconds = (int)(getenv('LITEBBS_PAGE_CACHE_WAIT_MS') ?: 15);
         $waitMilliseconds = max(0, min(200, $waitMilliseconds));
         $deadline = hrtime(true) + ($waitMilliseconds * 1000000);
         $waitStartedAt = hrtime(true);
@@ -1075,6 +1198,53 @@ function page_cache_write(string $key, array $data, int $ttl): void {
     } finally {
         page_cache_release($stateKey);
     }
+}
+
+/**
+ * Persist the anonymous HTML mirror that index.php serves before the framework
+ * boots. The first line stores the page ETag, Cache-Control, body hash and the
+ * cache-version stamp of this render; index.php only serves the mirror while
+ * that stamp still matches the authoritative version files. Disabled when
+ * LITEBBS_HTML_MIRROR_TTL=0; failures are silent because the framework page
+ * cache remains the source of truth.
+ */
+function html_mirror_store(string $path, string $etag, string $html, array $versions = []): void
+{
+    $ttl = getenv('LITEBBS_HTML_MIRROR_TTL');
+    if ($ttl !== false && (int)$ttl <= 0) return;
+    if ($path === '' || $path[0] !== '/' || $etag === '' || $html === '') return;
+    $versionStamp = [];
+    foreach ($versions as $versionKey => $versionValue) {
+        if (is_string($versionKey) && is_numeric($versionValue) && (int)$versionValue > 0) {
+            $versionStamp[$versionKey] = (int)$versionValue;
+        }
+    }
+    $dir = dirname(__DIR__).'/cache';
+    if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) return;
+    $cacheControl = page_cache_control_value();
+    $hash = substr(hash('sha256', $html), 0, 12);
+    $file = $dir.'/mirror-'.hash('sha256', $path).'.html';
+    // A matching mirror only needs its mtime refreshed, so warm traffic does not
+    // rewrite the HTML body on every page-cache hit. The content hash is compared
+    // too: the page ETag only covers version keys, and a body can change while the
+    // key stays the same (e.g. a plugin asset appears/disappears), so an ETag-only
+    // check would keep serving stale HTML forever. The version stamp is compared
+    // as well so a bump without a body change still refreshes the stamp.
+    $head = @file_get_contents($file, false, null, 0, 4096);
+    if (is_string($head)) {
+        $split = strpos($head, "\n");
+        $meta = json_decode($split !== false ? substr($head, 0, $split) : $head, true);
+        if (is_array($meta) && ($meta['e'] ?? null) === $etag && ($meta['c'] ?? null) === $cacheControl
+            && ($meta['h'] ?? null) === $hash && is_array($meta['v'] ?? null) && $meta['v'] === $versionStamp) {
+            @touch($file);
+            return;
+        }
+    }
+    $meta = json_encode(['e'=>$etag, 'c'=>$cacheControl, 'h'=>$hash, 'v'=>$versionStamp], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    if (!is_string($meta)) return;
+    $tmp = $file.'.'.bin2hex(random_bytes(4)).'.tmp';
+    if (@file_put_contents($tmp, $meta."\n".$html, LOCK_EX) === false) { @unlink($tmp); return; }
+    if (!@rename($tmp, $file)) @unlink($tmp);
 }
 function cached_topic_count(string $scope,?int $categoryId=null): int { if($categoryId===null){$key='topic-count:v2:'.$scope.':'.cache_version('topics').':'.cache_version('categories');}else{$key='topic-count:v2:'.$scope.':'.$categoryId.':'.cache_version('category-topics:'.$categoryId);}$values=cached($key,30,static function() use($categoryId): array {$sql=$categoryId===null?'SELECT COUNT(*) FROM topics t JOIN categories c ON c.id=t.category_id WHERE t.status="normal" AND c.is_visible=1':'SELECT COUNT(*) FROM topics WHERE category_id=? AND status="normal"';$count=$categoryId===null?h($sql)->fetchColumn():h($sql,[$categoryId])->fetchColumn();return [(int)$count];});return (int)($values[0]??0); }
 function cached_sitemap_max_topic_id(): int { $versions=cache_versions(['topics','categories','sitemap']);$key='sitemap:max-topic-id:v1:'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['sitemap'];$value=public_cached($key,3600,static function():array{return [(int)h('SELECT COALESCE(MAX(t.id),0) FROM topics t JOIN categories c ON c.id=t.category_id WHERE t.status="normal" AND c.is_visible=1')->fetchColumn()];});return (int)($value[0]??0); }
@@ -1490,6 +1660,37 @@ function cache_versions(array $keys): array
         else $missing[] = $key;
     }
     if (!$missing) return $versions;
+
+    // Without Redis, batch the per-key version files into one shared snapshot so
+    // a cache-hit request does not stat/read N tiny version files. The 1s TTL
+    // mirrors local_cache_version()'s RuntimeCache window and keeps observing
+    // invalidations made by separate CLI workers; the snapshot is always rebuilt
+    // from the authoritative per-key files, so correctness is preserved.
+    if (!redis_cache_client()) {
+        $snap = read_cache('@versions-snapshot', 1);
+        $snapshot = is_array($snap) && isset($snap[0]) && is_array($snap[0]) ? $snap[0] : [];
+        $stillMissing = [];
+        foreach ($missing as $key) {
+            if (isset($snapshot[$key]) && is_int($snapshot[$key]) && $snapshot[$key] > 0) {
+                $state['@version:'.$key] = ['expires'=>PHP_INT_MAX, 'value'=>$snapshot[$key]];
+                $versions[$key] = $snapshot[$key];
+            } else {
+                $stillMissing[] = $key;
+            }
+        }
+        if ($stillMissing) {
+            $dirty = false;
+            foreach ($stillMissing as $key) {
+                $v = local_cache_version($key);
+                $snapshot[$key] = $v;
+                $state['@version:'.$key] = ['expires'=>PHP_INT_MAX, 'value'=>$v];
+                $versions[$key] = $v;
+                $dirty = true;
+            }
+            if ($dirty) write_cache('@versions-snapshot', [$snapshot], 1);
+        }
+        return $versions;
+    }
 
     $values = [];
     $redis = redis_cache_client();
@@ -2284,14 +2485,16 @@ if ($request->path === '/search' && $request->method === 'GET') {
             $ascii = preg_match('/^[\x00-\x7F]+$/', $term) === 1;
             $sql = $ascii ? 'MATCH(t.title) AGAINST (? IN NATURAL LANGUAGE MODE)' : 't.title LIKE ?';
             $arg = $ascii ? $term : $term.'%';
-            $versions = cache_versions(['topics', 'categories']);
             $loadRows = static function () use ($sql, $arg): array {
                 return h('SELECT t.id,t.title,t.reply_count,t.last_post_at,c.id category_id,c.title category,u.username FROM topics t JOIN categories c ON c.id=t.category_id JOIN users u ON u.id=t.user_id WHERE t.status="normal" AND c.is_visible=1 AND '.$sql.' ORDER BY t.last_post_at DESC LIMIT 50', [$arg])->fetchAll();
             };
             $hasCategoryPolicy = extension_candidate_plugins('policies', 'category.view') !== [];
-            $rows = $hasCategoryPolicy
-                ? $loadRows()
-                : cached('search:v3:'.hash('sha256', ($ascii ? 'fulltext:' : 'prefix:').$term).':'.(int)$versions['topics'].':'.(int)$versions['categories'], 30, $loadRows);
+            if ($hasCategoryPolicy) {
+                $rows = $loadRows();
+            } else {
+                $versions = cache_versions(['topics', 'categories']);
+                $rows = cached('search:v3:'.hash('sha256', ($ascii ? 'fulltext:' : 'prefix:').$term).':'.(int)$versions['topics'].':'.(int)$versions['categories'], 30, $loadRows);
+            }
             $visibleRows = [];
             foreach ($rows as $row) {
                 $category = ['id'=>(int)$row['category_id'],'title'=>(string)$row['category']];
@@ -2815,6 +3018,25 @@ namespace {
 // ===== read-pages.php =====
 
 /**
+ * Server-rendered relative time label. Mirrors the client-side formatting the
+ * aurora theme used to apply after paint, so timestamps keep a stable width on
+ * first paint instead of shifting the meta row when JS replaces the text.
+ * Topic timestamps are stored in UTC.
+ */
+function relative_time_label(string $utcDateTime): string
+{
+    $stamp = substr($utcDateTime, 0, 19);
+    $time = strtotime($stamp.' UTC');
+    if ($time === false) $time = strtotime($stamp);
+    $elapsed = max(0, time() - $time);
+    $minutes = (int)floor($elapsed / 60);
+    if ($minutes < 1) return '刚刚';
+    if ($minutes < 60) return $minutes.' 分钟前';
+    if ($minutes < 1440) return ((int)floor($minutes / 60)).' 小时前';
+    return ((int)floor($minutes / 1440)).' 天前';
+}
+
+/**
  * Renders one feed row. Shared by the home and category feeds so both surfaces
  * keep identical markup; only the category label differs between them.
  */
@@ -2831,9 +3053,9 @@ function topic_feed_item_html(array $topic, ?array $viewer, string $context, boo
         .($topic['is_pinned'] ? '<span class="topic-pinned">置顶</span>' : '')
         .'<a class="topic-author" href="/u/'.rawurlencode($topic['username']).'">'.e($topic['username']).'</a>'
         .'<span class="topic-views" aria-label="'.(int)$topic['view_count'].' 次浏览"><i aria-hidden="true"></i>'.(int)$topic['view_count'].'</span>'
-        .'<time class="topic-created" datetime="'.e(str_replace(' ', 'T', substr($created, 0, 19))).'">'.e(substr($created, 0, 16)).'</time>'
+        .'<time class="topic-created aurora-time-ready" datetime="'.e(str_replace(' ', 'T', substr($created, 0, 19))).'" title="'.e(substr($created, 0, 16)).'">'.e(relative_time_label($created)).'</time>'
         .((int)$topic['reply_count'] > 0
-            ? '<a class="topic-reply-author" href="/u/'.rawurlencode((string)$topic['reply_username']).'">'.e((string)$topic['reply_username']).'</a><span class="topic-activity">回复</span><time class="topic-replied" datetime="'.e(str_replace(' ', 'T', substr($replied, 0, 19))).'">'.e(substr($replied, 0, 16)).'</time>'
+            ? '<a class="topic-reply-author" href="/u/'.rawurlencode((string)$topic['reply_username']).'">'.e((string)$topic['reply_username']).'</a><span class="topic-activity">回复</span><time class="topic-replied aurora-time-ready" datetime="'.e(str_replace(' ', 'T', substr($replied, 0, 19))).'" title="'.e(substr($replied, 0, 16)).'">'.e(relative_time_label($replied)).'</time>'
             : '')
         .extension_topic_list_columns($item).'</div></div><a class="topic-replies" href="/t/'.(int)$topic['id'].'#replies" aria-label="'.(int)$topic['reply_count'].' 条回复"><strong>'.(int)$topic['reply_count'].'</strong><span>回复</span></a></article>';
 }
@@ -2879,19 +3101,30 @@ if (preg_match('~^/(?:t/(\d+)|topic-(\d+)(?:-(\d+))?)$~', $path, $match)) {
         theme_asset_signature($theme),
         ]));
         $pageCacheKey = 'topic-page:v7:'.$pageSize.':'.$id.':'.$afterId.':'.$shellVersion.':'.(int)$versions['topic:'.$id].':'.(int)$versions['categories'].':'.(int)$versions['extension-read-pages'].':'.(int)$versions['plugins'].':'.(int)$versions['theme-settings:'.$theme];
-        header('Cache-Control: public, max-age=30, s-maxage=120, stale-while-revalidate=60');
+        // Browser caches for page_cache_browser_ttl() (default 120s); on
+        // revalidation the version-derived ETag answers 304 when nothing changed.
+        $pageEtag = page_cache_etag($pageCacheKey);
+        header('Cache-Control: '.page_cache_control_value());
         header('Vary: Cookie');
+        header('ETag: '.$pageEtag);
         header('X-LiteBBS-Page-Cache: MISS');
+        if (page_cache_not_modified($pageEtag)) {
+            header('X-LiteBBS-Page-Cache: REVALIDATED');
+            http_response_code(304);
+            return;
+        }
     } else {
+        header('Cache-Control: private, no-store');
         header('X-LiteBBS-Page-Cache: BYPASS; reason='.($anonymous ? 'extension' : 'session'));
     }
     if ($cachePage && ($cachedPage = page_cache_read($pageCacheKey, 120)) !== null) {
         header('X-LiteBBS-Page-Cache: HIT');
+        html_mirror_store($path, $pageEtag, (string)($cachedPage[0] ?? ''), $versions);
         echo (string)($cachedPage[0] ?? '');
         return;
     }
 
-    // Logged-in readers get their bookmark/subscription flags in the same row
+    // Logged-in readers get the bookmark/subscription flags in the same row
     // as the topic, avoiding a dedicated preferences query per view.
     $viewerFlags = '';
     $topicArgs = [];
@@ -2961,7 +3194,7 @@ if (preg_match('~^/(?:t/(\d+)|topic-(\d+)(?:-(\d+))?)$~', $path, $match)) {
         $bookmarked=$viewerState['bookmarked'];
         $subscribed=$viewerState['subscribed'];
          $threadView=['topic'=>$topic,'posts'=>$rows,'viewer'=>$user,'after_id'=>$afterId];
-        $body = '<header class="topic-page-heading"><div class="topic-heading-topline"><a class="topic-category" href="/c/'.(int)$topic['category_id'].'">'.e($topic['category']).'</a><span class="topic-state'.(!empty($topic['is_locked'])?' is-locked':'').'">'.(!empty($topic['is_locked'])?'已锁定':'开放讨论').'</span></div><div class="topic-title-row"><h1>'.e($topic['title']).'</h1>'.($canEditTopic?'<a class="post-edit" href="/p/'.(int)$topic['original_post_id'].'/edit">编辑</a>':'').'</div><div class="topic-page-meta"><span class="topic-owner-avatar" aria-hidden="true">'.e(text_slice($topic['username'], 0, 1)).'</span><a href="/u/'.rawurlencode($topic['username']).'">'.e($topic['username']).'</a><time datetime="'.e(str_replace(' ', 'T', substr($createdAt, 0, 19))).'">发布于 '.e(substr($createdAt, 0, 16)).'</time><span class="topic-views" aria-label="'.(int)$topic['view_count'].' 次浏览"><i aria-hidden="true"></i>'.(int)$topic['view_count'].'</span><span class="topic-meta-count">'.(int)$topic['reply_count'].' 条回复</span>'.($topic['reply_count']?'<time datetime="'.e(str_replace(' ', 'T', substr($lastPostAt, 0, 19))).'">最近更新 '.e(substr($lastPostAt, 0, 16)).'</time>':'').'</div>'.extension_slot('topic.header.after', ['topic'=>$topic, 'viewer'=>$user]).($user?'<div class="topic-actions"><form method="post" action="/topic/'.$id.'/bookmark"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>'.($bookmarked?'取消收藏':'收藏主题').'</button></form><form method="post" action="/topic/'.$id.'/subscribe"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>'.($subscribed?'取消订阅':'订阅回复').'</button></form><details class="report-control"><summary>举报主题</summary><form method="post" action="/report"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="target_type" value="topic"><input type="hidden" name="target_id" value="'.$id.'"><textarea name="reason" minlength="5" maxlength="1000" placeholder="请填写举报原因" required></textarea><button>提交举报</button></form></details></div>':'').'</header><section class="topic-thread" id="replies">';
+        $body = '<header class="topic-page-heading"><div class="topic-heading-topline"><a class="topic-category" href="/c/'.(int)$topic['category_id'].'">'.e($topic['category']).'</a><span class="topic-state'.(!empty($topic['is_locked'])?' is-locked':'').'">'.(!empty($topic['is_locked'])?'已锁定':'开放讨论').'</span></div><div class="topic-title-row"><h1>'.e($topic['title']).'</h1>'.($canEditTopic?'<a class="post-edit" href="/p/'.(int)$topic['original_post_id'].'/edit">编辑</a>':'').'</div><div class="topic-page-meta"><span class="topic-owner-avatar" aria-hidden="true">'.e(text_slice($topic['username'], 0, 1)).'</span><a href="/u/'.rawurlencode($topic['username']).'">'.e($topic['username']).'</a><time class="aurora-time-ready" datetime="'.e(str_replace(' ', 'T', substr($createdAt, 0, 19))).'" title="发布于 '.e(substr($createdAt, 0, 16)).'">'.e(relative_time_label($createdAt)).'</time><span class="topic-views" aria-label="'.(int)$topic['view_count'].' 次浏览"><i aria-hidden="true"></i>'.(int)$topic['view_count'].'</span><span class="topic-meta-count">'.(int)$topic['reply_count'].' 条回复</span>'.($topic['reply_count']?'<time class="aurora-time-ready" datetime="'.e(str_replace(' ', 'T', substr($lastPostAt, 0, 19))).'" title="最近更新 '.e(substr($lastPostAt, 0, 16)).'">最近更新 '.e(relative_time_label($lastPostAt)).'</time>':'').'</div>'.extension_slot('topic.header.after', ['topic'=>$topic, 'viewer'=>$user]).($user?'<div class="topic-actions"><form method="post" action="/topic/'.$id.'/bookmark"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>'.($bookmarked?'取消收藏':'收藏主题').'</button></form><form method="post" action="/topic/'.$id.'/subscribe"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>'.($subscribed?'取消订阅':'订阅回复').'</button></form><details class="report-control"><summary>举报主题</summary><form method="post" action="/report"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="target_type" value="topic"><input type="hidden" name="target_id" value="'.$id.'"><textarea name="reason" minlength="5" maxlength="1000" placeholder="请填写举报原因" required></textarea><button>提交举报</button></form></details></div>':'').'</header><section class="topic-thread" id="replies">';
          $body = extension_slot('topic.thread.before', $threadView).$body;
          $body .= extension_slot('topic.actions.after', ['topic'=>$topic, 'viewer'=>$user]);
         $filterPostRows = extension_candidate_plugins('filter', 'post.row') !== [];
@@ -2983,7 +3216,7 @@ if (preg_match('~^/(?:t/(\d+)|topic-(\d+)(?:-(\d+))?)$~', $path, $match)) {
             $body .= extension_slot('post.before', ['post'=>$post, 'topic'=>$topic, 'viewer'=>$user, 'floor'=>$floor]);
             if ($filterPostRows) $rowStart = strlen($body);
             $body .= '<article class="post '.$kind.'" id="p'.(int)$post['id'].'">';
-            if ($floor > 1) $body .= '<div class="reply-author"><span class="reply-avatar" aria-hidden="true">'.e(text_slice($post['username'], 0, 1)).'</span><div class="reply-author-meta"><a href="/u/'.rawurlencode($post['username']).'">'.e($post['username']).'</a><time datetime="'.e(str_replace(' ', 'T', substr($postCreatedAt, 0, 19))).'">'.e(substr($postCreatedAt, 0, 16)).'</time></div>'.($canEditPost?'<a class="post-edit" href="/p/'.(int)$post['id'].'/edit">编辑</a>':'').($canDeletePost?'<form class="post-delete" method="post" action="/post/'.(int)$post['id'].'/delete"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button type="submit">删除</button></form>':'').'<button class="reply-floor" type="button" data-floor="'.(int)$floor.'" aria-label="回复 '.$floor.' 楼">回复</button></div>';
+            if ($floor > 1) $body .= '<div class="reply-author"><span class="reply-avatar" aria-hidden="true">'.e(text_slice($post['username'], 0, 1)).'</span><div class="reply-author-meta"><a href="/u/'.rawurlencode($post['username']).'">'.e($post['username']).'</a><time class="aurora-time-ready" datetime="'.e(str_replace(' ', 'T', substr($postCreatedAt, 0, 19))).'" title="'.e(substr($postCreatedAt, 0, 16)).'">'.e(relative_time_label($postCreatedAt)).'</time></div>'.($canEditPost?'<a class="post-edit" href="/p/'.(int)$post['id'].'/edit">编辑</a>':'').($canDeletePost?'<form class="post-delete" method="post" action="/post/'.(int)$post['id'].'/delete"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button type="submit">删除</button></form>':'').'<button class="reply-floor" type="button" data-floor="'.(int)$floor.'" aria-label="回复 '.$floor.' 楼">回复</button></div>';
             $body .= '<div class="body">'.$post['body_html'].'</div>';
             $body .= extension_slot('post.after-body', ['post'=>$post, 'topic'=>$topic, 'viewer'=>$user]);
              if($user && $floor > 1){$likes=(int)($viewerState['likes'][(int)$post['id']]??0);$body.='<div class="post-tools"><form method="post" action="/post/'.(int)$post['id'].'/like"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>'.($liked?'已点赞':'点赞').' · '.$likes.'</button></form><details class="report-control"><summary>举报</summary><form method="post" action="/report"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="target_type" value="post"><input type="hidden" name="target_id" value="'.(int)$post['id'].'"><textarea name="reason" minlength="5" maxlength="1000" placeholder="请填写举报原因" required></textarea><button>提交举报</button></form></details><form method="post" action="/user/'.(int)$post['user_id'].'/block"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>屏蔽用户</button></form>'.extension_render_post_actions($postView).'</div>';}
@@ -3011,6 +3244,7 @@ if (preg_match('~^/(?:t/(\d+)|topic-(\d+)(?:-(\d+))?)$~', $path, $match)) {
         page($topic['title'], $body, '讨论主题：'.$topic['title'], true);
         $html = (string)ob_get_clean();
         page_cache_write($pageCacheKey, [$html], 120);
+        html_mirror_store($path, $pageEtag, $html, $versions);
         echo $html;
     } else {
         page($topic['title'], $body, '讨论主题：'.$topic['title'], true);
@@ -3038,7 +3272,13 @@ if (preg_match('~^/(?:c/(\d+)|category-(\d+)(?:-(\d+))?)$~', $path, $match)) {
     $viewer = empty($cookies[session_name()]) ? null : current_user();
     $anonymous = $viewer === null;
     $cachePage = $anonymous && theme_effective_package($theme) !== null && !extension_dynamic_read_page('category');
-    $versions = cache_versions(['categories','category-feed:'.$id,'extension-read-pages','plugins','theme-settings:'.$theme]);
+    // Same rule as the topic route: only the shared page-cache key needs the
+    // plugin/theme generations and the asset signature; the feed object key does not.
+    $versions = cache_versions($cachePage
+        ? ['categories','category-feed:'.$id,'extension-read-pages','plugins','theme-settings:'.$theme]
+        : ['categories','category-feed:'.$id,'extension-read-pages']);
+    $pageCacheKey = '';
+    if ($cachePage) {
     $shellVersion = hash('sha256', implode("\0", [
         (string)($config['site'] ?? ''),
         (string)($config['url'] ?? ''),
@@ -3048,15 +3288,27 @@ if (preg_match('~^/(?:c/(\d+)|category-(\d+)(?:-(\d+))?)$~', $path, $match)) {
         theme_asset_signature($theme),
     ]));
     $pageCacheKey = 'category-page:v7:'.$pageSize.':'.$id.':'.hash('sha256',$categoryCursor).':'.$shellVersion.':'.(int)$versions['categories'].':'.(int)$versions['category-feed:'.$id].':'.(int)$versions['extension-read-pages'].':'.(int)$versions['plugins'].':'.(int)$versions['theme-settings:'.$theme];
+    }
     if ($cachePage) {
-        header('Cache-Control: public, max-age=30, s-maxage=120, stale-while-revalidate=60');
+        // Browser caches for page_cache_browser_ttl() (default 120s); on
+        // revalidation the version-derived ETag answers 304 when nothing changed.
+        $pageEtag = page_cache_etag($pageCacheKey);
+        header('Cache-Control: '.page_cache_control_value());
         header('Vary: Cookie');
+        header('ETag: '.$pageEtag);
         header('X-LiteBBS-Page-Cache: MISS');
+        if (page_cache_not_modified($pageEtag)) {
+            header('X-LiteBBS-Page-Cache: REVALIDATED');
+            http_response_code(304);
+            return;
+        }
     } else {
+        header('Cache-Control: private, no-store');
         header('X-LiteBBS-Page-Cache: BYPASS; reason='.($anonymous ? 'extension' : 'session'));
     }
     if ($cachePage && ($cachedPage = page_cache_read($pageCacheKey, 120)) !== null) {
         header('X-LiteBBS-Page-Cache: HIT');
+        html_mirror_store($path, $pageEtag, (string)($cachedPage[0] ?? ''), $versions);
         echo (string)($cachedPage[0] ?? '');
         return;
     }
@@ -3095,6 +3347,7 @@ if (preg_match('~^/(?:c/(\d+)|category-(\d+)(?:-(\d+))?)$~', $path, $match)) {
     if ($cachePage) {
         $html = (string)ob_get_clean();
         page_cache_write($pageCacheKey, [$html], 120);
+        html_mirror_store($path, $pageEtag, $html, $versions);
         echo $html;
     }
     return;
@@ -3156,8 +3409,8 @@ function handle_topic_reply(\LiteBBS\Framework\Request $request, int $topicId): 
         return [$topic, $postId, $topicAuthorId];
     });
     if($topicAuthorId!==(int)$user['id'])invalidate_user_cache($topicAuthorId);
-    // Feed caches have a bounded TTL. Avoid invalidating every public listing
-    // for each reply; only the changed topic page needs immediate freshness.
+    // A reply only needs the topic page to be fresh immediately; keeping the
+    // home/category listings on their bounded TTL preserves hot-page hit rate.
     invalidate_topic_read_cache($topicId, (int)$topic['category_id'], false);
     invalidate('site-stats');
     invalidate('feed-order');
@@ -3293,25 +3546,39 @@ final class NumericPageCursor
     {
         if ($page < 2) return '';
         $cacheKey = self::feedCacheKey($page, $pageSize, $categoryId);
-        $cached = \cached($cacheKey, 120, static function () use ($page, $pageSize, $categoryId): array {
+        $cached = \page_cache_read($cacheKey, 120);
+        if ($cached !== null) return (string)($cached[0] ?? '');
+        try {
             $cursor = null;
+            $exists = true;
             for ($number = 2; $number <= $page; $number++) {
                 $args = [];
                 $where = $categoryId === null ? 't.status="normal" AND c.is_visible=1' : 't.category_id=? AND t.status="normal"';
                 if ($categoryId !== null) $args[] = $categoryId;
                 if ($cursor !== null) {
-                    ['p'=>$pinned, 'd'=>$date, 'i'=>$id] = $cursor;
+                    // $cursor is the raw DB row from the previous loop iteration
+                    // (keys: id, is_pinned, last_post_at), not a decoded FeedCursor
+                    // (which would have p/d/i). Destructure it as the DB row it is,
+                    // otherwise $pinned/$date/$id are null and the WHERE matches nothing.
+                    ['is_pinned'=>$pinned, 'last_post_at'=>$date, 'id'=>$id] = $cursor;
                     $where .= ' AND (t.is_pinned<? OR (t.is_pinned=? AND (t.last_post_at<? OR (t.last_post_at=? AND t.id<?))))';
                     array_push($args, $pinned, $pinned, $date, $date, $id);
                 }
                 $join = $categoryId === null ? ' JOIN categories c ON c.id=t.category_id' : '';
                 $rows = \h('SELECT t.id,t.is_pinned,t.last_post_at FROM topics t'.$join.' WHERE '.$where.' ORDER BY t.is_pinned DESC,t.last_post_at DESC,t.id DESC LIMIT '.($pageSize + 1), $args)->fetchAll();
-                if (count($rows) <= $pageSize) return [''];
+                if (count($rows) <= $pageSize) { $exists = false; break; }
                 $cursor = $rows[$pageSize - 1];
             }
-            return [FeedCursor::fromTopic($cursor, $page)];
-        });
-        return (string)($cached[0] ?? '');
+            $result = $exists ? [FeedCursor::fromTopic($cursor, $page)] : [''];
+            // Positive cursors stay cached for the full window. A "page does not
+            // exist" negative is cached only briefly, so a boundary change (a new
+            // topic/reply that grows the listing into this page) is observed
+            // within seconds instead of being stuck behind a 120s stale negative.
+            \page_cache_write($cacheKey, $result, $exists ? 120 : 15);
+            return (string)($result[0] ?? '');
+        } finally {
+            \page_cache_release('@page-lock:'.$cacheKey);
+        }
     }
 
     public static function rememberFeed(int $page, int $pageSize, string $cursor, ?int $categoryId = null): void

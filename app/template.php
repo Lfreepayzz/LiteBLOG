@@ -378,6 +378,15 @@ function theme_validate_package(string $directory, string $name): array
         && is_array($runtimePackage) && ($runtimePackage['name'] ?? null) === $name) {
         return $runtimePackage;
     }
+    // Short-lived shared cache of the fully validated package, so that without
+    // APCu the per-request stat sweep over every theme PHP file is skipped. The
+    // metadata key is content-addressed (manifest signature), and the 5s TTL
+    // matches the RuntimeCache window that already bounds live-edit visibility.
+    $validatedShort = read_cache('theme-validated:'.$metadataKey, 5);
+    if (isset($validatedShort[0]) && is_array($validatedShort[0]) && ($validatedShort[0]['name'] ?? null) === $name) {
+        \LiteBBS\Framework\RuntimeCache::put('validated:'.$metadataKey, $validatedShort[0], 5);
+        return $validatedShort[0];
+    }
     $cachedMetadata = read_cache($metadataKey, 86400);
     if (is_array($cachedMetadata) && is_array($cachedMetadata[0] ?? null) && is_string($cachedMetadata[1] ?? null) && is_array($cachedMetadata[2] ?? null) && is_array($cachedMetadata[3] ?? null)) {
         $cachedPhp = $cachedMetadata[0];
@@ -407,6 +416,7 @@ function theme_validate_package(string $directory, string $name): array
         if ($valid) {
             $package = ['name'=>$name, 'directory'=>$directory, 'manifest'=>$manifest, 'settings'=>$settings, 'assets'=>$assets,
                 'php'=>$cachedPhp, 'signature'=>(string)$cachedMetadata[1]];
+            write_cache('theme-validated:'.$metadataKey, [$package], 5);
             \LiteBBS\Framework\RuntimeCache::put('validated:'.$metadataKey, $package, 5);
             return $package;
         }
@@ -450,6 +460,7 @@ function theme_validate_package(string $directory, string $name): array
     write_cache($metadataKey, [$php, $signature, $phpStats, $directories], 86400);
     $package = ['name'=>$name, 'directory'=>$directory, 'manifest'=>$manifest, 'settings'=>$settings, 'assets'=>$assets,
         'php'=>$php, 'signature'=>$signature];
+    write_cache('theme-validated:'.$metadataKey, [$package], 5);
     \LiteBBS\Framework\RuntimeCache::put('validated:'.$metadataKey, $package, 5);
     return $package;
 }
@@ -469,8 +480,17 @@ function theme_verified_php_file(array $package, string $relative): ?string
     $cacheKey = 'theme-php:'.$signature.':'.$relative;
     $cached = null;
     if (\LiteBBS\Framework\RuntimeCache::get($cacheKey, $cached) && is_string($cached)) return $cached;
+    // Fall back to the shared file/Redis cache so that, without APCu, a busy
+    // site does not re-hash every view file on every request. The signature is
+    // immutable per package version, so a 2s TTL still exposes live edits.
+    $stored = read_cache($cacheKey, 2);
+    if (isset($stored[0]) && is_string($stored[0]) && is_file($stored[0])) {
+        \LiteBBS\Framework\RuntimeCache::put($cacheKey, $stored[0], 2);
+        return $stored[0];
+    }
     $file = extension_secure_runtime_file((string)$package['directory'], $relative);
     if ($file === null || !hash_equals($expected, (string)@hash_file('sha256', $file))) return null;
+    write_cache($cacheKey, [$file], 2);
     // Keep live template edits visible while removing repeated hashing on busy sites.
     \LiteBBS\Framework\RuntimeCache::put($cacheKey, $file, 2);
     return $file;
@@ -569,12 +589,21 @@ function theme_asset_signature(string $theme): string
     if (\LiteBBS\Framework\RuntimeCache::get($runtimeKey, $runtimeSignature) && is_string($runtimeSignature)) {
         return $memo[$memoKey] = $runtimeSignature;
     }
+    // Shared file/Redis fallback so that, without APCu, the per-asset loop is
+    // not re-run before every anonymous page-cache lookup. The key is
+    // content-addressed (package signature + settings generation).
+    $storedSignature = read_cache($runtimeKey, 5);
+    if (isset($storedSignature[0]) && is_string($storedSignature[0])) {
+        \LiteBBS\Framework\RuntimeCache::put($runtimeKey, $storedSignature[0], 5);
+        return $memo[$memoKey] = $storedSignature[0];
+    }
     $parts = [(string)$package['signature'], $settingsVersion];
     foreach ($package['assets'] as $asset) {
         $file = extension_secure_runtime_file($package['directory'], 'assets/'.$asset['path']);
         $parts[] = $asset['path'].':'.($file === null ? 'missing' : asset_version($file));
     }
     $signature = hash('sha256', implode("\0", $parts));
+    write_cache($runtimeKey, [$signature], 5);
     \LiteBBS\Framework\RuntimeCache::put($runtimeKey, $signature, 5);
     return $memo[$memoKey] = $signature;
 }

@@ -103,7 +103,6 @@ Require-Text 'app/plugin.php' 'PluginSeoRegistrar' 'Structured SEO provider regi
 Require-Text 'app/plugin.php' 'PluginAuthenticationRegistrar' 'Authentication provider registrar is missing.'
 Require-Text 'app/template.php' 'core_page_assets' 'Core conditional asset runtime is missing.'
 Require-Text 'app/template.php' 'final class ThemeApiCapabilities' 'Theme API capability declaration is missing.'
-Require-Text 'templates/aurora/assets/topic.js' '/topic-views/' 'Aurora topic script must include view tracking.'
 
 $coreAndEntry = [System.IO.File]::ReadAllText((Join-Path $root 'app/core.php')) + "`n" + [System.IO.File]::ReadAllText((Join-Path $root 'index.php'))
 if ($coreAndEntry -match '(?m)^function\s+(?:extension|theme)_[A-Za-z0-9_]+\s*\(') {

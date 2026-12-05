@@ -43,7 +43,9 @@ function zip_attachment_preload(array $view, PluginPreloadContext $preload): voi
     $files = [];
     $grants = [];
     foreach (h('SELECT id,post_id,user_id,source_kind,storage_name,remote_url,original_name,file_size,sha256,access_mode,point_cost,status,created_at FROM plg_zip_remote_attachments_files WHERE post_id IN ('.$marks.') AND status="active" ORDER BY id', $ids)->fetchAll() as $file) $files[(int)$file['post_id']][] = $file;
-    if ($viewer) foreach (h('SELECT attachment_id FROM plg_zip_remote_attachments_grants WHERE user_id=? AND attachment_id IN (SELECT id FROM plg_zip_remote_attachments_files WHERE post_id IN ('.$marks.') AND status="active")', array_merge([(int)$viewer['id']], $ids))->fetchAll(PDO::FETCH_COLUMN) as $attachmentId) $grants[(int)$attachmentId] = true;
+    // 绝大多数主题没有附件；此时跳过第二项授权查询，避免登录访客在
+    // 主题页多付一次无效的数据库往返。
+    if ($viewer && $files) foreach (h('SELECT attachment_id FROM plg_zip_remote_attachments_grants WHERE user_id=? AND attachment_id IN (SELECT id FROM plg_zip_remote_attachments_files WHERE post_id IN ('.$marks.') AND status="active")', array_merge([(int)$viewer['id']], $ids))->fetchAll(PDO::FETCH_COLUMN) as $attachmentId) $grants[(int)$attachmentId] = true;
     $preload->put('attachments', ['files'=>$files, 'grants'=>$grants]);
 }
 

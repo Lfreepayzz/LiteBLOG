@@ -12,8 +12,12 @@ final class SiteStatsPlugin implements LiteBBSPlugin
 
 function site_stats_render_sidebar(): string
 {
-    $versions = cache_versions(['categories', 'topics', 'users', 'site-stats']);
-    $data = cached('plugin:site-stats:sidebar:v3:'.implode(':', $versions), 300, static function (): array {
+    // 回复写入会持续推进 site-stats 代际；若把该代际纳入缓存键，每次回复后
+    // 的首个页面都会重跑一次全表聚合（COUNT topics JOIN categories + SUM
+    // reply_count + COUNT users）。统计侧栏不要求实时，改由 60 秒 TTL 收敛，
+    // 仅主题新增/用户注册/分区变化时立即失效，避免写多读少的放大效应。
+    $versions = cache_versions(['categories', 'topics', 'users']);
+    $data = cached('plugin:site-stats:sidebar:v4:'.implode(':', $versions), 60, static function (): array {
         $stats = h('SELECT COUNT(*) AS topics, COALESCE(SUM(t.reply_count),0) AS replies, (SELECT COUNT(*) FROM users WHERE status="active") AS users FROM topics t JOIN categories c ON c.id=t.category_id WHERE t.status="normal" AND c.is_visible=1')->fetch() ?: ['topics'=>0, 'replies'=>0, 'users'=>0];
         $users = h('SELECT username FROM users WHERE status="active" ORDER BY created_at DESC,id DESC LIMIT 10')->fetchAll();
         return ['stats'=>$stats, 'users'=>$users];

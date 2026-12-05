@@ -2220,9 +2220,13 @@ function extension_runtime_plugins(): array
     // bumps the generation (immediate recompute); manual disk edits stay bounded
     // by the same window as the manifest cache.
     $runtimeKey = 'runtime-plugins:v1:'.$generation;
-    $cached = null;
-    if (\LiteBBS\Framework\RuntimeCache::get($runtimeKey, $cached) && is_array($cached)) {
-        return $eligible[$generation] = $cached;
+    // 共享缓存兜底：未启用 APCu 时，仅靠 RuntimeCache 会让每个请求都重新
+    // 读取全部插件清单并重跑依赖/版本校验。这里补一层按插件代际隔离、
+    // 5 秒过期的共享缓存，与清单缓存窗口一致；命中后单请求只付出一次
+    // 缓存读取，而不是与插件数量成正比的清单读取。
+    $shared = read_cache($runtimeKey, 5);
+    if (is_array($shared) && is_array($shared[0] ?? null)) {
+        return $eligible[$generation] = $shared[0];
     }
 
     $enabled = array_column(extension_enabled_plugins(), null, 'name');
@@ -2258,7 +2262,7 @@ function extension_runtime_plugins(): array
             error_log('extension plugin '.$id.' skipped: a dependency is unavailable at runtime.');
         }
     } while ($changed);
-    \LiteBBS\Framework\RuntimeCache::put($runtimeKey, $plugins, 5);
+    write_cache($runtimeKey, [$plugins], 5);
     return $eligible[$generation] = $plugins;
 }
 

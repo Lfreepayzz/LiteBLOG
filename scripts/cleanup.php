@@ -79,9 +79,9 @@ if (is_dir($cache)) {
         $relative = str_replace('\\', '/', substr($item->getPathname(), strlen($cache) + 1));
         if ($item->isDir() && $item->getMTime() < $cutoff && preg_match('~^(?:inspect|install)-[a-f0-9]+$~', $relative)) {
             if (@rmdir($item->getPathname())) $removed++;
-        } elseif ($item->isFile() && $item->getMTime() < $cutoff && preg_match('~^(?:[a-f0-9]{64}\.cache\.[a-f0-9]+\.tmp|(?:inspect|install)-[a-f0-9]+/.+)$~', $relative)) {
+        } elseif ($item->isFile() && $item->getMTime() < $cutoff && preg_match('~^(?:[a-f0-9]{64}\.cache\.[a-f0-9]+\.tmp|mirror-[a-f0-9]{64}\.html\.[a-f0-9]+\.tmp|(?:inspect|install)-[a-f0-9]+/.+)$~', $relative)) {
             if (@unlink($item->getPathname())) $removed++;
-        } elseif ($item->isFile() && $item->getMTime() < $cacheValueCutoff && preg_match('~^(?:[a-f0-9]{64}\.cache|active-lock-[a-f0-9]{3,64}\.lock)$~', $relative)) {
+        } elseif ($item->isFile() && $item->getMTime() < $cacheValueCutoff && preg_match('~^(?:[a-f0-9]{64}\.cache|mirror-[a-f0-9]{64}\.html|active-lock-[a-f0-9]{3,64}\.lock)$~', $relative)) {
             // Cache keys are content-addressed; no active cache uses a value older
             // than two days, while long-lived asset hashes are rebuilt on demand.
             if (str_starts_with($item->getFilename(), 'active-lock-')) {
