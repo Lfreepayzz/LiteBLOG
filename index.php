@@ -19,7 +19,7 @@ if (PHP_VERSION_ID < 80100) { http_response_code(500); exit('LiteBBS requires PH
 $isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
     || (PHP_SAPI !== 'cli' && getenv('LITEBBS_HTTPS') === '1');
 $securityHeaders = [
-    "Content-Security-Policy: default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'self'; script-src 'self'; connect-src 'self' https:",
+    "Content-Security-Policy: default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'self'; script-src 'self'; connect-src 'self' https:; img-src 'self' data: blob: https:",
     'X-Frame-Options: DENY',
     'X-Content-Type-Options: nosniff',
     'Referrer-Policy: strict-origin-when-cross-origin',
