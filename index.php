@@ -19,7 +19,7 @@ if (PHP_VERSION_ID < 80100) { http_response_code(500); exit('LiteBBS requires PH
 $isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
     || (PHP_SAPI !== 'cli' && getenv('LITEBBS_HTTPS') === '1');
 $securityHeaders = [
-    "Content-Security-Policy: default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'self'; script-src 'self'; connect-src 'self' https:",
+    "Content-Security-Policy: default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'self'; script-src 'self'; connect-src 'self' https:; img-src 'self' data: blob: https:",
     'X-Frame-Options: DENY',
     'X-Content-Type-Options: nosniff',
     'Referrer-Policy: strict-origin-when-cross-origin',
@@ -141,20 +141,21 @@ if ($isHttps) $securityHeaders[] = 'Strict-Transport-Security: max-age=31536000;
     } else {
         $mirrorTtl = max(0, (int)$mirrorTtlEnv);
     }
+    $mirrorTtl = min(120, $mirrorTtl);
     $mirrorMethod = (string)($_SERVER['REQUEST_METHOD'] ?? 'GET');
-    if ($mirrorTtl > 0
+    if ($mirrorTtl > 0 && (string)getenv('LITEBBS_REDIS_HOST') === ''
         && ($mirrorMethod === 'GET' || $mirrorMethod === 'HEAD')
         && $_GET === []
         && !isset($_COOKIE['__Host-lbbs']) && !isset($_COOKIE['lbbs'])
         && stripos((string)($_SERVER['HTTP_CACHE_CONTROL'] ?? ''), 'no-cache') === false
         && stripos((string)($_SERVER['HTTP_PRAGMA'] ?? ''), 'no-cache') === false
         && is_file(__DIR__.'/database/install.lock')) {
-        $mirrorFile = __DIR__.'/cache/mirror-'.hash('sha256', $uriPath).'.html';
-        $mirrorMtime = @filemtime($mirrorFile);
-        if ($mirrorMtime !== false && $mirrorMtime >= time() - $mirrorTtl) {
-            $mirrorRaw = @file_get_contents($mirrorFile);
-            $mirrorSplit = is_string($mirrorRaw) ? strpos($mirrorRaw, "\n") : false;
-            $mirrorMeta = $mirrorSplit !== false ? json_decode(substr($mirrorRaw, 0, $mirrorSplit), true) : null;
+        $mirrorFile = __DIR__.'/cache/mirror-v2-'.hash('sha256', $uriPath).'.html';
+        $mirrorStream = @fopen($mirrorFile, 'rb');
+        if ($mirrorStream !== false) {
+            $mirrorStat = fstat($mirrorStream);
+            $mirrorLine = ($mirrorStat['mtime'] ?? 0) > time() - $mirrorTtl ? fgets($mirrorStream, 8192) : false;
+            $mirrorMeta = is_string($mirrorLine) && str_ends_with($mirrorLine, "\n") ? json_decode($mirrorLine, true) : null;
             $mirrorEtag = is_array($mirrorMeta) && is_string($mirrorMeta['e'] ?? null) ? $mirrorMeta['e'] : '';
             $mirrorCacheControl = is_array($mirrorMeta) && is_string($mirrorMeta['c'] ?? null) ? $mirrorMeta['c'] : '';
             // Validate the render's cache-version stamp against the same
@@ -171,7 +172,7 @@ if ($isHttps) $securityHeaders[] = 'Strict-Transport-Security: max-age=31536000;
                     }
                 }
             }
-            if ($mirrorSplit !== false && $mirrorEtag !== '' && $mirrorVersionsValid
+            if ($mirrorEtag !== '' && $mirrorVersionsValid
                 && !str_contains($mirrorEtag, "\r") && !str_contains($mirrorEtag, "\n")
                 && !str_contains($mirrorCacheControl, "\r") && !str_contains($mirrorCacheControl, "\n")) {
                 header('Content-Type: text/html; charset=UTF-8');
@@ -187,13 +188,16 @@ if ($isHttps) $securityHeaders[] = 'Strict-Transport-Security: max-age=31536000;
                         if ($mirrorCandidate === $mirrorEtag || $mirrorCandidate === 'W/'.$mirrorEtag) {
                             header('X-LiteBBS-Page-Cache: MIRROR-REVALIDATED');
                             http_response_code(304);
+                            fclose($mirrorStream);
                             exit;
                         }
                     }
                 }
-                if ($mirrorMethod !== 'HEAD') echo substr($mirrorRaw, $mirrorSplit + 1);
+                if ($mirrorMethod !== 'HEAD') fpassthru($mirrorStream);
+                fclose($mirrorStream);
                 exit;
             }
+            fclose($mirrorStream);
         }
     }
 }
@@ -327,7 +331,7 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
     $anonymous = $viewer === null;
     $themeAvailable = theme_effective_package($theme) !== null;
     $dynamicPage = extension_dynamic_read_page('home');
-    $cachePage = $anonymous && $themeAvailable && !$dynamicPage;
+    $cachePage = $anonymous && !$hasSessionCookie && $themeAvailable && !$dynamicPage;
     // The feed object cache key only depends on these three generations.
     // topics/plugins/theme-settings versions and the asset signature are needed
     // solely by the shared page-cache key, so signed-in readers skip them
@@ -345,31 +349,20 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
             json_encode($config['seo']??[], JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES) ?: '',
             theme_asset_signature($theme),
         ]));
-        $pageCacheKey='home-page:v10:'.$pageSize.':'.hash('sha256',$cursor).':'.$shellVersion.':'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['home-feed'].':'.(int)$versions['extension-read-pages'].':'.(int)$versions['plugins'].':'.(int)$versions['theme-settings:'.$theme];
+        $pageCacheKey='home-page:v11:'.$pageSize.':'.hash('sha256',$cursor."\0".request_raw_path()).':'.$shellVersion.':'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['home-feed'].':'.(int)$versions['extension-read-pages'].':'.(int)$versions['plugins'].':'.(int)$versions['theme-settings:'.$theme];
     }
-    if ($cachePage) {
-        // Browser caches hot anonymous pages for page_cache_browser_ttl() (default
-        // 120s); on revalidation the version-derived ETag answers 304 when unchanged.
-        $pageEtag = page_cache_etag($pageCacheKey);
-        header('Cache-Control: '.page_cache_control_value());
-        header('Vary: Cookie');
-        header('ETag: '.$pageEtag);
-        header('X-LiteBBS-Page-Cache: MISS');
-        if (page_cache_not_modified($pageEtag)) {
-            header('X-LiteBBS-Page-Cache: REVALIDATED');
-            return new \LiteBBS\Framework\Response('', 304);
-        }
-    } else {
+    if (!$cachePage) {
         $bypassReason = !$anonymous || $hasSessionCookie
             ? 'session'
             : (!$themeAvailable ? 'theme' : ($dynamicPage ? 'extension' : 'request'));
         header('Cache-Control: private, no-store');
         header('X-LiteBBS-Page-Cache: BYPASS; reason='.$bypassReason);
     }
-    if($cachePage&&($cachedPage=page_cache_read($pageCacheKey,120))!==null){
-        header('X-LiteBBS-Page-Cache: HIT');
-        html_mirror_store(request_raw_path(),$pageEtag,(string)($cachedPage[0]??''),$versions);
-        return new \LiteBBS\Framework\Response((string)($cachedPage[0]??''));
+    if ($cachePage && ($cachedPage = page_cache_read($pageCacheKey, 120, true)) !== null) {
+        $html = (string)($cachedPage[0] ?? '');
+        return page_cache_respond($html, $versions, 'HIT')
+            ? new \LiteBBS\Framework\Response($html)
+            : new \LiteBBS\Framework\Response('', 304);
     }
     $key='home:v7:'.$pageSize.':'.hash('sha256',$cursor).':'.(int)$versions['home-feed'].':'.(int)$versions['categories'].':'.(int)$versions['extension-read-pages'];
     $readContext = new ReadSelection('home', $pageSize + 1, null, $cursorData, isset($viewer['id']) ? (int)$viewer['id'] : null);
@@ -378,16 +371,10 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
     $categoryPolicies = extension_candidate_plugins('policies', 'category.view');
     $rows = $cursorData === null && $selection === null && $categoryPolicies === [] ? cached($key, 120, $loadRows) : $loadRows();
     $hasMore = count($rows) > $pageSize;
-    $nextCursor = '';
-    if ($hasMore) {
-        array_pop($rows);
-        $nextCursor = \LiteBBS\Application\FeedCursor::fromTopic(end($rows), ($cursorData['n'] ?? 1) + 1);
-        if ($selection === null && $categoryPolicies === []) {
-            \LiteBBS\Application\NumericPageCursor::rememberFeed($numberedPage + 1, $pageSize, $nextCursor);
-        }
-    }
+    if ($hasMore) array_pop($rows);
+    $hasMore = $hasMore && $numberedPage < \LiteBBS\Application\NumericPageCursor::MAX_COMPATIBILITY_PAGE;
     $rows = extension_transform_rows($readContext, $rows);
-    $nextUrl = $nextCursor === '' ? '' : home_page_url($numberedPage + 1);
+    $nextUrl = $hasMore ? home_page_url($numberedPage + 1) : '';
     $homeView = ['topics'=>$rows,'viewer'=>$viewer,'next_page'=>$hasMore ? $numberedPage + 1 : null];
     extension_preload('home.feed.items', $homeView);
     $topicCount = $selection === null || extension_has_slot_plugins('home.feed.before', 'home.feed.after') ? cached_topic_count('all') : null;
@@ -404,7 +391,10 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
     ob_start();
     page($numberedPage === 1 ? '首页' : '更多讨论', $body, '最新社区讨论', true);
     $html=(string)ob_get_clean();
-    if($cachePage){page_cache_write($pageCacheKey,[$html],120);html_mirror_store(request_raw_path(),$pageEtag,$html,$versions);}
+    if ($cachePage) {
+        page_cache_write($pageCacheKey, [$html], 120);
+        if (!page_cache_respond($html, $versions, 'MISS')) return new \LiteBBS\Framework\Response('', 304);
+    }
     return new \LiteBBS\Framework\Response($html);
 });
 register_application_routes($kernel->router);

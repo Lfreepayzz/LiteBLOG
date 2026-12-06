@@ -26,7 +26,7 @@ function extension_reserved_route_prefixes(): array {
 function extension_manifest_public_route_prefix(array $manifest): ?string {
     if (!array_key_exists('public_route_prefix', $manifest)) return null;
     $prefix = (string)$manifest['public_route_prefix'];
-    if (!preg_match('/^[a-z][a-z0-9-]{1,63}$/', $prefix) || in_array($prefix, extension_reserved_route_prefixes(), true)) throw new RuntimeException('Invalid public plugin route prefix.');
+    if (!preg_match('/^[a-z][a-z0-9-]{1,63}$/', $prefix) || in_array($prefix, extension_reserved_route_prefixes(), true) || preg_match('~^(?:forum|topic|category)-[0-9]+(?:-[0-9]+)?$~D', $prefix)) throw new RuntimeException('Invalid public plugin route prefix.');
     return $prefix;
 }
 
@@ -2309,6 +2309,7 @@ function extension_validate_public_plugin_route(string $id, array $methods, stri
 
 function extension_public_route_plugin(string $path): ?string
 {
+    if (preg_match('~^/(?:forum-[0-9]+|(?:topic|category)-[0-9]+(?:-[0-9]+)?)$~D', $path)) return null;
     if (!preg_match('~^/([a-z][a-z0-9-]{1,63})(?:/|$)~', $path, $match)) return null;
     $prefix = $match[1];
     // These built-in namespaces can never be valid V2 plugin prefixes. Avoid
@@ -3638,6 +3639,7 @@ final class PluginTaskContext
     {
         return h('UPDATE extension_jobs SET lease_until=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL ? SECOND) WHERE id=? AND lease_token=? AND completed_at IS NULL', [$this->leaseSeconds, $this->jobId, $this->leaseToken])->rowCount() === 1;
     }
+
 }
 
 function extension_schedule_tasks(?int $timestamp=null): int

@@ -1,9 +1,8 @@
 # These directives belong in Nginx's http block, before the server block.
 fastcgi_cache_path /var/cache/nginx/litebbs-html levels=1:2 keys_zone=litebbs_html:64m inactive=10m max_size=1g use_temp_path=off;
 fastcgi_cache_path /var/cache/nginx/litebbs-assets levels=1:2 keys_zone=litebbs_assets:16m inactive=1h max_size=512m use_temp_path=off;
-# HTML uses a very short Nginx micro-cache (2s) so hot anonymous pages stay
-# sub-millisecond without a long staleness window. After it expires the app's
-# versioned ETag answers 304 until a post/reply/edit changes the page version.
+# HTML caching honors the application's Cache-Control. The app validates
+# conditional requests against the actual HTML representation.
 # Assets use a separate zone so long-lived immutable files cannot evict HTML keys.
 map $request_method $litebbs_skip_method {
     default 1;
@@ -27,7 +26,11 @@ map $arg_v $litebbs_skip_asset_cache {
 # pool every dynamic request pays a fresh socket connect to PHP-FPM.
 upstream litebbs_php {
     server unix:/run/php/php8.2-fpm.sock;
-    keepalive 32;
+    # This is per Nginx worker. Keep their combined idle connections well
+    # below PHP-FPM pm.max_children, or FPM workers may wait on idle sockets.
+    keepalive 2;
+    keepalive_requests 500;
+    keepalive_timeout 5s;
 }
 
 # Copy this server block into your Nginx site configuration. Update the
@@ -192,9 +195,6 @@ server {
         fastcgi_cache_bypass $litebbs_skip_page_cache;
         fastcgi_no_cache $litebbs_skip_page_cache;
         fastcgi_cache_valid 200 120s;
-        # Anonymous topic views may set a view-dedupe cookie; it must not stop
-        # Nginx from caching the HTML (view dedupe also happens in Redis).
-        fastcgi_ignore_headers Set-Cookie;
         fastcgi_cache_lock on;
         fastcgi_cache_lock_timeout 1s;
         fastcgi_cache_background_update on;

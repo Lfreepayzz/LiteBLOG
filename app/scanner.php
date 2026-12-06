@@ -18,19 +18,17 @@ function extension_security_rules(): array
     ];
 }
 
-function extension_security_package_files(string $directory): array
+function extension_security_package_files(string $directory): Generator
 {
-    $files = [];
     $iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($directory, FilesystemIterator::SKIP_DOTS));
     foreach ($iterator as $entry) {
         $relative = str_replace('\\', '/', substr($entry->getPathname(), strlen($directory) + 1));
         if ($entry->isLink()) {
-            $files[] = ['path'=>$relative, 'error'=>'发现符号链接'];
+            yield ['path'=>$relative, 'error'=>'发现符号链接'];
             continue;
         }
-        if ($entry->isFile()) $files[] = ['path'=>$relative, 'file'=>$entry->getPathname()];
+        if ($entry->isFile()) yield ['path'=>$relative, 'file'=>$entry->getPathname()];
     }
-    return $files;
 }
 
 function extension_security_virustotal_config(): array
@@ -42,21 +40,31 @@ function extension_security_virustotal_config(): array
 
 function &extension_security_virustotal_request_state(): array
 {
-    static $state = ['requests'=>0, 'limit'=>4];
-    return $state;
+    $state =& request_cache_state();
+    $state['@scanner-online'] ??= ['requests'=>0, 'limit'=>4, 'deadline'=>hrtime(true) + 8_000_000_000];
+    return $state['@scanner-online'];
 }
 
 function extension_security_virustotal_malicious_threshold(): int { return 3; }
 
-function extension_security_virustotal_request(string $url, string $key, string $method='GET', ?string $body=null, array $headers=[]): array
+function extension_security_online_request(string $url, string $method, string $headers, string $body): array
 {
-    $headers = array_merge(['Accept: application/json', 'x-apikey: '.$key, 'User-Agent: LiteBBS-extension-scanner/1.0'], $headers);
-    $context = stream_context_create(['http'=>['method'=>$method, 'timeout'=>20, 'ignore_errors'=>true, 'header'=>implode("\r\n", $headers)."\r\n", 'content'=>$body ?? '']]);
-    $response = @file_get_contents($url, false, $context);
+    $state =& extension_security_virustotal_request_state();
+    $remaining = ($state['deadline'] - hrtime(true)) / 1e9;
+    if ($remaining <= 0 || $state['requests'] >= $state['limit']) return ['status'=>0, 'data'=>[], 'deferred'=>true];
+    ++$state['requests'];
+    $context = stream_context_create(['http'=>['method'=>$method, 'timeout'=>min(2.0, $remaining), 'follow_location'=>0, 'ignore_errors'=>true, 'header'=>$headers."\r\nConnection: close\r\n", 'content'=>$body]]);
+    $response = @file_get_contents($url, false, $context, 0, 1_048_576);
     $status = 0;
     foreach ($http_response_header ?? [] as $header) if (preg_match('~^HTTP/\S+\s+(\d{3})~', $header, $match)) { $status = (int)$match[1]; break; }
     $data = is_string($response) ? json_decode($response, true) : null;
     return ['status'=>$status, 'data'=>is_array($data) ? $data : []];
+}
+
+function extension_security_virustotal_request(string $url, string $key, string $method='GET', ?string $body=null, array $headers=[]): array
+{
+    $headers = array_merge(['Accept: application/json', 'x-apikey: '.$key, 'User-Agent: LiteBBS-extension-scanner/1.0'], $headers);
+    return extension_security_online_request($url, $method, implode("\r\n", $headers), $body ?? '');
 }
 
 function extension_security_virustotal_file(string $file, string $relative): array
@@ -65,23 +73,25 @@ function extension_security_virustotal_file(string $file, string $relative): arr
     if ($config['provider'] === 'malwarebazaar') return extension_security_malwarebazaar_file($file);
     if ($config['key'] === '') return ['state'=>'unconfigured'];
     $state =& extension_security_virustotal_request_state();
-    if ($state['requests'] >= $state['limit']) return ['state'=>'deferred'];
-    ++$state['requests'];
+    if ($state['requests'] >= $state['limit'] || hrtime(true) >= $state['deadline']) return ['state'=>'deferred'];
     $hash = @hash_file('sha256', $file);
     if (!is_string($hash)) return ['state'=>'error', 'message'=>'无法计算文件 SHA-256'];
     $lookup = extension_security_virustotal_request('https://www.virustotal.com/api/v3/files/'.$hash, $config['key']);
+    if (!empty($lookup['deferred'])) return ['state'=>'deferred'];
     if ($lookup['status'] === 200) {
         $attributes = $lookup['data']['data']['attributes'] ?? [];
         $stats = is_array($attributes['last_analysis_stats'] ?? null) ? $attributes['last_analysis_stats'] : [];
         return ['state'=>'known', 'hash'=>$hash, 'malicious'=>(int)($stats['malicious'] ?? 0), 'suspicious'=>(int)($stats['suspicious'] ?? 0), 'date'=>(int)($attributes['last_analysis_date'] ?? 0)];
     }
     if ($lookup['status'] === 404 && $config['upload_unknown']) {
-        $source = @file_get_contents($file);
-        if (!is_string($source) || strlen($source) > 33554432) return ['state'=>'error', 'hash'=>$hash, 'message'=>'未知文件无法上传或超过 VirusTotal 32 MiB 上传限制'];
+        if ($state['requests'] >= $state['limit'] || hrtime(true) >= $state['deadline']) return ['state'=>'deferred'];
+        $source = @file_get_contents($file, false, null, 0, 2_097_153);
+        if (!is_string($source) || strlen($source) > 2_097_152) return ['state'=>'error', 'hash'=>$hash, 'message'=>'未知文件无法上传或超过 2 MiB 扫描限制'];
         $boundary = '----LiteBBS'.bin2hex(random_bytes(12));
         $name = str_replace(['"', "\r", "\n"], '', basename($relative));
         $body = '--'.$boundary."\r\n".'Content-Disposition: form-data; name="file"; filename="'.$name.'"'."\r\nContent-Type: application/octet-stream\r\n\r\n".$source."\r\n--".$boundary."--\r\n";
         $upload = extension_security_virustotal_request('https://www.virustotal.com/api/v3/files', $config['key'], 'POST', $body, ['Content-Type: multipart/form-data; boundary='.$boundary]);
+        if (!empty($upload['deferred'])) return ['state'=>'deferred'];
         return ['state'=>$upload['status'] === 200 ? 'submitted' : 'error', 'hash'=>$hash, 'message'=>$upload['status'] === 200 ? '未知文件已提交 VirusTotal，等待在线分析完成后重新扫描查看结果。' : 'VirusTotal 未接受未知文件上传。'];
     }
     if ($lookup['status'] === 404) return ['state'=>'unknown', 'hash'=>$hash];
@@ -93,19 +103,16 @@ function extension_security_malwarebazaar_file(string $file): array
     $config = extension_security_virustotal_config();
     if ($config['malwarebazaar_key'] === '') return ['state'=>'unconfigured'];
     $state =& extension_security_virustotal_request_state();
-    if ($state['requests'] >= $state['limit']) return ['state'=>'deferred'];
-    ++$state['requests'];
+    if ($state['requests'] >= $state['limit'] || hrtime(true) >= $state['deadline']) return ['state'=>'deferred'];
     $hash = @hash_file('sha256', $file);
     if (!is_string($hash)) return ['state'=>'error', 'message'=>'无法计算文件 SHA-256'];
     $body = http_build_query(['query'=>'get_info', 'hash'=>$hash], '', '&');
-    $context = stream_context_create(['http'=>['method'=>'POST', 'timeout'=>20, 'ignore_errors'=>true, 'header'=>"Accept: application/json\r\nContent-Type: application/x-www-form-urlencoded\r\nAuth-Key: ". $config['malwarebazaar_key']."\r\nUser-Agent: LiteBBS-extension-scanner/1.0\r\n", 'content'=>$body]]);
-    $response = @file_get_contents('https://mb-api.abuse.ch/api/v1/', false, $context);
-    $status = 0;
-    foreach ($http_response_header ?? [] as $header) if (preg_match('~^HTTP/\S+\s+(\d{3})~', $header, $match)) { $status = (int)$match[1]; break; }
-    $data = is_string($response) ? json_decode($response, true) : null;
+    $lookup = extension_security_online_request('https://mb-api.abuse.ch/api/v1/', 'POST', "Accept: application/json\r\nContent-Type: application/x-www-form-urlencoded\r\nAuth-Key: ".$config['malwarebazaar_key']."\r\nUser-Agent: LiteBBS-extension-scanner/1.0", $body);
+    if (!empty($lookup['deferred'])) return ['state'=>'deferred'];
+    ['status'=>$status, 'data'=>$data] = $lookup;
     if ($status === 401 || $status === 403) return ['state'=>'error', 'hash'=>$hash, 'message'=>'MalwareBazaar API Key 缺失、无效或无权访问。'];
     if ($status === 429) return ['state'=>'error', 'hash'=>$hash, 'message'=>'MalwareBazaar API 请求频率受限，请稍后重试。'];
-    if (!is_array($data)) return ['state'=>'error', 'hash'=>$hash, 'message'=>'MalwareBazaar 未返回有效 JSON（HTTP '.$status.'）。'];
+    if ($data === []) return ['state'=>'error', 'hash'=>$hash, 'message'=>'MalwareBazaar 未返回有效 JSON（HTTP '.$status.'）。'];
     if (($data['query_status'] ?? '') === 'ok') {
         $sample = is_array($data['data'][0] ?? null) ? $data['data'][0] : [];
         return ['state'=>'known', 'hash'=>$hash, 'malicious'=>3, 'suspicious'=>0, 'date'=>strtotime((string)($sample['first_seen'] ?? '')) ?: 0, 'provider'=>'MalwareBazaar'];
@@ -142,7 +149,13 @@ function extension_security_scan_package(string $kind, string $name): array
             $result['compatibility'][] = '依赖声明无效：'.$error->getMessage();
         }
     }
+    $seen = $bytes = 0;
+    $rules = extension_security_rules();
     foreach (extension_security_package_files($directory) as $entry) {
+        if (++$seen > 500 || $bytes >= 32 * 1024 * 1024) {
+            $result['compatibility'][] = '已达到扫描文件数或总读取量上限，结果不完整。';
+            break;
+        }
         if (isset($entry['error'])) {
             $result['findings'][] = ['severity'=>'high', 'rule'=>'unsafe-link', 'file'=>$entry['path'], 'message'=>$entry['error']];
             continue;
@@ -153,13 +166,14 @@ function extension_security_scan_package(string $kind, string $name): array
             $result['findings'][] = ['severity'=>'medium', 'rule'=>'oversized-file', 'file'=>$entry['path'], 'message'=>'文件不可读取或超过 2 MiB 安全上限'];
             continue;
         }
-        $source = @file_get_contents($entry['file']);
-        if (!is_string($source)) {
+        $source = @file_get_contents($entry['file'], false, null, 0, 2_097_153);
+        if (!is_string($source) || strlen($source) > 2_097_152) {
             $result['findings'][] = ['severity'=>'medium', 'rule'=>'unreadable-file', 'file'=>$entry['path'], 'message'=>'文件无法读取'];
             continue;
         }
+        $bytes += strlen($source);
         $extension = strtolower(pathinfo($entry['path'], PATHINFO_EXTENSION));
-        foreach (extension_security_rules() as $rule) {
+        foreach ($rules as $rule) {
             if (!in_array($extension, $rule['extensions'], true)) continue;
             if (preg_match($rule['pattern'], $source) === 1) $result['findings'][] = ['severity'=>$rule['severity'], 'rule'=>$rule['id'], 'file'=>$entry['path'], 'message'=>$rule['label']];
         }
@@ -181,12 +195,17 @@ function extension_security_scan_package(string $kind, string $name): array
 function extension_security_scan_all(): array
 {
     $results = [];
+    $deadline = hrtime(true) + 12_000_000_000;
     foreach (['plugin'=>'plugins', 'theme'=>'templates'] as $kind=>$root) {
         $path = dirname(__DIR__).'/'.$root;
         if (!is_dir($path) || is_link($path)) continue;
         foreach (new DirectoryIterator($path) as $entry) {
             $name = $entry->getFilename();
             if ($entry->isDot() || !$entry->isDir() || !preg_match('/^[a-z][a-z0-9_-]{1,31}$/D', $name)) continue;
+            if (count($results) >= 50 || hrtime(true) >= $deadline) {
+                $results[array_key_last($results)]['compatibility'][] = '批量扫描已达到本轮预算；其余扩展请单独扫描。';
+                break 2;
+            }
             $results[] = extension_security_scan_package($kind, $name);
         }
     }

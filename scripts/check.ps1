@@ -134,11 +134,17 @@ Require-Text 'app/admin.php' 'function admin_schema_sync_report' 'Schema differe
 Require-Text 'app/admin.php' 'incremental-schema-sync' 'Admin database upgrade must audit schema synchronization.'
 Require-Text 'app/update.php' 'handle_admin_program_update' 'Program update handler is missing.'
 
-# Public and internal pagination must remain keyset-based. OFFSET and MySQL's
-# LIMIT offset,count both degrade as tables grow and are forbidden everywhere.
-$offsetPatterns = @('\bOFFSET\s+\d', '\bLIMIT\s+(?:\d+|\?)\s*,\s*(?:\d+|\?)')
+# Only the two hard-capped compatibility cursor lookups may use OFFSET.
+$offsetPatterns = @('\bOFFSET\s+(?:\d|\?|[''"].?\s*\.)', '\bLIMIT\s+(?:\d+|\?)\s*,\s*(?:\d+|\?)')
 foreach ($sourceFile in Get-ChildItem -LiteralPath $root -Recurse -File -Include '*.php', '*.sql') {
+    if ($sourceFile.Extension -notin @('.php', '.sql')) { continue }
     $source = [System.IO.File]::ReadAllText($sourceFile.FullName)
+    if ($sourceFile.FullName -eq (Join-Path $app 'core.php')) {
+        $source = [regex]::Replace($source, '(?s)final class NumericPageCursor\b.*?(?=\r?\nnamespace )', [System.Text.RegularExpressions.MatchEvaluator] {
+            param($match)
+            $match.Value.Replace('LIMIT 2 OFFSET ''.$offset', 'LIMIT 2')
+        })
+    }
     foreach ($pattern in $offsetPatterns) {
         if ($source -match $pattern) { throw "Offset pagination is forbidden: $($sourceFile.FullName)" }
     }
@@ -193,7 +199,7 @@ if (Test-Path -LiteralPath $themeRoot) {
 $php = Get-Command php -ErrorAction SilentlyContinue
 if ($php) {
     $lintFiles = @(
-        Get-Item -LiteralPath (Join-Path $root 'index.php'), (Join-Path $root 'install.php')
+        Get-Item -LiteralPath (Join-Path $root 'index.php'), (Join-Path $root 'install.php'), (Join-Path $root '404.php')
         Get-ChildItem -LiteralPath $app -File -Filter '*.php'
         Get-ChildItem -LiteralPath (Join-Path $root 'scripts') -File -Filter '*.php'
     )
@@ -207,6 +213,8 @@ if ($php) {
     }
     & $php.Source (Join-Path $PSScriptRoot 'check-extension-surfaces.php')
     if ($LASTEXITCODE -ne 0) { throw 'Extension surface checks failed.' }
+    & $php.Source (Join-Path $PSScriptRoot 'check-performance.php')
+    if ($LASTEXITCODE -ne 0) { throw 'Performance regression checks failed.' }
 } else {
     Write-Warning 'php was not found; PHP lint was skipped.'
 }
