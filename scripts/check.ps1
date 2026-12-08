@@ -135,9 +135,12 @@ Require-Text 'app/admin.php' 'incremental-schema-sync' 'Admin database upgrade m
 Require-Text 'app/update.php' 'handle_admin_program_update' 'Program update handler is missing.'
 
 # Only the two hard-capped compatibility cursor lookups may use OFFSET.
-$offsetPatterns = @('\bOFFSET\s+(?:\d|\?|[''"].?\s*\.)', '\bLIMIT\s+(?:\d+|\?)\s*,\s*(?:\d+|\?)')
-foreach ($sourceFile in Get-ChildItem -LiteralPath $root -Recurse -File -Include '*.php', '*.sql') {
+$offsetPatterns = @('(?<!\$)\bOFFSET\s+(?:\d|\?|[''"].?\s*\.)', '\bLIMIT\s+(?:\d+|\?)\s*,\s*(?:\d+|\?)')
+$sourceRoots = @($app, (Join-Path $root 'database'), (Join-Path $root 'plugins'), (Join-Path $root 'templates'), (Join-Path $root 'scripts'))
+foreach ($sourceFile in Get-ChildItem -LiteralPath $sourceRoots -Recurse -File -Include '*.php', '*.sql') {
     if ($sourceFile.Extension -notin @('.php', '.sql')) { continue }
+    # Integration checks may compare bounded cursors to an independent SQL reference.
+    if ($sourceFile.DirectoryName -eq $PSScriptRoot -and $sourceFile.Name -like 'check-*.php') { continue }
     $source = [System.IO.File]::ReadAllText($sourceFile.FullName)
     if ($sourceFile.FullName -eq (Join-Path $app 'core.php')) {
         $source = [regex]::Replace($source, '(?s)final class NumericPageCursor\b.*?(?=\r?\nnamespace )', [System.Text.RegularExpressions.MatchEvaluator] {
@@ -213,6 +216,8 @@ if ($php) {
     }
     & $php.Source (Join-Path $PSScriptRoot 'check-extension-surfaces.php')
     if ($LASTEXITCODE -ne 0) { throw 'Extension surface checks failed.' }
+    & $php.Source (Join-Path $PSScriptRoot 'check-extension-surfaces.php') --plugin-fixtures
+    if ($LASTEXITCODE -ne 0) { throw 'Plugin runtime regression fixtures failed.' }
     & $php.Source (Join-Path $PSScriptRoot 'check-performance.php')
     if ($LASTEXITCODE -ne 0) { throw 'Performance regression checks failed.' }
 } else {

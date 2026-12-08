@@ -104,6 +104,7 @@ if ($shareDays > 0 && is_dir($sharePackageRoot)) {
 }
 $cacheValueCutoff = time() - 172800;
 $cache = $root.'/cache';
+$removed += clean_old_cache_locks();
 if (is_dir($cache)) {
     $versionCutoff = time() - 14 * 86400;
     $directories = new RecursiveCallbackFilterIterator(new RecursiveDirectoryIterator($cache, FilesystemIterator::SKIP_DOTS),
@@ -114,9 +115,9 @@ if (is_dir($cache)) {
         $relative = str_replace('\\', '/', substr($item->getPathname(), strlen($cache) + 1));
         if ($item->isDir() && $item->getMTime() < $cutoff && preg_match('~^(?:inspect|install)-[a-f0-9]+$~', $relative)) {
             if (@rmdir($item->getPathname())) $removed++;
-        } elseif ($item->isFile() && $item->getMTime() < $cutoff && preg_match('~^(?:(?:[a-f0-9]{64}\.cache|mirror-(?:v2-)?[a-f0-9]{64}\.html|version-[a-f0-9]{64})\.[a-f0-9]+\.tmp|(?:inspect|install)-[a-f0-9]+/.+)$~', $relative)) {
+        } elseif ($item->isFile() && $item->getMTime() < $cutoff && preg_match('~^(?:(?:[a-f0-9]{64}\.cache|mirror-(?:v[23]-)?[a-f0-9]{64}\.html|version-[a-f0-9]{64})\.[a-f0-9]+\.tmp|(?:inspect|install)-[a-f0-9]+/.+)$~', $relative)) {
             if (@unlink($item->getPathname())) $removed++;
-        } elseif ($item->isFile() && $item->getMTime() < $cacheValueCutoff && preg_match('~^(?:[a-f0-9]{64}\.cache|mirror-(?:v2-)?[a-f0-9]{64}\.html|active-lock-[a-f0-9]{3,64}\.lock)$~', $relative)) {
+        } elseif ($item->isFile() && $item->getMTime() < $cacheValueCutoff && preg_match('~^(?:[a-f0-9]{64}\.cache|mirror-(?:v[23]-)?[a-f0-9]{64}\.html|active-lock-[a-f0-9]{3,64}\.lock)$~', $relative)) {
             // Cache keys are content-addressed; no active cache uses a value older
             // than two days, while long-lived asset hashes are rebuilt on demand.
             if (str_starts_with($item->getFilename(), 'active-lock-')) {

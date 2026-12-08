@@ -535,6 +535,28 @@ return;
 }
 
 
+final class AdminUserRoleService
+{
+    public function run(callable $operation): mixed
+    {
+        $pdo = db();
+        if ($pdo->inTransaction()) throw new RuntimeException('Admin role changes require their own transaction.');
+        $lockName = 'litebbs:admin-roles:'.substr(hash('sha256', (string)h('SELECT DATABASE()')->fetchColumn()), 0, 40);
+        if ((string)h('SELECT GET_LOCK(?, 5)', [$lockName])->fetchColumn() !== '1') fail(503, '用户权限操作繁忙，请稍后重试');
+        try {
+            return \LiteBBS\Application\transaction_manager()->run(static function () use ($operation): mixed {
+                // Role writers share the advisory lock. Reading this set without
+                // row locks avoids reversing the user lock order used by messages.
+                $activeAdmins = h('SELECT id FROM users WHERE role="admin" AND status="active" ORDER BY id')->fetchAll(PDO::FETCH_COLUMN);
+                return $operation($activeAdmins);
+            });
+        } finally {
+            try { h('SELECT RELEASE_LOCK(?)', [$lockName])->fetchColumn(); }
+            catch (Throwable $error) { error_log('admin role lock release failed: '.$error->getMessage()); }
+        }
+    }
+}
+
 // ===== admin-reports.php =====
 function handle_admin_reports(\LiteBBS\Framework\Request $request): void
 {
@@ -548,12 +570,14 @@ if ($method === 'POST') {
     $id = (int)($postInput['id'] ?? 0);
     $status = (string)($postInput['status'] ?? '');
     if (!in_array($status, ['reviewed', 'dismissed', 'remove_target'], true)) fail(400, '举报状态无效');
-    $invalidate = \LiteBBS\Application\transaction_manager()->run(static function () use ($id, $status, $actor): array {
+    $targetType = $status === 'remove_target' ? h('SELECT target_type FROM reports WHERE id=?', [$id])->fetchColumn() : null;
+    $review = static function (array $activeAdmins = []) use ($id, $status, $actor, $targetType): array {
     $invalidate = [];
     $events = [];
     $report = h('SELECT target_type,target_id,status FROM reports WHERE id=? FOR UPDATE', [$id])->fetch();
     if (!$report || $report['status'] !== 'open') fail(409, '举报已被处理');
     if ($status === 'remove_target') {
+        if ($report['target_type'] !== $targetType) fail(409, '举报目标已变更，请刷新后重试');
         if ($report['target_type'] === 'topic') {
             $topic = h('SELECT category_id FROM topics WHERE id=? AND status="normal" FOR UPDATE', [(int)$report['target_id']])->fetch();
             if ($topic) {
@@ -574,6 +598,8 @@ if ($method === 'POST') {
             }
         }
         elseif ($report['target_type'] === 'post') {
+            $parentId = h('SELECT topic_id FROM posts WHERE id=?', [(int)$report['target_id']])->fetchColumn();
+            if ($parentId !== false) h('SELECT id FROM topics WHERE id=? FOR UPDATE', [(int)$parentId])->fetchColumn();
             h('SELECT id FROM notification_outbox WHERE post_id=? AND processed_at IS NULL FOR UPDATE', [(int)$report['target_id']])->fetchAll();
             $post = h('SELECT p.id,p.topic_id,t.category_id FROM posts p JOIN topics t ON t.id=p.topic_id WHERE p.id=? AND p.status="normal" FOR UPDATE', [(int)$report['target_id']])->fetch();
             if ($post) {
@@ -601,10 +627,7 @@ if ($method === 'POST') {
             $targetId = (int)$report['target_id'];
             if ($targetId === (int)$actor['id']) fail(400, '不能停用当前管理员账号');
             $target = h('SELECT role,status FROM users WHERE id=? FOR UPDATE', [$targetId])->fetch();
-            if ($target && $target['role'] === 'admin' && $target['status'] === 'active') {
-                $activeAdmins = h('SELECT id FROM users WHERE role="admin" AND status="active" ORDER BY id FOR UPDATE')->fetchAll(PDO::FETCH_COLUMN);
-                if (count($activeAdmins) <= 1) fail(409, '至少必须保留一名启用中的管理员');
-            }
+            if (count($activeAdmins) - (int)($target && $target['role'] === 'admin' && $target['status'] === 'active') < 1) fail(409, '至少必须保留一名启用中的管理员');
             h('UPDATE users SET status="disabled" WHERE id=?', [$targetId]);
             h('DELETE FROM sessions WHERE user_id=?', [$targetId]);
             $invalidate[] = static function (): void { invalidate('users'); };
@@ -617,7 +640,10 @@ if ($method === 'POST') {
     foreach ($events as [$event, $payload]) extension_enqueue_async_event($event, $payload);
     extension_enqueue_async_event('report.reviewed', ['report_id'=>$id,'target_type'=>(string)$report['target_type'],'target_id'=>(int)$report['target_id'],'status'=>$status,'actor_id'=>(int)$actor['id']]);
     return $invalidate;
-    });
+    };
+    $invalidate = $targetType === 'user'
+        ? (new AdminUserRoleService())->run($review)
+        : \LiteBBS\Application\transaction_manager()->run(static fn(): array => $review());
     foreach ($invalidate as $invalidateCache) $invalidateCache();
     redirect('/admin/reports');
 }
@@ -1169,13 +1195,13 @@ if ($method === 'POST') {
         $status = (string)($post['status'] ?? 'active');
         $developer = isset($post['is_developer']) ? 1 : 0;
         if (!$id || $id === (int)$actor['id'] || !in_array($role, ['member', 'moderator', 'admin'], true) || !in_array($status, ['active', 'disabled'], true)) fail(400, '用户操作无效');
-        \LiteBBS\Application\transaction_manager()->run(static function () use ($id, $actor, $role, $status, $developer): void {
+        (new AdminUserRoleService())->run(static function (array $activeAdmins) use ($id, $actor, $role, $status, $developer): void {
             $target = h('SELECT role,status FROM users WHERE id=? FOR UPDATE', [$id])->fetch();
             if (!$target) fail(404, '用户不存在');
-            if (($role !== 'admin' || $status !== 'active') && $target['role'] === 'admin' && $target['status'] === 'active') {
-                $activeAdmins = h('SELECT id FROM users WHERE role="admin" AND status="active" ORDER BY id FOR UPDATE')->fetchAll(PDO::FETCH_COLUMN);
-                if (count($activeAdmins) <= 1) fail(409, '至少必须保留一名启用中的管理员');
-            }
+            $activeAdminCount = count($activeAdmins)
+                - (int)($target['role'] === 'admin' && $target['status'] === 'active')
+                + (int)($role === 'admin' && $status === 'active');
+            if ($activeAdminCount < 1) fail(409, '至少必须保留一名启用中的管理员');
             h('UPDATE users SET role=?,status=?,is_developer=? WHERE id=?', [$role, $status, $developer, $id]);
             h('DELETE FROM sessions WHERE user_id=?', [$id]);
             audit('user.updated', 'user', $id, ['role' => $role, 'status' => $status, 'is_developer' => $developer]);

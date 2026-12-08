@@ -694,7 +694,7 @@ function extension_dynamic_read_page(string $surface): bool
     static $memo = [];
     if (array_key_exists($memoKey, $memo)) return $memo[$memoKey];
 
-    $cacheKey = 'extension-dynamic-page:v1:'.$memoKey;
+    $cacheKey = 'extension-dynamic-page:v3:'.$memoKey;
     $runtime = null;
     if (\LiteBBS\Framework\RuntimeCache::get($cacheKey, $runtime) && is_bool($runtime)) {
         return $memo[$memoKey] = $runtime;
@@ -713,13 +713,18 @@ function extension_dynamic_read_page(string $surface): bool
 /** Uncached source of truth for {@see extension_dynamic_read_page()}. */
 function extension_dynamic_read_page_compute(string $surface): bool
 {
-    return extension_candidate_plugins('selection', $surface) !== []
+    return extension_candidate_plugins('middleware', 'request.before') !== []
+        || extension_candidate_plugins('boot', 'request.start') !== []
+        || extension_candidate_plugins('selection', $surface) !== []
         || extension_candidate_plugins('read_transform', $surface) !== []
         || extension_candidate_plugins('view', $surface) !== []
         || extension_candidate_plugins('view', 'pagination') !== []
         || extension_candidate_plugins('view', 'layout') !== []
         || extension_candidate_plugins('policies', 'category.view') !== []
         || extension_candidate_plugins('policies', 'topic.view') !== []
+        || extension_candidate_plugins('seo_providers', 'seo_providers') !== []
+        || ($surface === 'topic' && extension_candidate_plugins('post_views', 'post_views') !== [])
+        || (in_array($surface, ['home', 'category'], true) && extension_candidate_plugins('topic_lists', 'topic_lists') !== [])
         || extension_has_active_slots($surface)
         || ($surface === 'topic' && extension_candidate_plugins('filter', 'post.row') !== [])
         || extension_candidate_plugins('filter', 'view.document') !== [];
@@ -1229,11 +1234,20 @@ final class PluginAuthenticationRegistrar
 
 function extension_authentication_decision(array $user, array $request): AuthenticationDecision
 {
-    extension_runtime_load(null, 'authentication_providers', 'authentication_providers');
+    try {
+        $candidates = extension_candidate_plugins('authentication_providers', 'authentication_providers');
+        $loaded = extension_runtime_load(null, 'authentication_providers', 'authentication_providers');
+        foreach ($candidates as $record) {
+            $id = (string)$record['name'];
+            if (!isset($loaded[$id]) || extension_plugin_degraded($id)) return AuthenticationDecision::deny();
+        }
+    } catch (Throwable $error) {
+        return AuthenticationDecision::deny();
+    }
     $providers = array_values(extension_registry()['authentication_providers']);
     usort($providers, 'extension_compare_priority');
     foreach ($providers as $entry) {
-        if (extension_plugin_degraded($entry['plugin'])) continue;
+        if (extension_plugin_degraded($entry['plugin'])) return AuthenticationDecision::deny();
         $payload = [
             'user'=>plugin_viewer_summary($user),
             'request'=>[
@@ -1243,11 +1257,11 @@ function extension_authentication_decision(array $user, array $request): Authent
         ];
         try {
             $decision = extension_critical_callback($entry['plugin'], 'authentication provider', $entry['provider'], [$payload], 0);
+            if ($decision !== null && !$decision instanceof AuthenticationDecision) throw new RuntimeException('Authentication provider must return AuthenticationDecision or null.');
         } catch (Throwable $error) {
             return AuthenticationDecision::deny();
         }
         if ($decision === null) continue;
-        if (!$decision instanceof AuthenticationDecision) throw new RuntimeException('Authentication provider must return AuthenticationDecision or null.');
         if ($decision->state === 'challenge') extension_authentication_begin_challenge($entry['plugin'], (int)$user['id'], $decision->challengeUrl);
         return $decision;
     }
@@ -1508,13 +1522,20 @@ function extension_apply_delete_command(DeleteRequest $request, array $context):
 
 function extension_permits(string $ability, array|PolicyContext $context): bool
 {
-    // Authorization runs for every row/category/post; with no enabled plugin
-    // there is no policy that could deny the ability.
-    if (extension_runtime_plugins() === []) return true;
-    extension_runtime_load(null, 'policies', $ability);
+    try {
+        if (extension_runtime_plugins() === [] && extension_enabled_plugins() === []) return true;
+        $candidates = extension_candidate_plugins('policies', $ability);
+        $loaded = extension_runtime_load(null, 'policies', $ability);
+        foreach ($candidates as $record) {
+            $id = (string)$record['name'];
+            if (!isset($loaded[$id]) || extension_plugin_degraded($id)) return false;
+        }
+    } catch (Throwable $error) {
+        return false;
+    }
     $context = $context instanceof PolicyContext ? $context : new PolicyContext($ability, $context);
     foreach (extension_registry()['policies'][$ability] ?? [] as $entry) {
-        if (extension_plugin_degraded($entry['plugin'])) continue;
+        if (extension_plugin_degraded($entry['plugin'])) return false;
         try {
             $decision = extension_critical_callback($entry['plugin'], 'policy.'.$ability, $entry['handler'], [$context], 0);
             if (!in_array($decision, [null, true, false, PolicyDecision::Allow, PolicyDecision::Deny, PolicyDecision::Abstain], true)) {
@@ -1929,8 +1950,9 @@ final class PluginSettings
         h('UPDATE plugins SET config_json=? WHERE name=? AND enabled=1', [$json, $this->id]);
         if (!h('SELECT 1 FROM plugins WHERE name=? AND enabled=1', [$this->id])->fetchColumn()) throw new RuntimeException('Plugin configuration could not be saved.');
         $this->registry['plugins'][$this->id]['config'] = $config;
-        audit('plugin.config.updated', 'plugin', null, ['name'=>$this->id]);
+        invalidate('plugin-config:'.$this->id);
         extension_invalidate('plugins');
+        audit('plugin.config.updated', 'plugin', null, ['name'=>$this->id]);
     }
 }
 
@@ -1941,19 +1963,19 @@ final class PluginCache
     public function remember(string $key, int $ttl, callable $loader): mixed
     {
         $baseKey = $this->key($key);
-        $key = $baseKey.':'.cache_version($baseKey);
+        $configKey = 'plugin-config:'.$this->id;
+        $versions = cache_versions([$configKey, $baseKey]);
+        $key = $baseKey.':'.$versions[$configKey].':'.$versions[$baseKey];
         $state =& request_cache_state();
-        $existing = read_cache($key, max(1, min(86400, $ttl)));
-        if ($existing !== null) {
-            $state['@plugin-cache-hits:'.$this->id] = ((int)($state['@plugin-cache-hits:'.$this->id] ?? 0)) + 1;
-            return $existing['value'] ?? null;
-        }
-        $state['@plugin-cache-misses:'.$this->id] = ((int)($state['@plugin-cache-misses:'.$this->id] ?? 0)) + 1;
-        $value = cached($key, max(1, min(86400, $ttl)), static function () use ($loader): array {
+        $miss = false;
+        $value = cached($key, max(1, min(86400, $ttl)), function () use ($loader, &$miss, &$state): array {
+            $miss = true;
+            $state['@plugin-cache-misses:'.$this->id] = ((int)($state['@plugin-cache-misses:'.$this->id] ?? 0)) + 1;
             $loaded = $loader();
             if (!extension_config_value_valid($loaded)) throw new RuntimeException('Plugin cache values must be JSON-compatible.');
             return ['value'=>$loaded];
         });
+        if (!$miss) $state['@plugin-cache-hits:'.$this->id] = ((int)($state['@plugin-cache-hits:'.$this->id] ?? 0)) + 1;
         return $value['value'] ?? null;
     }
 
@@ -2013,8 +2035,36 @@ function &extension_registry(): array
 
 function extension_config_decode(string $json): array
 {
+    $cacheable = $json !== '' && strlen($json) <= 16384;
+    $state =& request_cache_state();
+    $cache =& $state['@extension-config-decoded'];
+    $cache ??= [];
+    if ($cacheable && isset($cache[$json])) {
+        // A successful decode also clears an earlier JSON error.
+        if (json_last_error() !== JSON_ERROR_NONE) json_decode('null', true);
+        return $cache[$json];
+    }
     $config = json_decode($json, true);
-    return is_array($config) ? $config : [];
+    $config = is_array($config) ? $config : [];
+    if ($cacheable && json_last_error() === JSON_ERROR_NONE) {
+        $cache[$json] = $config;
+        if (count($cache) > 128) unset($cache[array_key_first($cache)]);
+    }
+    return $config;
+}
+
+/** @internal One bounded owner for manifest fingerprints and their derived metadata. */
+function &extension_manifest_metadata(array $manifest): array
+{
+    $state =& request_cache_state();
+    $cache =& $state['@extension-manifest-metadata'];
+    $cache ??= [];
+    $id = is_string($manifest['id'] ?? null) ? $manifest['id'] : '';
+    // The ID selects a bucket only; live replacements must compare the complete array.
+    if (isset($cache[$id]) && $cache[$id]['manifest'] === $manifest) return $cache[$id];
+    $cache[$id] = ['manifest'=>$manifest, 'fingerprint'=>hash('sha256', serialize($manifest)), 'values'=>[]];
+    if (count($cache) > 128) unset($cache[array_key_first($cache)]);
+    return $cache[$id];
 }
 
 function extension_manifest_hook_keys(): array
@@ -2039,8 +2089,9 @@ function extension_compare_priority(array $a, array $b): int
 
 function extension_manifest_hooks(array $manifest, string $kind): array
 {
-    static $cache = [];
-    $key = $kind."\0".hash('sha256', serialize($manifest));
+    $metadata =& extension_manifest_metadata($manifest);
+    $cache =& $metadata['values'];
+    $key = $kind."\0".$metadata['fingerprint'];
     if (array_key_exists($key, $cache)) return $cache[$key];
     if ($kind === 'signals') return $cache[$key] = extension_manifest_signals($manifest, (string)($manifest['id'] ?? ''))['subscribes'];
     if ($kind === 'commands') return $cache[$key] = extension_manifest_named_capabilities($manifest, 'commands', PluginApiCapabilities::COMMANDS);
@@ -2244,7 +2295,7 @@ function extension_runtime_plugins(): array
                 throw new RuntimeException('Deployed plugin manifest must match the installed ID and version (deployed '.($manifest['id'] ?? '?').' '.(is_string($version) ? $version : '?').', installed '.$id.' '.(string)$record['version'].').');
             }
             if (!is_string($core) || !extension_supports_core($core)) throw new RuntimeException('Plugin is incompatible with this core version.');
-            $report = extension_dependency_report($id, $manifest, true, $versions);
+            $report = extension_dependency_report($id, $manifest, true, $versions, false);
             if (!$report['ok']) throw new RuntimeException(implode('；', $report['errors']));
             $dependencies[$id] = extension_manifest_relationships($manifest)['dependencies'];
             $plugins[$id] = $record;
@@ -2273,14 +2324,28 @@ function extension_candidate_plugins(string $kind, ?string $hook): array
     $scanKey = cache_version('plugins').':'.$kind;
     if (!isset($indexes[$scanKey])) {
         $built = [];
-        foreach (extension_runtime_plugins() as $id => $record) {
+        // Security declarations remain mandatory even when runtime eligibility fails.
+        $security = in_array($kind, ['policies', 'authentication_providers'], true);
+        foreach (($security ? extension_enabled_plugins() : extension_runtime_plugins()) as $record) {
+            $id = (string)$record['name'];
             try {
                 $manifest = extension_plugin_manifest($id);
                 if (!is_array($manifest)) throw new RuntimeException('Invalid plugin manifest.');
+                if ($security && (($manifest['schema'] ?? null) !== 1 || ($manifest['id'] ?? null) !== $id
+                    || ($manifest['version'] ?? null) !== ($record['version'] ?? null)
+                    || !is_array($manifest['requires'] ?? null) || !is_string($manifest['requires']['core'] ?? null)
+                    || !is_string($manifest['entry'] ?? null) || !is_string($manifest['class'] ?? null)
+                    || !is_array($manifest['permissions'] ?? null))) {
+                    throw new RuntimeException('Enabled security manifest is incomplete or does not match its registration.');
+                }
                 $hooks = extension_manifest_hooks($manifest, $kind);
                 foreach ($hooks as $declaredHook) $built[$declaredHook][] = $record;
             } catch (Throwable $error) {
                 error_log('extension manifest '.$id.' failed: '.$error->getMessage());
+                if ($security) {
+                    // An unreadable enabled manifest cannot prove the absence of a security provider.
+                    foreach (($kind === 'policies' ? PluginApiCapabilities::POLICIES : ['authentication_providers']) as $declaredHook) $built[$declaredHook][] = $record;
+                }
             }
         }
         $indexes[$scanKey] = $built;
@@ -2439,13 +2504,15 @@ function extension_runtime_load(?string $onlyPlugin = null, ?string $hookKind = 
 {
     static $loaded = [];
     $registry =& extension_registry();
-    $enabled = $hookKind === null ? extension_runtime_plugins() : extension_candidate_plugins($hookKind, $hook);
+    $runtimePlugins = extension_runtime_plugins();
+    $enabled = $hookKind === null ? $runtimePlugins : extension_candidate_plugins($hookKind, $hook);
     
     $root = dirname(__DIR__).'/plugins/';
     $registryChanged = false;
     foreach ($enabled as $record) {
         $id = (string)($record['name'] ?? '');
         if ($onlyPlugin !== null && $id !== $onlyPlugin) continue;
+        if (!isset($runtimePlugins[$id])) continue;
         if (isset($loaded[$id])) continue;
         $loaded[$id] = true;
         if (!preg_match('/^[a-z][a-z0-9_-]{1,31}$/', $id)) continue;
@@ -2512,11 +2579,17 @@ function extension_runtime_load(?string $onlyPlugin = null, ?string $hookKind = 
         }
     }
     if ($registryChanged) {
-        foreach (['boot','middleware','slots','renderers','filters','selections','read_transforms','views','commands','policies','post_action_providers','post_views','topic_title_suffixes'] as $kind) {
+        foreach (['boot','middleware','slots','renderers','filters','selections','read_transforms','views','commands','policies'] as $kind) {
             foreach ($registry[$kind] as &$entries) {
                 if (count($entries) > 1) usort($entries, 'extension_compare_priority');
             }
             unset($entries);
+        }
+        foreach (['post_views', 'topic_title_suffixes'] as $kind) {
+            if (count($registry[$kind]) > 1) usort($registry[$kind], 'extension_compare_priority');
+        }
+        if (count($registry['post_action_providers']) > 1) {
+            usort($registry['post_action_providers'], static fn(array $a, array $b): int => ($b['provider']->priority <=> $a['provider']->priority) ?: ($a['plugin'] <=> $b['plugin']));
         }
         if (count($registry['topic_list_columns']) > 1) {
             uasort($registry['topic_list_columns'], static fn(array $a, array $b): int => ($b['column']->priority <=> $a['column']->priority) ?: ($a['column']->id <=> $b['column']->id));
@@ -2633,7 +2706,7 @@ function extension_request_before(\LiteBBS\Framework\Request $request): ?\LiteBB
     if (extension_runtime_plugins() === []) return null;
     extension_runtime_load(null, 'middleware', 'request.before');
     foreach (extension_registry()['middleware']['request.before'] ?? [] as $entry) {
-        if (extension_plugin_degraded($entry['plugin'])) continue;
+        if (extension_plugin_degraded($entry['plugin'])) throw new RuntimeException('Plugin request middleware temporarily unavailable.');
         $started = microtime(true);
         try {
             $response = ($entry['handler'])($request, [
@@ -2651,10 +2724,14 @@ function extension_request_before(\LiteBBS\Framework\Request $request): ?\LiteBB
                 extension_plugin_failure($entry['plugin']);
             }
             if ($response instanceof \LiteBBS\Framework\Response) return $response;
+        } catch (\LiteBBS\Framework\ResponseHalt $halt) {
+            extension_metric_observe($entry['plugin'], 'middleware.request.before', (microtime(true) - $started) * 1000);
+            throw $halt;
         } catch (Throwable $error) {
             extension_metric_observe($entry['plugin'], 'middleware.request.before', (microtime(true) - $started) * 1000, 0, true);
             error_log('plugin request middleware '.$entry['plugin'].' failed: '.$error->getMessage());
             extension_plugin_failure($entry['plugin']);
+            throw new RuntimeException('Plugin request middleware failed.', 0, $error);
         }
     }
     return null;
@@ -2665,17 +2742,25 @@ function extension_request_boot(\LiteBBS\Framework\Request $request): void
     if (extension_runtime_plugins() === []) return;
     extension_runtime_load(null, 'boot', 'request.start');
     foreach (extension_registry()['boot']['request.start'] ?? [] as $entry) {
-        if (extension_plugin_degraded($entry['plugin'])) continue;
+        $security = in_array('security', extension_plugin_manifest($entry['plugin'])['permissions'] ?? [], true);
+        if (extension_plugin_degraded($entry['plugin'])) {
+            if ($security) throw new RuntimeException('Plugin request boot temporarily unavailable.');
+            continue;
+        }
         $started = microtime(true);
         try {
             ($entry['handler'])(['method'=>$request->method, 'path'=>$request->path, 'query'=>$request->query]);
             $elapsed = (microtime(true) - $started) * 1000;
             extension_metric_observe($entry['plugin'], 'boot.request.start', $elapsed);
             if ($elapsed > 10) extension_plugin_failure($entry['plugin']);
+        } catch (\LiteBBS\Framework\ResponseHalt $halt) {
+            extension_metric_observe($entry['plugin'], 'boot.request.start', (microtime(true) - $started) * 1000);
+            throw $halt;
         } catch (Throwable $error) {
             extension_metric_observe($entry['plugin'], 'boot.request.start', (microtime(true) - $started) * 1000, 0, true);
             error_log('plugin boot '.$entry['plugin'].' failed: '.$error->getMessage());
             extension_plugin_failure($entry['plugin']);
+            if ($security) throw new RuntimeException('Plugin request boot failed.', 0, $error);
         }
     }
 }
@@ -2704,50 +2789,13 @@ function extension_plugin_management_page(string $id, ?string $pageName = null, 
     return $pageName === null ? $fallback : null;
 }
 
-/**
- * Internal memo key for a repeated slot/preload view. Position is identified
- * by stable row ids instead of serialising post bodies, so large HTML payloads
- * never get copied for cache bookkeeping. Not part of the plugin API.
- */
-function extension_view_memo_key(string $prefix, array $view): string
-{
-    if (isset($view['post']['id'])) {
-        return $prefix.':p'.(int)$view['post']['id'].':f'.(int)($view['floor'] ?? 0);
-    }
-    $topicId = isset($view['topic']['id']) ? (int)$view['topic']['id'] : 0;
-    $range = '';
-    foreach (['posts', 'topics', 'notifications'] as $field) {
-        if (!isset($view[$field]) || !is_array($view[$field]) || !$view[$field]) continue;
-        $first = reset($view[$field]);
-        $last = end($view[$field]);
-        $range = ':'.count($view[$field]).':'
-            .(is_array($first) ? (int)($first['id'] ?? 0) : 0).'-'
-            .(is_array($last) ? (int)($last['id'] ?? 0) : 0);
-        break;
-    }
-    if ($topicId > 0) return $prefix.':t'.$topicId.$range;
-    if ($range !== '') return $prefix.':n'.$range;
-    try { return $prefix.':'.substr(hash('sha256', serialize($view)), 0, 16); }
-    catch (Throwable) { return $prefix; }
-}
-
 function extension_slot(string $slot, array $view = []): string
 {
-    // One slot renders at most once per request. Theme layouts and the core
-    // fallback layout both request global slots, while per-item slots repeat
-    // once per row; memoising stops the same renderer and its queries running
-    // twice for the same position.
-    static $perItemSlots = ['post.before'=>true, 'post.after-body'=>true, 'post.after'=>true];
     // Fail fast when nothing can render here. Sites without plugin slots then
     // avoid all per-post bookkeeping; declared link surfaces still render.
     $entries = extension_candidate_plugins('slot', $slot);
     $linkSurface = in_array($slot, ExtensionLink::SURFACES, true);
     if ($entries === [] && !$linkSurface) return '';
-
-    $state =& request_cache_state();
-    $memoKey = '@extension-slot:'.$slot;
-    if (isset($perItemSlots[$slot])) $memoKey = extension_view_memo_key($memoKey, $view);
-    if ($memoKey !== '' && array_key_exists($memoKey, $state)) return (string)$state[$memoKey];
 
     $registry =& extension_registry();
     extension_runtime_load(null, 'slot', $slot);
@@ -2770,19 +2818,13 @@ function extension_slot(string $slot, array $view = []): string
             extension_plugin_failure($entry['plugin']);
         }
     }
-    if ($memoKey !== '') $state[$memoKey] = $html;
     return $html;
 }
 
 function extension_preload(string $slot, array $view = []): void
 {
-    // Skip all bookkeeping when no plugin preloads this slot. This keeps the
-    // core read pages free of view hashing on sites without plugins.
+    // A later call can replace the surface's preload store, even for the same row IDs.
     if (extension_candidate_plugins('preload', $slot) === []) return;
-    $state =& request_cache_state();
-    $memoKey = extension_view_memo_key('@extension-preload:'.$slot, $view);
-    if (isset($state[$memoKey])) return;
-    $state[$memoKey] = true;
     extension_runtime_load(null, 'preload', $slot);
     foreach (extension_registry()['preloads'][$slot] ?? [] as $entry) {
         if (extension_plugin_degraded($entry['plugin'])) continue;
@@ -3248,7 +3290,10 @@ function plugin_apply_migrations(PDO $pdo,string $id,string $pluginDirectory,arr
         }
         $finish=$pdo->prepare('UPDATE plugins SET version=?,enabled=? WHERE name=?');$finish->execute([(string)$manifest['version'],$targetEnabled?1:0,$id]);
     }finally{$release=$pdo->prepare('SELECT RELEASE_LOCK(?)');$release->execute([$lockName]);}
-    if ($allowPending) extension_invalidate('plugins');
+    if ($allowPending) {
+        invalidate('plugin-config:'.$id);
+        extension_invalidate('plugins');
+    }
     return $applied;
 }
 
@@ -3303,8 +3348,9 @@ function extension_core_capabilities(): array
 
 function extension_manifest_relationships(array $manifest): array
 {
-    static $cache = [];
-    $key = hash('sha256', serialize($manifest));
+    $metadata =& extension_manifest_metadata($manifest);
+    $cache =& $metadata['values'];
+    $key = $metadata['fingerprint'];
     if (array_key_exists($key, $cache)) return $cache[$key];
     $result = ['dependencies'=>[], 'conflicts'=>[], 'integrations'=>[], 'capabilities'=>[]];
     foreach (array_keys($result) as $k) {
@@ -3330,7 +3376,7 @@ function extension_installed_plugin_versions(): array
     return $cache[$v] = $versions;
 }
 
-function extension_dependency_report(string $id, array $manifest, bool $requireEnabled = true, ?array $installed = null): array
+function extension_dependency_report(string $id, array $manifest, bool $requireEnabled = true, ?array $installed = null, bool $checkReverseConflicts = true): array
 {
     $relations = extension_manifest_relationships($manifest);
     $installed ??= extension_installed_plugin_versions();
@@ -3344,6 +3390,16 @@ function extension_dependency_report(string $id, array $manifest, bool $requireE
     foreach ($relations['conflicts'] as $conflict=>$constraint) {
         $record = $installed[$conflict] ?? null;
         if ($record && $record['enabled'] && ($constraint === '*' || extension_version_satisfies($record['version'], $constraint))) $errors[] = '与已启用插件 '.$conflict.' 冲突';
+    }
+    // Lifecycle mutations check both directions. Runtime eligibility already
+    // evaluates each installed manifest, so repeating the reverse scan is quadratic.
+    foreach ($checkReverseConflicts ? $installed : [] as $other=>$record) {
+        if ($other === $id || !$record['enabled']) continue;
+        $constraint = extension_manifest_relationships(extension_plugin_manifest($other) ?? [])['conflicts'][$id] ?? null;
+        if ($constraint !== null && ($constraint === '*' || extension_version_satisfies((string)($manifest['version'] ?? ''), $constraint))) {
+            $message = '与已启用插件 '.$other.' 冲突';
+            if (!in_array($message, $errors, true)) $errors[] = $message;
+        }
     }
     $capabilities = extension_core_capabilities();
     foreach ($relations['capabilities'] as $capability=>$constraint) {
@@ -3406,6 +3462,7 @@ function extension_apply_plugin_lifecycle(string $id, string $action, bool $pres
             plugin_set_enabled_state(db(), $id, false);
         }
     }
+    invalidate('plugin-config:'.$id);
     extension_invalidate('plugins');
     audit('plugin.'.$action, 'plugin', null, ['name'=>$id, 'preserve_data'=>$preserveData]);
 }
@@ -3544,6 +3601,7 @@ function extension_purge_plugin(string $id, bool $deleteDirectory = true, bool $
     } finally {
         h('SELECT RELEASE_LOCK(?)', [LITEBBS_PLUGIN_LIFECYCLE_LOCK]);
     }
+    invalidate('plugin-config:'.$id);
     extension_invalidate('plugins');
     if ($deleteDirectory) audit('plugin.purged', 'plugin', null, ['name'=>$id]);
 }
@@ -3658,10 +3716,12 @@ function extension_process_jobs(int $limit=100): int
         $lockAcquired = false;
         $db->beginTransaction();
         try {
-            // Claim fresh jobs first so the common path uses the ready-queue index.
-            // Expired leases are reclaimed only when no fresh work is available.
-            $job = h('SELECT id,plugin_name,task_name,idempotency_key,payload_json,attempts FROM extension_jobs WHERE completed_at IS NULL AND lease_until IS NULL AND available_at<=UTC_TIMESTAMP(6) ORDER BY available_at,id LIMIT 1 FOR UPDATE SKIP LOCKED')->fetch();
-            if (!$job) $job = h('SELECT id,plugin_name,task_name,idempotency_key,payload_json,attempts FROM extension_jobs WHERE completed_at IS NULL AND lease_until IS NOT NULL AND lease_until<=UTC_TIMESTAMP(6) AND available_at<=UTC_TIMESTAMP(6) ORDER BY lease_until,id LIMIT 1 FOR UPDATE SKIP LOCKED')->fetch();
+            // Reserve recovery turns even while new work keeps arriving.
+            $ready = 'SELECT id,plugin_name,task_name,idempotency_key,payload_json,attempts FROM extension_jobs WHERE completed_at IS NULL AND lease_until IS NULL AND available_at<=UTC_TIMESTAMP(6) ORDER BY available_at,id LIMIT 1 FOR UPDATE SKIP LOCKED';
+            $expired = 'SELECT id,plugin_name,task_name,idempotency_key,payload_json,attempts FROM extension_jobs WHERE completed_at IS NULL AND lease_until IS NOT NULL AND lease_until<=UTC_TIMESTAMP(6) AND available_at<=UTC_TIMESTAMP(6) ORDER BY lease_until,id LIMIT 1 FOR UPDATE SKIP LOCKED';
+            $recoverFirst = $i % 2 === 0;
+            $job = h($recoverFirst ? $expired : $ready)->fetch();
+            if (!$job) $job = h($recoverFirst ? $ready : $expired)->fetch();
             if (!$job) { $db->commit(); break; }
 
             $id = (string)$job['id'];

@@ -10,9 +10,9 @@
     }
   });
 
-  const topic = window.location.pathname.match(/^\/(?:t\/(\d+)|topic-(\d+)(?:-\d+)?)$/);
-  if (topic) {
-    const recordView = () => fetch(`/topic-views/${topic[1] || topic[2]}`, {
+  const topicId = document.querySelector('.topic-page-heading[data-topic-id]')?.dataset.topicId;
+  if (/^[1-9][0-9]*$/.test(topicId || '')) {
+    const recordView = () => fetch(`/topic-views/${topicId}`, {
       method: 'POST',
       credentials: 'same-origin',
     }).catch(() => {});

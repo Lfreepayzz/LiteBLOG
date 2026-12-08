@@ -188,7 +188,8 @@ server {
         # 120s cache for anonymous HTML, matching the app's page_cache_browser_ttl();
         # logged-in requests bypass via the lbbs/__Host-lbbs cookie map and the app's
         # private, no-store header. Stale responses are served while a background
-        # refresh updates the cache, so visitors never wait on regeneration.
+        # refresh updates an existing cached response. A cold cache still waits
+        # for generation and may return BUSY/503; measure that case separately.
         fastcgi_cache litebbs_html;
         fastcgi_cache_key "$scheme$request_method$host$request_uri";
         fastcgi_cache_methods GET HEAD;

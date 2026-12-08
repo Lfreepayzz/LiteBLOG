@@ -28,35 +28,25 @@ $securityHeaders = [
 ];
 if ($isHttps) $securityHeaders[] = 'Strict-Transport-Security: max-age=31536000; includeSubDomains';
 
-// Static asset fast-path: serve plugin/core assets straight from disk before
+// Static asset fast-path: serve core/theme assets straight from disk before
 // the framework boots. Without this, every small CSS/JS request would load
 // ~490 KB of framework PHP (kernel + core + plugin + template), which is the
 // dominant cost on setups where the web server routes these URLs to PHP or
 // OPcache is disabled.
-// Theme CSS/JS deliberately does NOT take this path: it must go through
-// theme_asset_response() so only assets declared in theme.json are served.
-// Security: names are whitelisted by regex (no path separators); nested plugin
-// paths are confined to their plugin directory via a realpath prefix check; only
-// static MIME types are served. Dynamic responses (_common bundles) and unknown
-// file types fall through to the normal framework boot unchanged.
-{
-    $uriPath = parse_url((string)($_SERVER['REQUEST_URI'] ?? '/'), PHP_URL_PATH);
-    if (!is_string($uriPath) || $uriPath === '') {
-        $uriPath = '/';
-    }
+// Plugin assets must go through extension_plugin_asset_response() so enabled
+// state, manifest validity and asset declarations remain authoritative.
+// Security: names are whitelisted by regex (no path separators); theme assets
+// must be declared in theme.json and confined to their theme directory. Only
+// GET/HEAD requests and static MIME types can use this path.
+$uriPath = parse_url((string)($_SERVER['REQUEST_URI'] ?? '/'), PHP_URL_PATH);
+if (!is_string($uriPath) || $uriPath === '') {
+    $uriPath = '/';
+}
+$assetMethod = (string)($_SERVER['REQUEST_METHOD'] ?? 'GET');
+if ($assetMethod === 'GET' || $assetMethod === 'HEAD') {
     $root = __DIR__;
     $candidate = null;
-    if (preg_match('~^/plugin-assets/([a-z][a-z0-9_-]{1,31})/(.+)$~', $uriPath, $m) && $m[1] !== '_common') {
-        $base = $root.'/plugins/'.$m[1];
-        $realBase = realpath($base);
-        if ($realBase !== false && is_dir($realBase)) {
-            $try = $base.'/'.ltrim($m[2], '/');
-            $real = is_file($try) ? realpath($try) : false;
-            if ($real !== false && str_starts_with($real, $realBase.DIRECTORY_SEPARATOR)) {
-                $candidate = $real;
-            }
-        }
-    } elseif (preg_match('~^/theme-assets/([a-z][a-z0-9_-]{1,31})/([A-Za-z0-9][A-Za-z0-9._-]*\.(?:css|js))$~', $uriPath, $m)) {
+    if (preg_match('~^/theme-assets/([a-z][a-z0-9_-]{1,31})/([A-Za-z0-9][A-Za-z0-9._-]*\.(?:css|js))$~', $uriPath, $m)) {
         // Theme CSS/JS is the largest asset on every page. Booting the whole
         // framework just to stream it costs ~25ms without OPcache, so validate
         // the declaration from theme.json and stream it here instead. The
@@ -106,14 +96,25 @@ if ($isHttps) $securityHeaders[] = 'Strict-Transport-Security: max-age=31536000;
             foreach ($securityHeaders as $header) header($header);
             header('ETag: '.$etag);
             header('Last-Modified: '.gmdate('D, d M Y H:i:s', $mtime).' GMT');
-            $inm = (string)($_SERVER['HTTP_IF_NONE_MATCH'] ?? '');
-            $ims = isset($_SERVER['HTTP_IF_MODIFIED_SINCE']) ? strtotime((string)$_SERVER['HTTP_IF_MODIFIED_SINCE']) : false;
-            if (($inm !== '' && hash_equals($etag, $inm)) || ($ims !== false && $ims >= $mtime)) {
+            $notModified = false;
+            if (isset($_SERVER['HTTP_IF_NONE_MATCH'])) {
+                foreach (explode(',', (string)$_SERVER['HTTP_IF_NONE_MATCH']) as $etagCandidate) {
+                    $etagCandidate = trim($etagCandidate);
+                    if ($etagCandidate === '*' || $etagCandidate === $etag || $etagCandidate === 'W/'.$etag) {
+                        $notModified = true;
+                        break;
+                    }
+                }
+            } else {
+                $ims = isset($_SERVER['HTTP_IF_MODIFIED_SINCE']) ? strtotime((string)$_SERVER['HTTP_IF_MODIFIED_SINCE']) : false;
+                $notModified = $ims !== false && $ims >= $mtime;
+            }
+            if ($notModified) {
                 http_response_code(304);
                 exit;
             }
             header('Content-Type: '.$mimeMap[$ext]);
-            if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'HEAD') {
+            if ($assetMethod !== 'HEAD') {
                 readfile($candidate);
             }
             exit;
@@ -150,7 +151,7 @@ if ($isHttps) $securityHeaders[] = 'Strict-Transport-Security: max-age=31536000;
         && stripos((string)($_SERVER['HTTP_CACHE_CONTROL'] ?? ''), 'no-cache') === false
         && stripos((string)($_SERVER['HTTP_PRAGMA'] ?? ''), 'no-cache') === false
         && is_file(__DIR__.'/database/install.lock')) {
-        $mirrorFile = __DIR__.'/cache/mirror-v2-'.hash('sha256', $uriPath).'.html';
+        $mirrorFile = __DIR__.'/cache/mirror-v3-'.hash('sha256', $uriPath).'.html';
         $mirrorStream = @fopen($mirrorFile, 'rb');
         if ($mirrorStream !== false) {
             $mirrorStat = fstat($mirrorStream);
@@ -185,7 +186,7 @@ if ($isHttps) $securityHeaders[] = 'Strict-Transport-Security: max-age=31536000;
                 if ($mirrorInm !== '') {
                     foreach (explode(',', $mirrorInm) as $mirrorCandidate) {
                         $mirrorCandidate = trim($mirrorCandidate);
-                        if ($mirrorCandidate === $mirrorEtag || $mirrorCandidate === 'W/'.$mirrorEtag) {
+                        if ($mirrorCandidate === '*' || $mirrorCandidate === $mirrorEtag || $mirrorCandidate === 'W/'.$mirrorEtag) {
                             header('X-LiteBBS-Page-Cache: MIRROR-REVALIDATED');
                             http_response_code(304);
                             fclose($mirrorStream);
@@ -204,10 +205,8 @@ if ($isHttps) $securityHeaders[] = 'Strict-Transport-Security: max-age=31536000;
 
 require __DIR__.'/app/kernel.php';
 
-// PHP-FPM workers are long-lived: function-static request state would persist
-// across requests without this reset, leaking the authenticated user/CSRF token
-// between visitors, hiding cache invalidations from other workers, and growing
-// worker memory without bound. Clear it before any request code runs.
+// Clear explicitly owned cache state before dispatch; PHP-FPM also resets
+// userland statics at the end of each request.
 reset_request_scoped_cache();
 
 if (!extension_loaded('mbstring')) { http_response_code(500); exit('LiteBBS requires the mbstring extension.'); }
@@ -337,7 +336,7 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
     // solely by the shared page-cache key, so signed-in readers skip them
     // entirely (the topic route follows the same rule).
     $versions=cache_versions($cachePage
-        ? ['topics','categories','home-feed','extension-read-pages','plugins','theme-settings:'.$theme]
+        ? ['topics','categories','home-feed','extension-read-pages','plugins','theme-settings:'.$theme,'page-shell','settings','permalink']
         : ['categories','home-feed','extension-read-pages']);
     $pageCacheKey='';
     if ($cachePage) {
@@ -348,8 +347,9 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
             (string)($config['locale']??'zh-CN'),
             json_encode($config['seo']??[], JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES) ?: '',
             theme_asset_signature($theme),
+            (string)$versions['page-shell'], (string)$versions['settings'], (string)$versions['permalink'],
         ]));
-        $pageCacheKey='home-page:v11:'.$pageSize.':'.hash('sha256',$cursor."\0".request_raw_path()).':'.$shellVersion.':'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['home-feed'].':'.(int)$versions['extension-read-pages'].':'.(int)$versions['plugins'].':'.(int)$versions['theme-settings:'.$theme];
+        $pageCacheKey='home-page:v12:'.$pageSize.':'.hash('sha256',$cursor."\0".request_raw_path()).':'.$shellVersion.':'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['home-feed'].':'.(int)$versions['extension-read-pages'].':'.(int)$versions['plugins'].':'.(int)$versions['theme-settings:'.$theme];
     }
     if (!$cachePage) {
         $bypassReason = !$anonymous || $hasSessionCookie
@@ -377,17 +377,18 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
     $nextUrl = $hasMore ? home_page_url($numberedPage + 1) : '';
     $homeView = ['topics'=>$rows,'viewer'=>$viewer,'next_page'=>$hasMore ? $numberedPage + 1 : null];
     extension_preload('home.feed.items', $homeView);
-    $topicCount = $selection === null || extension_has_slot_plugins('home.feed.before', 'home.feed.after') ? cached_topic_count('all') : null;
+    $topicCount = extension_has_slot_plugins('home.feed.before', 'home.feed.after') ? cached_topic_count('all') : null;
     if ($topicCount !== null) $homeView['topic_count'] = $topicCount;
-    $body='<header class="home-heading"><div><h1>讨论</h1></div>'.($viewer?'<a class="feed-create" href="/new">发布主题</a>':'<a class="feed-create" href="/login">登录</a>').'</header>'.extension_slot('home.feed.before',$homeView).'<section class="topic-feed" aria-label="主题列表">';
-    if(!$rows)$body.='<div class="topic-empty"><h2>暂无主题</h2><a href="'.($viewer?'/new':'/login').'">'.($viewer?'发布主题':'登录后发布').' →</a></div>';
-    foreach ($rows as $topic) $body .= topic_feed_item_html($topic, $viewer, 'home', true);
     $pagination = ['context'=>'home','page_size'=>$pageSize,'first_url'=>'/','current_page'=>$numberedPage,'has_more'=>$hasMore,'next_url'=>$nextUrl];
-    $pagination += \LiteBBS\Application\Pagination::forView($numberedPage, $selection === null ? $topicCount : null, $pageSize, '/', '/forum');
+    $pagination += \LiteBBS\Application\Pagination::forView($numberedPage, $selection === null ? cached_topic_count('pagination', null, $pageSize * \LiteBBS\Application\NumericPageCursor::MAX_COMPATIBILITY_PAGE) : null, $pageSize, '/', '/forum');
     $paginationHtml = theme_render_standard('pagination',['pagination'=>$pagination],static fn(array $view): string => template_pagination_fallback($view['pagination']));
-    $body.='</section>'.extension_slot('home.feed.after',$homeView).$paginationHtml;
-    $coreBody = $body;
-    $body = theme_render_page('home', ['topics'=>$rows, 'viewer'=>$viewer, 'pagination'=>ThemeTrustedHtml::fromCore($paginationHtml)], static fn(array $view): string => $coreBody);
+    $body = theme_render_page('home', ['topics'=>$rows, 'viewer'=>$viewer, 'pagination'=>ThemeTrustedHtml::fromCore($paginationHtml)], static function (array $view) use ($homeView): string {
+        $viewer = $view['viewer'];
+        $body='<header class="home-heading"><div><h1>讨论</h1></div>'.($viewer?'<a class="feed-create" href="/new">发布主题</a>':'<a class="feed-create" href="/login">登录</a>').'</header>'.extension_slot('home.feed.before',$homeView).'<section class="topic-feed" aria-label="主题列表">';
+        if(!$view['topics'])$body.='<div class="topic-empty"><h2>暂无主题</h2><a href="'.($viewer?'/new':'/login').'">'.($viewer?'发布主题':'登录后发布').' →</a></div>';
+        foreach ($view['topics'] as $topic) $body .= topic_feed_item_html($topic, $viewer, 'home', true);
+        return $body.'</section>'.extension_slot('home.feed.after',$homeView).$view['pagination'];
+    });
     ob_start();
     page($numberedPage === 1 ? '首页' : '更多讨论', $body, '最新社区讨论', true);
     $html=(string)ob_get_clean();

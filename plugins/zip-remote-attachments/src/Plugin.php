@@ -39,13 +39,15 @@ function zip_attachment_preload(array $view, PluginPreloadContext $preload): voi
     $posts = $view['posts'] ?? []; $viewer = $view['viewer'] ?? null;
     $ids = array_values(array_unique(array_map(static fn(array $post): int => (int)$post['id'], $posts)));
     if (!$ids) return;
-    $marks = implode(',', array_fill(0, count($ids), '?'));
     $files = [];
     $grants = [];
-    foreach (h('SELECT id,post_id,user_id,source_kind,storage_name,remote_url,original_name,file_size,sha256,access_mode,point_cost,status,created_at FROM plg_zip_remote_attachments_files WHERE post_id IN ('.$marks.') AND status="active" ORDER BY id', $ids)->fetchAll() as $file) $files[(int)$file['post_id']][] = $file;
-    // 绝大多数主题没有附件；此时跳过第二项授权查询，避免登录访客在
-    // 主题页多付一次无效的数据库往返。
-    if ($viewer && $files) foreach (h('SELECT attachment_id FROM plg_zip_remote_attachments_grants WHERE user_id=? AND attachment_id IN (SELECT id FROM plg_zip_remote_attachments_files WHERE post_id IN ('.$marks.') AND status="active")', array_merge([(int)$viewer['id']], $ids))->fetchAll(PDO::FETCH_COLUMN) as $attachmentId) $grants[(int)$attachmentId] = true;
+    foreach (array_chunk($ids, 500) as $chunk) {
+        $marks = implode(',', array_fill(0, count($chunk), '?'));
+        $chunkFiles = h('SELECT id,post_id,user_id,source_kind,storage_name,remote_url,original_name,file_size,sha256,access_mode,point_cost,status,created_at FROM plg_zip_remote_attachments_files WHERE post_id IN ('.$marks.') AND status="active" ORDER BY id', $chunk)->fetchAll();
+        foreach ($chunkFiles as $file) $files[(int)$file['post_id']][] = $file;
+        // Skip grant lookups for chunks without attachments.
+        if ($viewer && $chunkFiles) foreach (h('SELECT attachment_id FROM plg_zip_remote_attachments_grants WHERE user_id=? AND attachment_id IN (SELECT id FROM plg_zip_remote_attachments_files WHERE post_id IN ('.$marks.') AND status="active")', array_merge([(int)$viewer['id']], $chunk))->fetchAll(PDO::FETCH_COLUMN) as $attachmentId) $grants[(int)$attachmentId] = true;
+    }
     $preload->put('attachments', ['files'=>$files, 'grants'=>$grants]);
 }
 
@@ -91,23 +93,34 @@ function zip_attachment_create(array $event): void
     $prepared=$cache['prepared'][$key]??null;
     if (!is_array($prepared)) return;
     $storage = null;
-    $storedPath = null;
-    try {
-        if ($prepared['kind'] === 'upload') {
-            // Keep the quota check and record insertion under the same user-row
-            // lock so concurrent topic submissions cannot exceed the quota.
-            zip_attachment_check_user_quota((int)$event['user']['id'], (int)$prepared['size']);
-            $directory = dirname(__DIR__, 3).'/uploads/plugin-zip';
-            if (!is_dir($directory) && !mkdir($directory, 0750, true) && !is_dir($directory)) fail(500, '插件附件目录不可用');
-            $storage = bin2hex(random_bytes(32));
-            $storedPath = $directory.'/'.$storage;
-            if (!move_uploaded_file((string)$prepared['tmp_name'], $storedPath)) fail(500, 'ZIP 文件保存失败');
-        }
-        h('INSERT INTO plg_zip_remote_attachments_files(post_id,user_id,source_kind,storage_name,remote_url,original_name,file_size,sha256,access_mode,point_cost,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP(6))', [(int)$event['post_id'], (int)$event['user']['id'], $prepared['kind'], $storage, $prepared['remote'] ?: null, $prepared['name'], $prepared['size'], $prepared['hash'], $prepared['mode'], $prepared['mode'] === 'points' ? $prepared['points'] : 0]);
-    } catch (Throwable $error) {
-        if ($storedPath !== null) @unlink($storedPath);
-        throw $error;
+    if ($prepared['kind'] === 'upload') {
+        // Keep the quota check and record insertion under the same user-row
+        // lock so concurrent topic submissions cannot exceed the quota.
+        zip_attachment_check_user_quota((int)$event['user']['id'], (int)$prepared['size']);
+        $directory = dirname(__DIR__, 3).'/uploads/plugin-zip';
+        if (!is_dir($directory) && !mkdir($directory, 0750, true) && !is_dir($directory)) fail(500, '插件附件目录不可用');
+        $storage = bin2hex(random_bytes(32));
+        $storedPath = $directory.'/'.$storage;
+        $postId = (int)$event['post_id'];
+        $database = db();
+        // The enclosing transaction can fail after this listener returns.
+        // Inspect only this request's upload, after normal commit/rollback.
+        register_shutdown_function(static function () use ($database, $postId, $storage, $storedPath): void {
+            try {
+                if ($database->inTransaction()) return;
+                $statement = $database->prepare('SELECT 1 FROM plg_zip_remote_attachments_files WHERE post_id=? AND storage_name=? LIMIT 1');
+                $statement->execute([$postId, $storage]);
+                if ($statement->fetchColumn() === false && is_file($storedPath) && !@unlink($storedPath)) {
+                    throw new RuntimeException('Unable to remove unreferenced ZIP upload.');
+                }
+            } catch (Throwable $error) {
+                // Connection/commit uncertainty must never remove a referenced file.
+                error_log('ZIP upload cleanup deferred: '.$error->getMessage());
+            }
+        });
+        if (!move_uploaded_file((string)$prepared['tmp_name'], $storedPath)) fail(500, 'ZIP 文件保存失败');
     }
+    h('INSERT INTO plg_zip_remote_attachments_files(post_id,user_id,source_kind,storage_name,remote_url,original_name,file_size,sha256,access_mode,point_cost,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP(6))', [(int)$event['post_id'], (int)$event['user']['id'], $prepared['kind'], $storage, $prepared['remote'] ?: null, $prepared['name'], $prepared['size'], $prepared['hash'], $prepared['mode'], $prepared['mode'] === 'points' ? $prepared['points'] : 0]);
 }
 
 function zip_attachment_grant_reply(array $event): void
@@ -175,7 +188,9 @@ function zip_attachment_mark_posts_removed(array $postIds): void
 {
     $postIds = array_values(array_unique(array_filter(array_map('intval', $postIds), static fn(int $id): bool => $id > 0)));
     if (!$postIds) return;
-    h('UPDATE plg_zip_remote_attachments_files SET status="removed" WHERE status="active" AND post_id IN ('.implode(',', array_fill(0, count($postIds), '?')).')', $postIds);
+    foreach (array_chunk($postIds, 500) as $chunk) {
+        h('UPDATE plg_zip_remote_attachments_files SET status="removed" WHERE status="active" AND post_id IN ('.implode(',', array_fill(0, count($chunk), '?')).')', $chunk);
+    }
 }
 
 /** The asynchronous deletion events run only after the enclosing post/topic transaction commits. */
@@ -183,14 +198,16 @@ function zip_attachment_delete_removed_files(array $postIds): void
 {
     $postIds = array_values(array_unique(array_filter(array_map('intval', $postIds), static fn(int $id): bool => $id > 0)));
     if (!$postIds) return;
-    $files = h('SELECT id,storage_name FROM plg_zip_remote_attachments_files WHERE status="removed" AND post_id IN ('.implode(',', array_fill(0, count($postIds), '?')).') FOR UPDATE', $postIds)->fetchAll();
     $directory = dirname(__DIR__, 3).'/uploads/plugin-zip';
-    foreach ($files as $file) {
-        $storage = basename((string)$file['storage_name']);
-        if ($storage !== '' && is_file($directory.'/'.$storage) && !@unlink($directory.'/'.$storage)) {
-            throw new RuntimeException('Unable to remove ZIP attachment storage.');
+    foreach (array_chunk($postIds, 500) as $chunk) {
+        $files = h('SELECT id,storage_name FROM plg_zip_remote_attachments_files WHERE status="removed" AND post_id IN ('.implode(',', array_fill(0, count($chunk), '?')).') FOR UPDATE', $chunk)->fetchAll();
+        foreach ($files as $file) {
+            $storage = basename((string)$file['storage_name']);
+            if ($storage !== '' && is_file($directory.'/'.$storage) && !@unlink($directory.'/'.$storage)) {
+                throw new RuntimeException('Unable to remove ZIP attachment storage.');
+            }
+            h('DELETE FROM plg_zip_remote_attachments_files WHERE id=? AND status="removed"', [(int)$file['id']]);
         }
-        h('DELETE FROM plg_zip_remote_attachments_files WHERE id=? AND status="removed"', [(int)$file['id']]);
     }
 }
 

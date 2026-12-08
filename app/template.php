@@ -477,22 +477,8 @@ function theme_verified_php_file(array $package, string $relative): ?string
     $expected = $package['php'][$relative] ?? null;
     $signature = $package['signature'] ?? null;
     if (!is_string($expected) || !is_string($signature)) return null;
-    $cacheKey = 'theme-php:'.$signature.':'.$relative;
-    $cached = null;
-    if (\LiteBBS\Framework\RuntimeCache::get($cacheKey, $cached) && is_string($cached)) return $cached;
-    // Fall back to the shared file/Redis cache so that, without APCu, a busy
-    // site does not re-hash every view file on every request. The signature is
-    // immutable per package version, so a 2s TTL still exposes live edits.
-    $stored = read_cache($cacheKey, 2);
-    if (isset($stored[0]) && is_string($stored[0]) && is_file($stored[0])) {
-        \LiteBBS\Framework\RuntimeCache::put($cacheKey, $stored[0], 2);
-        return $stored[0];
-    }
     $file = extension_secure_runtime_file((string)$package['directory'], $relative);
     if ($file === null || !hash_equals($expected, (string)@hash_file('sha256', $file))) return null;
-    write_cache($cacheKey, [$file], 2);
-    // Keep live template edits visible while removing repeated hashing on busy sites.
-    \LiteBBS\Framework\RuntimeCache::put($cacheKey, $file, 2);
     return $file;
 }
 
