@@ -101,23 +101,25 @@ function zip_attachment_create(array $event): void
         if (!is_dir($directory) && !mkdir($directory, 0750, true) && !is_dir($directory)) fail(500, '插件附件目录不可用');
         $storage = bin2hex(random_bytes(32));
         $storedPath = $directory.'/'.$storage;
-        $postId = (int)$event['post_id'];
-        $database = db();
-        // The enclosing transaction can fail after this listener returns.
-        // Inspect only this request's upload, after normal commit/rollback.
-        register_shutdown_function(static function () use ($database, $postId, $storage, $storedPath): void {
-            try {
-                if ($database->inTransaction()) return;
-                $statement = $database->prepare('SELECT 1 FROM plg_zip_remote_attachments_files WHERE post_id=? AND storage_name=? LIMIT 1');
-                $statement->execute([$postId, $storage]);
-                if ($statement->fetchColumn() === false && is_file($storedPath) && !@unlink($storedPath)) {
-                    throw new RuntimeException('Unable to remove unreferenced ZIP upload.');
+        // Retain the guard until request teardown, after the outer transaction ends.
+        $cache['upload_cleanup'][] = new class(db(), (int)$event['post_id'], $storage, $storedPath) {
+            public function __construct(private PDO $database, private int $postId, private string $storage, private string $storedPath) {}
+
+            public function __destruct()
+            {
+                try {
+                    if ($this->database->inTransaction()) return;
+                    $statement = $this->database->prepare('SELECT 1 FROM plg_zip_remote_attachments_files WHERE post_id=? AND storage_name=? LIMIT 1');
+                    $statement->execute([$this->postId, $this->storage]);
+                    if ($statement->fetchColumn() === false && is_file($this->storedPath) && !@unlink($this->storedPath)) {
+                        throw new RuntimeException('Unable to remove unreferenced ZIP upload.');
+                    }
+                } catch (Throwable $error) {
+                    // Connection/commit uncertainty must never remove a referenced file.
+                    error_log('ZIP upload cleanup deferred: '.$error->getMessage());
                 }
-            } catch (Throwable $error) {
-                // Connection/commit uncertainty must never remove a referenced file.
-                error_log('ZIP upload cleanup deferred: '.$error->getMessage());
             }
-        });
+        };
         if (!move_uploaded_file((string)$prepared['tmp_name'], $storedPath)) fail(500, 'ZIP 文件保存失败');
     }
     h('INSERT INTO plg_zip_remote_attachments_files(post_id,user_id,source_kind,storage_name,remote_url,original_name,file_size,sha256,access_mode,point_cost,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP(6))', [(int)$event['post_id'], (int)$event['user']['id'], $prepared['kind'], $storage, $prepared['remote'] ?: null, $prepared['name'], $prepared['size'], $prepared['hash'], $prepared['mode'], $prepared['mode'] === 'points' ? $prepared['points'] : 0]);
