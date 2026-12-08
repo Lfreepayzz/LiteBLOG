@@ -35,14 +35,19 @@ body.default #post-hero {
   isolation: isolate;
   display: flex;
   min-height: 31.25rem;
-  background-color: #2755a7;
-  background-image: linear-gradient(125deg, #182c744d, transparent 50%, #2885ae45);
-  animation: default-post-gradient 9s ease-in-out -2s infinite alternate;
+  overflow: hidden;
+  /* Clean purple gradient: blue-violet -> violet -> purple-red. One wide
+     gradient slides slowly across the hero, so the color keeps shifting
+     without overlapping tints that could look muddy or out of focus. */
+  background-color: #7c6cf0;
+  background-image: linear-gradient(130deg, #5b7cf5 0%, #7c6cf0 40%, #a45fe4 72%, #c25ac2 100%);
+  background-size: 200% 100%;
+  animation: default-post-purple 26s ease-in-out infinite alternate;
   color: #fff;
 }
-@keyframes default-post-gradient {
-  from { background-color: #246c9e; }
-  to { background-color: #454baa; }
+@keyframes default-post-purple {
+  from { background-position: 0% 50%; }
+  to { background-position: 100% 50%; }
 }
 body.default #post-info {
   display: flex;
@@ -62,6 +67,7 @@ body.default #post-info .post-title {
   font-size: 3.3rem;
   font-weight: 700;
   line-height: 1.5;
+  text-shadow: 0 2px 24px rgb(6 12 32 / 35%);
 }
 body.default #post-firstinfo :is(.topic-category, .topic-state) {
   padding: 0 .7rem;
@@ -101,24 +107,21 @@ body.default #post-info .topic-actions :where(.post-edit, button, summary) {
 body.default #post-info .topic-actions :where(.post-edit, button, summary):hover { background: #101b5190; text-decoration: none; }
 body.default #post-info .topic-actions textarea { width: 100%; min-height: 5rem; padding: 8px; border: var(--style-border); border-radius: 8px; background: var(--default-card-bg); color: var(--default-fontcolor); resize: vertical; }
 body.default #post-hero .main-hero-waves-area { position: absolute; z-index: 5; inset: auto 0 -1px; pointer-events: none; }
-body.default #post-hero .waves-svg { display: block; width: 100%; height: 3.75rem; }
-body.default #post-hero .parallax > use:nth-child(1) { --wave-duration: 7s; --wave-delay: -2s; fill: #f7f9febd; }
-body.default #post-hero .parallax > use:nth-child(2) { --wave-duration: 10s; --wave-delay: -3s; fill: #f7f9fe82; }
-body.default #post-hero .parallax > use:nth-child(3) { --wave-duration: 13s; --wave-delay: -4s; fill: #f7f9fe36; }
-body.default #post-hero .parallax > use:nth-child(4) { --wave-duration: 20s; --wave-delay: -5s; fill: #f7f9fe; }
-html[data-theme="dark"] body.default #post-hero .parallax > use:nth-child(1) { fill: #18171dc8; }
-html[data-theme="dark"] body.default #post-hero .parallax > use:nth-child(2) { fill: #18171d80; }
-html[data-theme="dark"] body.default #post-hero .parallax > use:nth-child(3) { fill: #18171d3e; }
-html[data-theme="dark"] body.default #post-hero .parallax > use:nth-child(4) { fill: rgb(0 0 0 / 39%); }
-@media (prefers-reduced-motion: no-preference) {
-  body.default #post-hero .parallax > use {
-    animation: default-post-wave var(--wave-duration) cubic-bezier(.55, .5, .45, .5) var(--wave-delay) infinite;
-  }
-}
-@keyframes default-post-wave {
-  from { transform: translate3d(-90px, 0, 0); }
-  to { transform: translate3d(85px, 0, 0); }
-}
+body.default #post-hero .waves-svg { display: block; width: 100%; height: 3.75rem; shape-rendering: geometricPrecision; }
+body.default #post-hero .parallax > use:nth-child(1) { fill: #d6d0f8; }
+body.default #post-hero .parallax > use:nth-child(2) { fill: #e9e5fc; }
+body.default #post-hero .parallax > use:nth-child(3) { fill: #f4f1fe; }
+body.default #post-hero .parallax > use:nth-child(4) { fill: var(--default-background); stroke: #e0daf8; stroke-width: .2; }
+html[data-theme="dark"] body.default #post-hero .parallax > use:nth-child(1) { fill: #34324d; }
+html[data-theme="dark"] body.default #post-hero .parallax > use:nth-child(2) { fill: #2a2939; }
+html[data-theme="dark"] body.default #post-hero .parallax > use:nth-child(3) { fill: #21202a; }
+html[data-theme="dark"] body.default #post-hero .parallax > use:nth-child(4) { fill: var(--default-background); stroke: #3a394f; }
+/* The two tinted layers in front sway via SMIL <animateTransform> in
+   layout.php: SVG-native transforms are re-rasterized every frame, so the
+   wave edges stay sharp (CSS transforms on <use> let Chrome composite a
+   cached, slightly blurry bitmap). The back layers and the opaque front
+   layer are static, and the front wave carries a thin rim so its crest reads
+   as a crisp line instead of fading into the banner. */
 
 body.default .default-main :where(.topic-page-heading, .topic-thread > .post, .reply-composer) {
   padding: 2rem 2.5rem;

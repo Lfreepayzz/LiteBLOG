@@ -148,17 +148,23 @@ if ($isFeedPage) {
 }
 
 // Match only the fixed core heading prefix. Leave the body intact if its structure changes.
+// The core may attach extra attributes to <header> (e.g. data-topic-id); tolerate them
+// so a new attribute never hides the post hero.
 $hasPostHero = $isTopicPage && preg_match(
-    '~\A<header class="topic-page-heading"><div class="topic-heading-topline">'
+    '~\A<header\b([^>]*\bclass="[^"]*\btopic-page-heading\b[^"]*"[^>]*)><div class="topic-heading-topline">'
     .'(<a class="topic-category"[^>]*>[^<]*</a>)(<span class="topic-state(?: is-locked)?">[^<]*</span>)</div>'
     .'<div class="topic-title-row"><h1>([^<]*)</h1>((?:<a class="post-edit"[^>]*>[^<]*</a>)?)</div>'
     .'<div class="topic-page-meta">(.*?)</div>~s',
     $body,
     $postHeading
 ) === 1;
+$postTopicId = '';
+if ($hasPostHero && preg_match('~\bdata-topic-id="([0-9]+)"~', $postHeading[1], $postTopicIdMatch)) {
+    $postTopicId = $postTopicIdMatch[1];
+}
 $postToc = [];
 if ($hasPostHero) {
-    [, $postCategory, $postState, $postTitle, $postEdit, $postMeta] = $postHeading;
+    [, , $postCategory, $postState, $postTitle, $postEdit, $postMeta] = $postHeading;
     $postDates = '';
     $postStats = preg_replace_callback('~<time\b[^>]*>[^<]*</time>~', static function (array $date) use (&$postDates): string {
         $postDates .= $date[0];
@@ -172,7 +178,7 @@ if ($hasPostHero) {
     }
     $body = str_starts_with($postRemainder, '</header>')
         ? substr($postRemainder, strlen('</header>'))
-        : '<header class="topic-page-heading">'.$postRemainder;
+        : '<header'.$postHeading[1].'>'.$postRemainder;
 
     if (preg_match('~<article class="post post-original" id="(p[0-9]+)"><div class="body">(?<content>(?&div_content))</div>(?(DEFINE)(?<div_content>(?:[^<]++|<(?!/?div\b|/article\b)|<div\b[^>]*>(?&div_content)</div>)*))~i', $body, $firstPost, PREG_OFFSET_CAPTURE)) {
         [$content, $contentOffset] = $firstPost['content'];
@@ -277,7 +283,7 @@ if ($hasPostHero) {
       </div>
     </nav>
     <?php if ($hasPostHero): ?>
-      <div id="post-hero">
+      <div id="post-hero"<?= $postTopicId !== '' ? ' data-topic-id="'.e($postTopicId).'"' : '' ?>>
         <div id="post-info">
           <div id="post-firstinfo" class="topic-heading-topline"><?= $postState ?><?= $postCategory ?></div>
           <h1 class="post-title"><?= $postTitle ?></h1>
@@ -292,10 +298,14 @@ if ($hasPostHero) {
               <path id="gentle-wave" d="M -160 44 c 30 0 58 -18 88 -18 s 58 18 88 18 s 58 -18 88 -18 s 58 18 88 18 v 44 h -352 Z"/>
             </defs>
             <g class="parallax">
-              <use href="#gentle-wave" x="48" y="0"/>
-              <use href="#gentle-wave" x="48" y="3"/>
-              <use href="#gentle-wave" x="48" y="5"/>
-              <use href="#gentle-wave" x="48" y="7"/>
+              <use href="#gentle-wave" x="48" y="0">
+                <animateTransform attributeName="transform" type="translate" values="-30 0;30 0;-30 0" keyTimes="0;0.5;1" calcMode="spline" keySplines="0.42 0 0.58 1;0.42 0 0.58 1" dur="24s" begin="-2s" repeatCount="indefinite"/>
+              </use>
+              <use href="#gentle-wave" x="48" y="4">
+                <animateTransform attributeName="transform" type="translate" values="-30 0;30 0;-30 0" keyTimes="0;0.5;1" calcMode="spline" keySplines="0.42 0 0.58 1;0.42 0 0.58 1" dur="30s" begin="-3s" repeatCount="indefinite"/>
+              </use>
+              <use href="#gentle-wave" x="48" y="8"/>
+              <use href="#gentle-wave" x="48" y="12"/>
             </g>
           </svg>
         </div>
