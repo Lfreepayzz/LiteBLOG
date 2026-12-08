@@ -114,7 +114,7 @@ if ($method === 'POST') {
         } else {
             $pdo = new PDO("mysql:host=$host;port=$port;dbname=$name;charset=utf8mb4", $dbuser, $dbpass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_EMULATE_PREPARES => false]);
         }
-        $allowed = ['schema_migrations','topic_view_flush_batches','users','sessions','categories','topics','posts','post_attachments','post_revisions','point_ledger','settings','plugins','themes','audit_logs','rate_limits','market_submissions','notifications','notification_outbox','outbox_events','failed_outbox_events','extension_jobs','extension_job_failures','plugin_user_field_values','plugin_search_documents','plugin_migrations','bookmarks','reactions','reports','topic_subscriptions','user_blocks','private_messages','topic_participants'];
+        $allowed = ['schema_migrations','topic_view_flush_batches','users','sessions','categories','topics','posts','post_attachments','post_revisions','point_ledger','settings','plugins','themes','audit_logs','rate_limits','market_submissions','notifications','notification_outbox','outbox_events','failed_outbox_events','extension_jobs','extension_job_failures','plugin_user_field_values','plugin_search_documents','plugin_migrations','bookmarks','reactions','reports','topic_subscriptions','user_blocks','private_messages','topic_participants','permalink_aliases'];
         $tables = $driver === 'sqlite'
             ? $pdo->query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")->fetchAll(PDO::FETCH_COLUMN)
             : $pdo->query('SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE()')->fetchAll(PDO::FETCH_COLUMN);
@@ -153,7 +153,7 @@ if ($method === 'POST') {
         $existingHash = $existingAdmin->fetchColumn();
         if ($users > 1 || $categories > 1 || ($users === 1 && (!$existingHash || !password_verify($password, (string)$existingHash)))) throw new RuntimeException('数据库不符合本次安装的可恢复状态');
         $nonEmptyTables = [];
-            foreach (['sessions','topics','posts','post_attachments','post_revisions','point_ledger','settings','audit_logs','rate_limits','market_submissions','notifications','notification_outbox','outbox_events','failed_outbox_events','extension_jobs','extension_job_failures','plugin_user_field_values','plugin_search_documents','plugin_migrations','bookmarks','reactions','reports','topic_subscriptions','user_blocks','private_messages'] as $table) {
+            foreach (['sessions','topics','posts','post_attachments','post_revisions','point_ledger','settings','audit_logs','rate_limits','market_submissions','notifications','notification_outbox','outbox_events','failed_outbox_events','extension_jobs','extension_job_failures','plugin_user_field_values','plugin_search_documents','plugin_migrations','bookmarks','reactions','reports','topic_subscriptions','user_blocks','private_messages','permalink_aliases'] as $table) {
             if ((int)$pdo->query('SELECT COUNT(*) FROM `'.$table.'`')->fetchColumn() !== 0) $nonEmptyTables[] = $table;
         }
         if ($nonEmptyTables) throw new RuntimeException('数据库已包含论坛运行数据（'.implode(', ', $nonEmptyTables).'），拒绝将其作为未完成安装继续；没有数据被删除。已有站点请保留 database 配置和安装锁后直接访问论坛；升级现有站点请使用 CLI 迁移脚本。');

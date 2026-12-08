@@ -38,23 +38,24 @@ function admin_schema_definitions(): array
 {
     static $definitions;
     if ($definitions !== null) return $definitions;
-    $sqlite = database_is_sqlite();
+    $sqlite = database_driver() === 'sqlite';
     $schema = @file_get_contents(dirname(__DIR__).'/database/'.($sqlite ? 'schema.sqlite.sql' : 'schema.sql'));
     if (!is_string($schema)) throw new RuntimeException('Database schema is unavailable.');
     $definitions = [];
     foreach (preg_split('/\R/', $schema) ?: [] as $statement) {
         $statement = trim($statement);
         if ($sqlite) {
-            if (preg_match('/^CREATE TABLE (?:IF NOT EXISTS )?([a-z][a-z0-9_]{0,63})\s*\((.*)\)\s*;$/i', $statement, $match)) {
+            $statement = rtrim($statement, ';');
+            if (preg_match('/^CREATE TABLE ([a-z][a-z0-9_]{0,63})\s*\((.*)\)$/i', $statement, $match)) {
                 $table = strtolower($match[1]);
                 $columns = [];
                 foreach (admin_schema_definition_items($match[2]) as $item) {
-                    if (preg_match('/^([a-z][a-z0-9_]*)\b/i', $item, $column) && !in_array(strtoupper($column[1]), ['PRIMARY', 'UNIQUE', 'KEY', 'FOREIGN', 'CONSTRAINT', 'CHECK'], true)) $columns[strtolower($column[1])] = $item;
+                    if (preg_match('/^([a-z][a-z0-9_]*)\b/i', $item, $column) && !in_array(strtoupper($column[1]), ['PRIMARY', 'UNIQUE', 'FOREIGN', 'CONSTRAINT', 'CHECK'], true)) $columns[strtolower($column[1])] = $item;
                 }
                 if (!$columns) throw new RuntimeException('Invalid schema table definition: '.$table);
-                $definitions[$table] = ['create'=>substr($statement, 0, -1), 'columns'=>$columns, 'indexes'=>[]];
-            } elseif (preg_match('/^CREATE (?:UNIQUE )?INDEX (?:IF NOT EXISTS )?([a-z][a-z0-9_]{0,63})\s+ON\s+([a-z][a-z0-9_]{0,63})\s*\(/i', $statement, $match)) {
-                $definitions[strtolower($match[2])]['indexes'][strtolower($match[1])] = substr($statement, 0, -1);
+                $definitions[$table] = ['create'=>$statement, 'columns'=>$columns, 'indexes'=>[]];
+            } elseif (preg_match('/^CREATE (UNIQUE )?INDEX ([a-z0-9_]+)\s+ON\s+([a-z][a-z0-9_]{0,63})\s*\(/i', $statement, $match) && isset($definitions[strtolower($match[3])])) {
+                $definitions[strtolower($match[3])]['indexes'][strtolower($match[2])] = $statement;
             }
             continue;
         }
@@ -100,20 +101,11 @@ function admin_schema_sync_report(?PDO $pdo=null): array
 {
     $pdo = $pdo ?? db();
     $definitions = admin_schema_definitions();
+    $tables = array_fill_keys(array_map('strtolower', $pdo->query('SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE()')->fetchAll(PDO::FETCH_COLUMN)), true);
     $columns = [];
+    foreach ($pdo->query('SELECT table_name,column_name FROM information_schema.columns WHERE table_schema=DATABASE()')->fetchAll() as $row) $columns[strtolower((string)$row['table_name'])][strtolower((string)$row['column_name'])] = true;
     $indexes = [];
-    if (database_is_sqlite()) {
-        $tables = array_fill_keys(array_map('strtolower', $pdo->query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")->fetchAll(PDO::FETCH_COLUMN)), true);
-        foreach (array_keys($definitions) as $table) {
-            if (!isset($tables[$table])) continue;
-            foreach ($pdo->query('PRAGMA table_info("'.$table.'")')->fetchAll() as $row) $columns[$table][strtolower((string)$row['name'])] = true;
-            foreach ($pdo->query('PRAGMA index_list("'.$table.'")')->fetchAll() as $row) $indexes[$table][strtolower((string)$row['name'])] = true;
-        }
-    } else {
-        $tables = array_fill_keys(array_map('strtolower', $pdo->query('SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE()')->fetchAll(PDO::FETCH_COLUMN)), true);
-        foreach ($pdo->query('SELECT table_name,column_name FROM information_schema.columns WHERE table_schema=DATABASE()')->fetchAll() as $row) $columns[strtolower((string)$row['table_name'])][strtolower((string)$row['column_name'])] = true;
-        foreach ($pdo->query('SELECT table_name,index_name FROM information_schema.statistics WHERE table_schema=DATABASE()')->fetchAll() as $row) $indexes[strtolower((string)$row['table_name'])][strtolower((string)$row['index_name'])] = true;
-    }
+    foreach ($pdo->query('SELECT table_name,index_name FROM information_schema.statistics WHERE table_schema=DATABASE()')->fetchAll() as $row) $indexes[strtolower((string)$row['table_name'])][strtolower((string)$row['index_name'])] = true;
     $missing = ['tables'=>[], 'columns'=>[], 'indexes'=>[]];
     foreach ($definitions as $table=>$definition) {
         if (!isset($tables[$table])) { $missing['tables'][] = $table; continue; }
@@ -134,21 +126,16 @@ function admin_schema_sync(?PDO $pdo=null): array
         $definitions = admin_schema_definitions();
         $missing = $report['missing'];
         $changed = ['tables'=>[], 'columns'=>[], 'indexes'=>[]];
-        $sqlite = database_is_sqlite();
         foreach ($missing['tables'] as $table) {
             $pdo->exec($definitions[$table]['create']);
-            if ($sqlite) foreach ($definitions[$table]['indexes'] as $index=>$sql) {
-                $pdo->exec($sql);
-                $changed['indexes'][] = $table.'.'.$index;
-            }
             $changed['tables'][] = $table;
         }
         foreach ($missing['columns'] as $table=>$columns) foreach ($columns as $column=>$sql) {
             $pdo->exec('ALTER TABLE `'.$table.'` ADD COLUMN '.$sql);
             $changed['columns'][] = $table.'.'.$column;
         }
-        foreach ($missing['indexes'] as $table=>$indexes) foreach ($indexes as $index=>$sql) {
-            $pdo->exec($sqlite ? $sql : 'ALTER TABLE `'.$table.'` ADD '.$sql);
+        foreach ($missing['indexes'] as $table=>$indexes) foreach ($indexes as $index=>$definition) {
+            $pdo->exec(database_driver() === 'sqlite' ? $definition : 'ALTER TABLE `'.$table.'` ADD '.$definition);
             $changed['indexes'][] = $table.'.'.$index;
         }
         if ($changed['tables'] || $changed['columns'] || $changed['indexes']) $pdo->prepare('INSERT IGNORE INTO schema_migrations(version,applied_at) VALUES(?,UTC_TIMESTAMP(6))')->execute(['schema-sync-'.substr($report['signature'], 0, 48)]);

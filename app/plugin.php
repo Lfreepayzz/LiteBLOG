@@ -439,20 +439,14 @@ final class SynchronousTopicViewCounter implements TopicViewCounter
     {
         if (!\topic_view_is_new($view->topicId)) return $view->currentViews;
         try {
-            if (\database_is_sqlite()) {
-                $updated = \h('UPDATE topics SET view_count=view_count+1 WHERE id=? AND status="normal" AND EXISTS (SELECT 1 FROM categories c WHERE c.id=topics.category_id AND c.is_visible=1)', [$view->topicId]);
-            } else {
-                $updated = \h('UPDATE topics AS t JOIN categories c ON c.id=t.category_id SET t.view_count=LAST_INSERT_ID(t.view_count+1) WHERE t.id=? AND t.status="normal" AND c.is_visible=1', [$view->topicId]);
-            }
+            $updated = \h('UPDATE topics AS t JOIN categories c ON c.id=t.category_id SET t.view_count=LAST_INSERT_ID(t.view_count+1) WHERE t.id=? AND t.status="normal" AND c.is_visible=1', [$view->topicId]);
         } catch (Throwable $error) {
             \forget_topic_view_claim($view->topicId);
             throw $error;
         }
         if ($updated->rowCount() !== 1) { \forget_topic_view_claim($view->topicId); return null; }
         \remember_topic_view($view->topicId);
-        return \database_is_sqlite()
-            ? (int)\h('SELECT view_count FROM topics WHERE id=?', [$view->topicId])->fetchColumn()
-            : (int)\db()->lastInsertId();
+        return (int)\db()->lastInsertId();
     }
 }
 
@@ -3262,29 +3256,35 @@ function plugin_apply_migrations(PDO $pdo,string $id,string $pluginDirectory,arr
                 $normalized=preg_replace('/\s+/',' ',trim($sql));
                 if(!is_string($normalized)||str_contains($normalized,';')||preg_match('~/\*|--|#~',$normalized)||preg_match('/\b(?:DROP|RENAME|TRUNCATE|GRANT|REVOKE|LOAD DATA|INTO OUTFILE|INTO DUMPFILE)\b/i',$normalized))throw new RuntimeException('Plugin migration contains an unsafe SQL statement: '.$migrationId);
                 $ownedTable = '(?:'.preg_quote($prefix,'/').'[a-z][a-z0-9_]*)';
-                $isCreateTable = preg_match('/^CREATE TABLE\s+(?:IF NOT EXISTS\s+)?`?('.$ownedTable.')`?\s*\(/i',$normalized,$tableTarget) === 1;
-                $isAddColumn = preg_match('/^ALTER TABLE\s+`?('.$ownedTable.')`?\s+ADD(?: COLUMN)?\s+`?(?!INDEX\b|KEY\b|PRIMARY\b|UNIQUE\b|FULLTEXT\b|CONSTRAINT\b|FOREIGN\b|CHECK\b)[a-z][a-z0-9_]{0,63}`?\s+/i',$normalized,$columnTarget) === 1;
-                $isCreateIndex = preg_match('/^CREATE (?:UNIQUE )?INDEX\s+`?[a-z][a-z0-9_]{0,63}`?\s+ON\s+`?('.$ownedTable.')`?\s*\(/i',$normalized,$indexTarget) === 1;
+                $isCreateTable = preg_match('/^CREATE TABLE\s+(?:IF NOT EXISTS\s+)?`?('.$ownedTable.')`?\s*\(/i',$normalized,$targetCreate) === 1;
+                $isAddColumn = preg_match('/^ALTER TABLE\s+`?('.$ownedTable.')`?\s+ADD(?: COLUMN)?\s+`?(?!INDEX\b|KEY\b|PRIMARY\b|UNIQUE\b|FULLTEXT\b|CONSTRAINT\b|FOREIGN\b|CHECK\b)[a-z][a-z0-9_]{0,63}`?\s+/i',$normalized,$targetColumn) === 1;
+                $isCreateIndex = preg_match('/^CREATE (?:UNIQUE )?INDEX\s+`?[a-z][a-z0-9_]{0,63}`?\s+ON\s+`?('.$ownedTable.')`?\s*\(/i',$normalized,$targetIndex) === 1;
                 if (!$isCreateTable && !$isAddColumn && !$isCreateIndex) throw new RuntimeException('Plugin migration may only create a table, add a column, or create an index on a plugin-owned table: '.$migrationId);
-                $target = $isCreateTable ? $tableTarget : ($isAddColumn ? $columnTarget : $indexTarget);
-                if (!in_array($target[1], $tables, true)) throw new RuntimeException('Migration changes an undeclared table: '.$migrationId);
+                $migrationTable = $isCreateTable ? ($targetCreate[1] ?? '') : ($isAddColumn ? ($targetColumn[1] ?? '') : ($targetIndex[1] ?? ''));
+                if (!in_array($migrationTable, $tables, true)) throw new RuntimeException('Migration changes an undeclared table: '.$migrationId);
                 preg_match_all('/\bREFERENCES\s+`?([a-zA-Z0-9_]+)`?/i',$normalized,$references);
                 foreach($references[1]??[] as $identifier)if(!str_starts_with(strtolower($identifier),$prefix))throw new RuntimeException('Migration references an out-of-scope table: '.$migrationId);
                 $executable = $isCreateTable ? preg_replace('/^\s*CREATE\s+TABLE\s+(?!IF\s+NOT\s+EXISTS\b)/i','CREATE TABLE IF NOT EXISTS ',$sql,1) : $sql;
                 $object = null;
                 if ($isAddColumn && preg_match('/^ALTER TABLE\s+`?'.$ownedTable.'`?\s+ADD(?: COLUMN)?\s+`?((?!INDEX\b|KEY\b|PRIMARY\b|UNIQUE\b|FULLTEXT\b|CONSTRAINT\b|FOREIGN\b|CHECK\b)[a-z][a-z0-9_]{0,63})`?\s+/i', $normalized, $objectMatch)) $object = $objectMatch[1];
                 if ($isCreateIndex && preg_match('/^CREATE (?:UNIQUE )?INDEX\s+`?([a-z][a-z0-9_]{0,63})`?\s+ON\s+/i', $normalized, $objectMatch)) $object = $objectMatch[1];
-                $executableStatements[] = ['sql'=>is_string($executable) ? $executable : $sql, 'table'=>$target[1], 'object'=>$object, 'type'=>$isAddColumn ? 'column' : ($isCreateIndex ? 'index' : 'table')];
+                $executableStatements[] = ['sql'=>is_string($executable) ? $executable : $sql, 'table'=>$migrationTable, 'object'=>$object, 'type'=>$isAddColumn ? 'column' : ($isCreateIndex ? 'index' : 'table')];
             }
+            $objectExists = $pdo->prepare('SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name=? AND column_name=? UNION ALL SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name=? AND index_name=? LIMIT 1');
             foreach ($executableStatements as $statement) {
-                if ($statement['type'] === 'column' && database_column_exists($pdo, $statement['table'], (string)$statement['object'])) continue;
-                if ($statement['type'] === 'index' && database_index_exists($pdo, $statement['table'], (string)$statement['object'])) continue;
+                if ($statement['type'] !== 'table') {
+                    $column = $statement['type'] === 'column' ? $statement['object'] : '__none__';
+                    $index = $statement['type'] === 'index' ? $statement['object'] : '__none__';
+                    $objectExists->execute([$statement['table'],$column,$statement['table'],$index]);
+                    if ($objectExists->fetchColumn()) continue;
+                }
                 $pdo->exec($statement['sql']);
             }
             $insert=$pdo->prepare('INSERT INTO plugin_migrations(plugin_name,migration_id,checksum,applied_at) VALUES(?,?,?,UTC_TIMESTAMP(6))');$insert->execute([$id,$migrationId,$checksum]);
             $applied[]=$migrationId;if($logger)$logger($migrationId);
         }
-        foreach($tables as $table){if(!database_table_exists($pdo,$table))throw new RuntimeException('Plugin migration did not create declared table: '.$table);}
+        $tableExists=$pdo->prepare('SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=?');
+        foreach($tables as $table){$tableExists->execute([$table]);if(!$tableExists->fetchColumn())throw new RuntimeException('Plugin migration did not create declared table: '.$table);}
         if ($rebased) {
             $updateChecksum=$pdo->prepare('UPDATE plugin_migrations SET checksum=? WHERE plugin_name=? AND migration_id=?');
             foreach ($rebased as $migrationId=>$sum) $updateChecksum->execute([$sum,$id,$migrationId]);
@@ -3483,9 +3483,7 @@ function extension_disable_plugin(string $id): void
 function extension_plugin_tables_for_purge(string $id, ?string $installedVersion): array
 {
     $prefix = 'plg_'.str_replace('-', '_', $id).'_';
-    $candidates = database_is_sqlite()
-        ? h("SELECT name, CASE type WHEN 'table' THEN 'BASE TABLE' ELSE type END AS type FROM sqlite_master WHERE type IN ('table','view') AND LOWER(substr(name,1,?))=?", [strlen($prefix), $prefix])->fetchAll()
-        : h('SELECT table_name AS name, table_type AS type FROM information_schema.tables WHERE table_schema=DATABASE() AND LOWER(LEFT(table_name, ?))=?', [strlen($prefix), $prefix])->fetchAll();
+    $candidates = h('SELECT table_name AS name, table_type AS type FROM information_schema.tables WHERE table_schema=DATABASE() AND LOWER(LEFT(table_name, ?))=?', [strlen($prefix), $prefix])->fetchAll();
     if (!$candidates) return [];
 
     $manifest = extension_plugin_manifest($id);
@@ -3581,7 +3579,7 @@ function extension_purge_plugin(string $id, bool $deleteDirectory = true, bool $
         if ($requireDisabled && !empty($record['enabled'])) throw new RuntimeException('Uninstall requires the plugin to be disabled first.');
         $tables = extension_plugin_tables_for_purge($id, $record['version'] ?? null);
         if (!empty($record['enabled'])) extension_disable_plugin($id);
-        foreach ($tables as $table) h('DROP TABLE `'.$table.'`');
+        if ($tables) h('DROP TABLE '.implode(', ', array_map(static fn(string $table): string => '`'.$table.'`', $tables)));
         extension_remove_plugin_storage($id);
         if ($deleteDirectory) {
             $directory = dirname(__DIR__).'/plugins/'.$id;
@@ -3837,12 +3835,11 @@ function extension_search(string $query,int $limit=20):array
     $limit = max(1, min(50, $limit));
     $results = [];
     if (text_length($query) >= 2) {
-        if (database_is_sqlite()) {
-            $items = h('SELECT plugin_name,title,url,substr(body,1,240) excerpt FROM plugin_search_documents WHERE title LIKE ? OR body LIKE ? ORDER BY updated_at DESC LIMIT '.$limit, ['%'.$query.'%', '%'.$query.'%'])->fetchAll();
-        } else {
-            $items = h('SELECT plugin_name,title,url,LEFT(body,240) excerpt FROM plugin_search_documents WHERE MATCH(title,body) AGAINST (? IN NATURAL LANGUAGE MODE) ORDER BY updated_at DESC LIMIT '.$limit, [$query])->fetchAll();
-        }
-        foreach ($items as $item) {
+        // SQLite 没有 MySQL 全文索引，退化为转义通配符后的 LIKE 匹配。
+        $rows = \database_driver() === 'sqlite'
+            ? h("SELECT plugin_name,title,url,LEFT(body,240) excerpt FROM plugin_search_documents WHERE title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT ".$limit, ['%'.str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $query).'%', '%'.str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $query).'%'])->fetchAll()
+            : h('SELECT plugin_name,title,url,LEFT(body,240) excerpt FROM plugin_search_documents WHERE MATCH(title,body) AGAINST (? IN NATURAL LANGUAGE MODE) ORDER BY updated_at DESC LIMIT '.$limit, [$query])->fetchAll();
+        foreach ($rows as $item) {
             $results[] = ['plugin'=>$item['plugin_name'], 'title'=>$item['title'], 'url'=>$item['url'], 'excerpt'=>$item['excerpt']];
         }
     }
