@@ -167,6 +167,8 @@ server {
         include fastcgi_params;
         fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
         fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+        # Forward the optional installer Basic credentials to PHP.
+        fastcgi_param HTTP_AUTHORIZATION $http_authorization;
         fastcgi_pass litebbs_php;
     }
 

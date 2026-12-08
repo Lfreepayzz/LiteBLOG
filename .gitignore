@@ -6,10 +6,15 @@
 /database/install-state.php
 /database/install-state.php.*.tmp
 /database/install.locking
+/database/install-secret.php
 /database/program-update.lock
 /database/program-update-state.php
 /database/program-update-state.php.*.tmp
 /database/program-update-stage-*/
+/database/*.sqlite
+/database/*.sqlite-wal
+/database/*.sqlite-shm
+/database/locks/
 /cache/*
 !/cache/.gitkeep
 /uploads/*

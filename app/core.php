@@ -542,10 +542,16 @@ final class DuplicateAccountIdentity extends RuntimeException
     public static function matches(PDOException $error): bool
     {
         $info = $error->errorInfo;
+        if (($info[0] ?? null) !== '23000') return false;
+        $driverCode = (int)($info[1] ?? 0);
+        $message = (string)($info[2] ?? '');
         // MySQL can qualify the index with the table name. MariaDB can return just the index name.
-        return ($info[0] ?? null) === '23000'
-            && (int)($info[1] ?? 0) === 1062
-            && preg_match("~\\bfor key ['`](?:users\\.)?(?:username|email)['`]\\s*$~i", (string)($info[2] ?? '')) === 1;
+        if ($driverCode === 1062) {
+            return preg_match("~\\bfor key ['`](?:users\\.)?(?:username|email)['`]\\s*$~i", $message) === 1;
+        }
+        // SQLite reports SQLITE_CONSTRAINT (19) with the failing columns.
+        return $driverCode === 19
+            && preg_match('~UNIQUE constraint failed: users\\.(?:username|email)\\b~i', $message) === 1;
     }
 }
 
@@ -730,6 +736,693 @@ final class LegacyActionController
     }
 }
 
+}
+
+namespace LiteBBS\Framework {
+
+/**
+ * Translates the MySQL-oriented SQL used by the framework and plugins into
+ * SQLite syntax. MySQL connections bypass every rewrite.
+ */
+final class SqlDialect
+{
+    private const DDL_SEPARATOR = "\n-- litebbs-ddl-index --\n";
+
+    private array $conflictCache = [];
+
+    public function __construct(public readonly string $name)
+    {
+    }
+
+    public function isSqlite(): bool
+    {
+        return $this->name === 'sqlite';
+    }
+
+    public function translate(string $sql, ?\PDO $connection = null): string
+    {
+        if (!$this->isSqlite()) return $sql;
+
+        $trimmed = ltrim($sql);
+        if (preg_match('/^(?:CREATE|ALTER|DROP|TRUNCATE)\s+/i', $trimmed) === 1) {
+            return $this->translateDdl($sql);
+        }
+        if (strncasecmp($trimmed, 'SET ', 4) === 0) return 'SELECT 1';
+
+        // Each rewrite is guarded by a cheap C-level scan, so the common
+        // portable statement never pays for the deferred transformations.
+        if (preg_match('/\bINSERT\s+IGNORE\b/i', $sql) === 1) {
+            $sql = preg_replace('/^\s*INSERT\s+IGNORE\b/i', 'INSERT OR IGNORE', $sql) ?? $sql;
+        }
+        $sql = $this->translateUpsert($sql, $connection);
+        if (stripos($sql, 'DATE_') !== false) $sql = $this->translateDateMath($sql);
+        if (stripos($sql, 'UTC_TIMESTAMP') !== false) {
+            $sql = preg_replace('/\bUTC_TIMESTAMP\s*\(\s*6?\s*\)/i', 'CURRENT_TIMESTAMP', $sql) ?? $sql;
+        }
+        if (preg_match('/\b(?:IF|LEAST|GREATEST|POW|LEFT|CONCAT)\s*\(/i', $sql) === 1) {
+            $sql = $this->rewriteScalarFunctions($sql);
+        }
+        if (preg_match('/\bAS\s+UNSIGNED\b/i', $sql) === 1) {
+            $sql = preg_replace('/\bAS\s+UNSIGNED\b/i', 'AS INTEGER', $sql) ?? $sql;
+        }
+        if (stripos($sql, 'STRAIGHT_JOIN') !== false) $sql = preg_replace('/\bSTRAIGHT_JOIN\b/i', 'JOIN', $sql) ?? $sql;
+        if (preg_match('/\b(?:FORCE|USE|IGNORE)\s+INDEX\b/i', $sql) === 1) {
+            $sql = preg_replace('/\s+(?:FORCE|USE|IGNORE)\s+INDEX\s*\([^)]*\)/i', '', $sql) ?? $sql;
+        }
+        if (preg_match('/\bFOR\s+UPDATE\b/i', $sql) === 1) {
+            $sql = preg_replace('/\s+FOR\s+UPDATE(?:\s+SKIP\s+LOCKED)?/i', '', $sql) ?? $sql;
+        }
+        if (preg_match('/\bLOCK\s+IN\s+SHARE\s+MODE\b/i', $sql) === 1) {
+            $sql = preg_replace('/\s+LOCK\s+IN\s+SHARE\s+MODE/i', '', $sql) ?? $sql;
+        }
+        if (preg_match('/\bSKIP\s+LOCKED\b/i', $sql) === 1) {
+            $sql = preg_replace('/\s+SKIP\s+LOCKED\b/i', '', $sql) ?? $sql;
+        }
+        if (stripos($sql, 'JSON_OBJECT') !== false) {
+            $sql = preg_replace('/\bJSON_OBJECT\s*\(\s*\)/i', "'{}'", $sql) ?? $sql;
+        }
+        if (stripos($sql, 'DATABASE') !== false) {
+            $sql = preg_replace('/\bSELECT\s+DATABASE\s*\(\s*\)/i', "SELECT 'sqlite'", $sql) ?? $sql;
+        }
+
+        return str_contains($sql, '"') ? $this->normalizeStringLiterals($sql) : $sql;
+    }
+
+    private function translateDateMath(string $sql): string
+    {
+        return preg_replace_callback(
+            '/\bDATE_(ADD|SUB)\s*\(\s*(?:UTC_TIMESTAMP\s*\(\s*6?\s*\)|CURRENT_TIMESTAMP(?:\s*\(\s*\))?)\s*,\s*INTERVAL\s+(.+?)\s+(SECOND|MINUTE|HOUR|DAY|WEEK|MONTH|YEAR)\s*\)/i',
+            static function (array $match): string {
+                $sign = strtoupper($match[1]) === 'ADD' ? '+' : '-';
+                $expression = trim($match[2]);
+                $unit = strtolower($match[3]);
+                if ($unit === 'week') {
+                    $expression = '('.($expression).') * 7';
+                    $unit = 'day';
+                }
+                if (preg_match('/^-?\d+$/', $expression) === 1) {
+                    return "datetime(CURRENT_TIMESTAMP, '{$sign}{$expression} {$unit}s')";
+                }
+                return "datetime(CURRENT_TIMESTAMP, '{$sign}' || ({$expression}) || ' {$unit}s')";
+            },
+            $sql
+        ) ?? $sql;
+    }
+
+    private function translateUpsert(string $sql, ?\PDO $connection): string
+    {
+        $marker = 'ON DUPLICATE KEY UPDATE';
+        $position = stripos($sql, $marker);
+        if ($position === false) return $sql;
+        if (!$connection instanceof \PDO) {
+            throw new \RuntimeException('SQLite upsert translation requires a database connection.');
+        }
+
+        $insert = substr($sql, 0, $position);
+        $updates = substr($sql, $position + strlen($marker));
+        if (preg_match('/^\s*INSERT\s+INTO\s+`?([A-Za-z0-9_]+)`?\s*\((.*?)\)/is', $insert, $match) !== 1) {
+            throw new \RuntimeException('SQLite upsert translation requires an explicit insert column list.');
+        }
+        $table = $match[1];
+        $columns = array_map(static fn(string $column): string => trim(trim($column), '`" '), explode(',', $match[2]));
+        $updates = preg_replace('/\bVALUES\s*\(\s*`?([A-Za-z0-9_]+)`?\s*\)/i', 'excluded.$1', $updates) ?? $updates;
+
+        return $insert.'ON CONFLICT('.$this->conflictColumns($connection, $table, $columns).') DO UPDATE SET '.$updates;
+    }
+
+    private function conflictColumns(\PDO $connection, string $table, array $insertColumns): string
+    {
+        $key = strtolower($table);
+        if (isset($this->conflictCache[$key])) return $this->conflictCache[$key];
+        if (preg_match('/^[A-Za-z0-9_]+$/', $table) !== 1) throw new \RuntimeException('Invalid SQLite upsert table.');
+
+        $unique = [];
+        $indexes = $connection->query('PRAGMA index_list("'.$table.'")')->fetchAll(\PDO::FETCH_ASSOC);
+        foreach ($indexes as $index) {
+            if ((int)($index['unique'] ?? 0) !== 1 || (string)($index['origin'] ?? '') === 'pk') continue;
+            $name = (string)($index['name'] ?? '');
+            if ($name === '') continue;
+            $info = $connection->query('PRAGMA index_info("'.$name.'")')->fetchAll(\PDO::FETCH_ASSOC);
+            $columns = array_map(static fn(array $row): string => strtolower((string)($row['name'] ?? '')), $info);
+            $columns = array_values(array_filter($columns, static fn(string $column): bool => $column !== ''));
+            if ($columns) $unique[] = $columns;
+        }
+        if (count($unique) === 1) {
+            return $this->conflictCache[$key] = $this->quoteColumns($unique[0]);
+        }
+        if (count($unique) > 1) {
+            $inserted = array_map('strtolower', $insertColumns);
+            foreach ($unique as $columns) {
+                if (!array_diff($columns, $inserted)) {
+                    return $this->conflictCache[$key] = $this->quoteColumns($columns);
+                }
+            }
+        }
+
+        $primary = [];
+        $tableInfo = $connection->query('PRAGMA table_info("'.$table.'")')->fetchAll(\PDO::FETCH_ASSOC);
+        foreach ($tableInfo as $column) {
+            $position = (int)($column['pk'] ?? 0);
+            if ($position > 0) $primary[$position] = strtolower((string)($column['name'] ?? ''));
+        }
+        if ($primary) {
+            ksort($primary);
+            return $this->conflictCache[$key] = $this->quoteColumns(array_values($primary));
+        }
+        throw new \RuntimeException('Cannot infer a SQLite conflict target for '.$table.'.');
+    }
+
+    private function quoteColumns(array $columns): string
+    {
+        foreach ($columns as $column) {
+            if (preg_match('/^[a-z][a-z0-9_]*$/i', $column) !== 1) {
+                throw new \RuntimeException('Invalid SQLite conflict column.');
+            }
+        }
+        return implode(',', $columns);
+    }
+
+    /**
+     * Rewrites MySQL scalar functions that would otherwise require UDFs.
+     * The scanner respects quoted literals and nested parentheses.
+     */
+    private function rewriteScalarFunctions(string $sql): string
+    {
+        $functions = ['IF' => true, 'LEAST' => true, 'GREATEST' => true, 'POW' => true, 'LEFT' => true, 'CONCAT' => true];
+        $length = strlen($sql);
+        $output = '';
+        for ($index = 0; $index < $length;) {
+            $character = $sql[$index];
+            if ($character === "'" || $character === '"' || $character === '`') {
+                $quote = $character;
+                $output .= $character;
+                $index++;
+                while ($index < $length) {
+                    $current = $sql[$index];
+                    $output .= $current;
+                    if ($current === '\\' && $quote !== '`' && $index + 1 < $length) {
+                        $output .= $sql[$index + 1];
+                        $index += 2;
+                        continue;
+                    }
+                    if ($current === $quote) {
+                        if ($index + 1 < $length && $sql[$index + 1] === $quote) {
+                            $output .= $sql[$index + 1];
+                            $index += 2;
+                            continue;
+                        }
+                        $index++;
+                        break;
+                    }
+                    $index++;
+                }
+                continue;
+            }
+            if (ctype_alpha($character) || $character === '_') {
+                $start = $index;
+                while ($index < $length && (ctype_alnum($sql[$index]) || $sql[$index] === '_')) $index++;
+                $word = substr($sql, $start, $index - $start);
+                $name = strtoupper($word);
+                $cursor = $index;
+                while ($cursor < $length && ctype_space($sql[$cursor])) $cursor++;
+                if (isset($functions[$name]) && $cursor < $length && $sql[$cursor] === '(') {
+                    $closing = $this->matchingParenthesis($sql, $cursor);
+                    if ($closing !== null) {
+                        $arguments = $this->splitArguments(substr($sql, $cursor + 1, $closing - $cursor - 1));
+                        $replacement = $this->renderFunction($name, $arguments);
+                        if ($replacement !== null) {
+                            $output .= $replacement;
+                            $index = $closing + 1;
+                            continue;
+                        }
+                    }
+                }
+                $output .= $word;
+                continue;
+            }
+            $output .= $character;
+            $index++;
+        }
+        return $output;
+    }
+
+    private function matchingParenthesis(string $sql, int $open): ?int
+    {
+        $length = strlen($sql);
+        $depth = 1;
+        for ($index = $open + 1; $index < $length; $index++) {
+            $character = $sql[$index];
+            if ($character === "'" || $character === '"' || $character === '`') {
+                $quote = $character;
+                for ($index++; $index < $length; $index++) {
+                    if ($sql[$index] === '\\' && $quote !== '`') { $index++; continue; }
+                    if ($sql[$index] === $quote) {
+                        if ($index + 1 < $length && $sql[$index + 1] === $quote) { $index++; continue; }
+                        break;
+                    }
+                }
+                continue;
+            }
+            if ($character === '(') $depth++;
+            elseif ($character === ')' && --$depth === 0) return $index;
+        }
+        return null;
+    }
+
+    private function splitArguments(string $arguments): array
+    {
+        if (trim($arguments) === '') return [];
+        $parts = [];
+        $start = 0;
+        $depth = 0;
+        $length = strlen($arguments);
+        for ($index = 0; $index < $length; $index++) {
+            $character = $arguments[$index];
+            if ($character === "'" || $character === '"' || $character === '`') {
+                $quote = $character;
+                for ($index++; $index < $length; $index++) {
+                    if ($arguments[$index] === '\\' && $quote !== '`') { $index++; continue; }
+                    if ($arguments[$index] === $quote) {
+                        if ($index + 1 < $length && $arguments[$index + 1] === $quote) { $index++; continue; }
+                        break;
+                    }
+                }
+                continue;
+            }
+            if ($character === '(') $depth++;
+            elseif ($character === ')' && $depth > 0) $depth--;
+            elseif ($character === ',' && $depth === 0) {
+                $parts[] = trim(substr($arguments, $start, $index - $start));
+                $start = $index + 1;
+            }
+        }
+        $parts[] = trim(substr($arguments, $start));
+        return $parts;
+    }
+
+    private function renderFunction(string $name, array $arguments): ?string
+    {
+        $count = count($arguments);
+        foreach ($arguments as &$argument) $argument = $this->rewriteScalarFunctions($argument);
+        unset($argument);
+
+        return match ($name) {
+            'IF' => $count === 3 ? 'CASE WHEN '.$arguments[0].' THEN '.$arguments[1].' ELSE '.$arguments[2].' END' : null,
+            'LEAST' => $count > 0 ? 'MIN('.implode(',', $arguments).')' : null,
+            'GREATEST' => $count > 0 ? 'MAX('.implode(',', $arguments).')' : null,
+            'POW' => $count === 2 ? (trim($arguments[0]) === '2' ? '(1 << ('.$arguments[1].'))' : 'pow('.$arguments[0].','.$arguments[1].')') : null,
+            'LEFT' => $count === 2 ? 'substr('.$arguments[0].',1,'.$arguments[1].')' : null,
+            'CONCAT' => $count > 0 ? '('.implode(' || ', $arguments).')' : null,
+            default => null,
+        };
+    }
+
+    private function normalizeStringLiterals(string $sql): string
+    {
+        return preg_replace_callback('/"((?:[^"\\\\]|\\\\.)*)"/', static function (array $match): string {
+            return "'".str_replace("'", "''", stripcslashes($match[1]))."'";
+        }, $sql) ?? $sql;
+    }
+
+    public function translateDdl(string $sql): string
+    {
+        if (!$this->isSqlite()) return $sql;
+        $trimmed = ltrim($sql);
+        if (preg_match('/^CREATE\s+TABLE\b/i', $trimmed) === 1) return $this->createTable($sql);
+        if (preg_match('/^ALTER\s+TABLE\b/i', $trimmed) === 1) return $this->alterTable($sql);
+        if (preg_match('/^CREATE\s+(?:UNIQUE\s+)?INDEX\b/i', $trimmed) === 1) {
+            return preg_replace('/\s+USING\s+(?:BTREE|HASH)\b/i', '', $sql) ?? $sql;
+        }
+        if (preg_match('/^DROP\s+INDEX\s+(?:IF\s+EXISTS\s+)?`?([A-Za-z0-9_]+)`?\s+ON\s+/i', $trimmed, $match) === 1) {
+            return 'DROP INDEX IF EXISTS '.$match[1];
+        }
+        if (preg_match('/^TRUNCATE\s+(?:TABLE\s+)?`?([A-Za-z0-9_]+)`?/i', $trimmed, $match) === 1) {
+            return 'DELETE FROM '.$match[1];
+        }
+        return $sql;
+    }
+
+    private function createTable(string $sql): string
+    {
+        if (preg_match('/\b(?:AUTO_INCREMENT|UNSIGNED|ENGINE\b|TINYINT|MEDIUMTEXT|LONGTEXT|DATETIME\b|ENUM\s*\(|SET\s*\()|(?:^|[,(])\s*(?:UNIQUE\s+|FULLTEXT\s+)?KEY\s+[A-Za-z_]/i', $sql) !== 1) {
+            return $sql;
+        }
+        if (preg_match('/^(\s*)CREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?`?([A-Za-z0-9_]+)`?\s*\(/i', $sql, $match, PREG_OFFSET_CAPTURE) !== 1) {
+            return $sql;
+        }
+        $table = $match[3][0];
+        $open = strpos($sql, '(', (int)$match[0][1]);
+        if ($open === false) return $sql;
+        $close = $this->matchingParenthesis($sql, $open);
+        if ($close === null) return $sql;
+        $body = substr($sql, $open + 1, $close - $open - 1);
+        $items = $this->splitArguments($body);
+
+        $autoColumn = null;
+        $primaryColumns = [];
+        foreach ($items as $item) {
+            if (preg_match('/^`?([A-Za-z0-9_]+)`?\s+(.+)$/s', $item, $column) === 1
+                && !preg_match('/^(?:PRIMARY|UNIQUE|KEY|INDEX|CONSTRAINT|FOREIGN|CHECK|FULLTEXT)\b/i', $item)) {
+                if (preg_match('/\bAUTO_INCREMENT\b/i', $column[2]) === 1) {
+                    $autoColumn = $column[1];
+                    if (preg_match('/\bPRIMARY\s+KEY\b/i', $column[2]) === 1) $primaryColumns = [$column[1]];
+                }
+            } elseif (preg_match('/^PRIMARY\s+KEY\s*\((.*)\)/is', $item, $primary) === 1) {
+                $primaryColumns = $this->identifierList($primary[1]);
+            }
+        }
+        $autoIsSinglePrimary = $autoColumn !== null
+            && count($primaryColumns) === 1
+            && strcasecmp($primaryColumns[0], $autoColumn) === 0;
+
+        $columns = [];
+        $indexes = [];
+        foreach ($items as $item) {
+            if (preg_match('/^PRIMARY\s+KEY\s*\((.*)\)/is', $item, $primary) === 1) {
+                if (!$autoIsSinglePrimary) $columns[] = 'PRIMARY KEY('.implode(',', $this->identifierList($primary[1])).')';
+                continue;
+            }
+            if (preg_match('/^UNIQUE\s+(?:KEY|INDEX)\s+`?([A-Za-z0-9_]+)`?\s*\((.*)\)/is', $item, $unique) === 1) {
+                $indexes[] = 'CREATE UNIQUE INDEX IF NOT EXISTS '.$unique[1].' ON '.$table.' ('.implode(',', $this->identifierList($unique[2])).')';
+                continue;
+            }
+            if (preg_match('/^UNIQUE\s*\((.*)\)/is', $item, $unique) === 1) {
+                $columns[] = 'UNIQUE('.implode(',', $this->identifierList($unique[1])).')';
+                continue;
+            }
+            if (preg_match('/^(?:FULLTEXT\s+)?(?:KEY|INDEX)\s+`?([A-Za-z0-9_]+)`?\s*\((.*)\)/is', $item, $index) === 1) {
+                if (preg_match('/^FULLTEXT\b/i', $item) !== 1) {
+                    $indexes[] = 'CREATE INDEX IF NOT EXISTS '.$index[1].' ON '.$table.' ('.implode(',', $this->identifierList($index[2])).')';
+                }
+                continue;
+            }
+            if (preg_match('/^(?:CONSTRAINT\b|FOREIGN\s+KEY\b|CHECK\b)/i', $item) === 1) {
+                $columns[] = $item;
+                continue;
+            }
+            $columns[] = $this->translateColumn($item, $autoColumn !== null && $autoIsSinglePrimary);
+        }
+
+        $statement = 'CREATE TABLE '.($match[2][0] !== '' ? 'IF NOT EXISTS ' : '').$table.' ('.implode(',', $columns).')';
+        if (!$indexes) return $statement;
+        return $statement.self::DDL_SEPARATOR.implode(self::DDL_SEPARATOR, $indexes);
+    }
+
+    private function alterTable(string $sql): string
+    {
+        if (preg_match('/^\s*ALTER\s+TABLE\s+`?([A-Za-z0-9_]+)`?\s+(.+)$/is', $sql, $match) !== 1) return $sql;
+        $table = $match[1];
+        $operation = trim($match[2]);
+
+        if (preg_match('/^ADD\s+(?:UNIQUE\s+)?(?:KEY|INDEX)\s+`?([A-Za-z0-9_]+)`?\s*\((.*)\)/is', $operation, $index) === 1) {
+            $unique = preg_match('/^ADD\s+UNIQUE\b/i', $operation) === 1 ? 'UNIQUE ' : '';
+            return 'CREATE '.$unique.'INDEX IF NOT EXISTS '.$index[1].' ON '.$table.' ('.implode(',', $this->identifierList($index[2])).')';
+        }
+        if (preg_match('/^ADD\s+(?:FULLTEXT\s+)?(?:KEY|INDEX)\b/i', $operation) === 1) return 'SELECT 1';
+        if (preg_match('/^ADD\s+(?:CONSTRAINT|FOREIGN|CHECK|PRIMARY)\b/i', $operation) === 1) {
+            throw new \RuntimeException('SQLite cannot add this constraint with ALTER TABLE.');
+        }
+        if (preg_match('/^ADD\s+(?:COLUMN\s+)?(.+)$/is', $operation, $add) === 1) {
+            $definition = preg_replace('/\s+(?:AFTER\s+`?[A-Za-z0-9_]+`?|FIRST)\s*$/i', '', trim($add[1])) ?? trim($add[1]);
+            return 'ALTER TABLE '.$table.' ADD COLUMN '.$this->translateColumn($definition, false);
+        }
+        if (preg_match('/^DROP\s+(?:INDEX|KEY)\s+`?([A-Za-z0-9_]+)`?/i', $operation, $drop) === 1) {
+            return 'DROP INDEX IF EXISTS '.$drop[1];
+        }
+        if (preg_match('/^DROP\s+COLUMN\s+`?([A-Za-z0-9_]+)`?/i', $operation, $drop) === 1) {
+            return 'ALTER TABLE '.$table.' DROP COLUMN '.$drop[1];
+        }
+        if (preg_match('/^RENAME\s+(?:TO|AS)\s+`?([A-Za-z0-9_]+)`?/i', $operation, $rename) === 1) {
+            return 'ALTER TABLE '.$table.' RENAME TO '.$rename[1];
+        }
+        return $sql;
+    }
+
+    private function translateColumn(string $definition, bool $autoPrimary): string
+    {
+        $definition = trim($definition);
+        if (preg_match('/^`?([A-Za-z0-9_]+)`?\s+(.*)$/s', $definition, $match) !== 1) {
+            throw new \RuntimeException('Invalid SQLite column definition.');
+        }
+        $name = $match[1];
+        $rest = trim($match[2]);
+        $isAuto = preg_match('/\bAUTO_INCREMENT\b/i', $rest) === 1;
+        $rest = preg_replace('/\b(?:UNSIGNED|ZEROFILL|AUTO_INCREMENT)\b/i', '', $rest) ?? $rest;
+        $rest = preg_replace('/\bCHARACTER\s+SET\s+[A-Za-z0-9_]+/i', '', $rest) ?? $rest;
+        $rest = preg_replace('/\bCOLLATE\s+[A-Za-z0-9_]+/i', '', $rest) ?? $rest;
+        $rest = preg_replace("/\\s+COMMENT\\s+'(?:[^'\\\\]|\\\\.|'')*'/is", '', $rest) ?? $rest;
+        $rest = preg_replace('/\bON\s+UPDATE\s+CURRENT_TIMESTAMP(?:\s*\(\s*\d*\s*\))?/i', '', $rest) ?? $rest;
+        $rest = preg_replace('/\bCURRENT_TIMESTAMP\s*\(\s*\d*\s*\)/i', 'CURRENT_TIMESTAMP', $rest) ?? $rest;
+
+        $types = [
+            '/^(?:BIGINT|INTEGER|INT|TINYINT|SMALLINT|MEDIUMINT|BOOL|BOOLEAN)\b(?:\s*\(\s*\d+\s*\))?/i' => 'INTEGER',
+            '/^(?:VARCHAR|CHAR|CHARACTER\s+VARYING|NVARCHAR|NCHAR|TINYTEXT|TEXT|MEDIUMTEXT|LONGTEXT|DATETIME|TIMESTAMP|DATE|TIME|JSON)\b(?:\s*\(\s*\d+\s*\))?/i' => 'TEXT',
+            '/^(?:ENUM|SET)\s*\([^)]*\)/i' => 'TEXT',
+            '/^(?:DECIMAL|NUMERIC)\b(?:\s*\(\s*\d+\s*(?:,\s*\d+)?\s*\))?/i' => 'NUMERIC',
+            '/^(?:DOUBLE|FLOAT|REAL)\b(?:\s*\(\s*\d+\s*(?:,\s*\d+)?\s*\))?/i' => 'REAL',
+            '/^(?:BLOB|TINYBLOB|MEDIUMBLOB|LONGBLOB|BINARY|VARBINARY)\b(?:\s*\(\s*\d+\s*\))?/i' => 'BLOB',
+        ];
+        foreach ($types as $pattern => $replacement) {
+            if (preg_match($pattern, $rest) === 1) {
+                $rest = preg_replace($pattern, $replacement, $rest, 1) ?? $rest;
+                break;
+            }
+        }
+        $rest = trim(preg_replace('/\s+/', ' ', $rest) ?? $rest);
+
+        if ($isAuto && $autoPrimary) {
+            $rest = preg_replace('/\bPRIMARY\s+KEY\b|\bNOT\s+NULL\b/i', '', $rest) ?? $rest;
+            $rest = trim(preg_replace('/^\s*(?:INTEGER|TEXT|NUMERIC|REAL|BLOB)\b/i', '', trim($rest)) ?? $rest);
+            return $name.' INTEGER PRIMARY KEY AUTOINCREMENT'.($rest !== '' ? ' '.$rest : '');
+        }
+        return $name.' '.$rest;
+    }
+
+    private function identifierList(string $list): array
+    {
+        $identifiers = [];
+        foreach (explode(',', $list) as $identifier) {
+            $identifier = trim(trim($identifier), '`" ');
+            if (preg_match('/^[A-Za-z][A-Za-z0-9_]*$/', $identifier) !== 1) {
+                throw new \RuntimeException('Invalid SQLite identifier.');
+            }
+            $identifiers[] = $identifier;
+        }
+        return $identifiers;
+    }
+
+    public static function ddlSeparator(): string
+    {
+        return self::DDL_SEPARATOR;
+    }
+}
+
+/** Connection wrapper that keeps MySQL SQL portable without touching call sites. */
+final class DatabaseConnection extends \PDO
+{
+    private SqlDialect $dialect;
+    private array $translated = [];
+    private bool $sqliteTransaction = false;
+
+    public function __construct(string $dsn, ?string $username = null, ?string $password = null, ?array $options = null, string $driver = 'mysql')
+    {
+        parent::__construct($dsn, $username, $password, $options);
+        $this->dialect = new SqlDialect($driver);
+        if ($this->dialect->isSqlite()) {
+            $connection = $this;
+            $this->sqliteCreateFunction('GET_LOCK', static function ($name, $timeout = 0) use ($connection): int {
+                return AdvisoryLockManager::instance()->acquire((string)$name, max(0, min(30, (int)$timeout)), $connection) ? 1 : 0;
+            }, 2);
+            $this->sqliteCreateFunction('RELEASE_LOCK', static function ($name): int {
+                AdvisoryLockManager::instance()->release((string)$name);
+                return 1;
+            }, 1);
+            $this->exec('PRAGMA busy_timeout = 5000');
+            $this->exec('PRAGMA journal_mode = WAL');
+            $this->exec('PRAGMA synchronous = NORMAL');
+            $this->exec('PRAGMA temp_store = MEMORY');
+            $this->exec('PRAGMA foreign_keys = ON');
+        }
+    }
+
+    public function dialect(): SqlDialect
+    {
+        return $this->dialect;
+    }
+
+    private function translateSql(string $sql): string
+    {
+        if (!$this->dialect->isSqlite()) return $sql;
+        if (isset($this->translated[$sql])) return $this->translated[$sql];
+        $translated = $this->dialect->translate($sql, $this);
+        if (count($this->translated) < 512) $this->translated[$sql] = $translated;
+        return $translated;
+    }
+
+    public function prepare(string $query, array $options = []): \PDOStatement|false
+    {
+        return parent::prepare($this->translateSql($query), $options);
+    }
+
+    public function exec(string $statement): int|false
+    {
+        $translated = $this->translateSql($statement);
+        $separator = SqlDialect::ddlSeparator();
+        if (!$this->dialect->isSqlite() || !str_contains($translated, $separator)) {
+            return parent::exec($translated);
+        }
+        $affected = 0;
+        foreach (explode($separator, $translated) as $part) {
+            $part = trim($part);
+            if ($part === '') continue;
+            $result = parent::exec($part);
+            if ($result === false) return false;
+            $affected += $result;
+        }
+        return $affected;
+    }
+
+    public function query(string $query, ?int $fetchMode = null, mixed ...$fetchModeArgs): \PDOStatement|false
+    {
+        $sql = $this->translateSql($query);
+        if ($fetchMode === null) return parent::query($sql);
+        return parent::query($sql, $fetchMode, ...$fetchModeArgs);
+    }
+
+    public function beginTransaction(): bool
+    {
+        if (!$this->dialect->isSqlite()) return parent::beginTransaction();
+        if ($this->sqliteTransaction) return false;
+        if (parent::exec('BEGIN IMMEDIATE') === false) return false;
+        $this->sqliteTransaction = true;
+        return true;
+    }
+
+    public function commit(): bool
+    {
+        if (!$this->dialect->isSqlite()) return parent::commit();
+        if (!$this->sqliteTransaction) return false;
+        try {
+            if (parent::exec('COMMIT') === false) {
+                $this->sqliteTransaction = false;
+                return false;
+            }
+        } catch (\Throwable $error) {
+            $this->sqliteTransaction = false;
+            throw $error;
+        }
+        $this->sqliteTransaction = false;
+        return true;
+    }
+
+    public function rollBack(): bool
+    {
+        if (!$this->dialect->isSqlite()) return parent::rollBack();
+        if (!$this->sqliteTransaction) return false;
+        try {
+            parent::exec('ROLLBACK');
+        } catch (\Throwable) {
+            // The failed statement can close the transaction before rollback.
+        }
+        $this->sqliteTransaction = false;
+        return true;
+    }
+
+    public function inTransaction(): bool
+    {
+        return $this->dialect->isSqlite() ? $this->sqliteTransaction : parent::inTransaction();
+    }
+}
+
+/** Process-local advisory locks; MySQL uses GET_LOCK, SQLite uses flock. */
+final class AdvisoryLockManager
+{
+    private static ?self $instance = null;
+    private array $depths = [];
+    private array $handles = [];
+    private array $connections = [];
+
+    public static function instance(): self
+    {
+        return self::$instance ??= new self();
+    }
+
+    public function acquire(string $name, int $timeout, \PDO $connection): bool
+    {
+        if (isset($this->depths[$name])) {
+            $this->depths[$name]++;
+            return true;
+        }
+        $this->connections[$name] = $connection;
+        if (database_driver() === 'sqlite') {
+            if ($connection instanceof DatabaseConnection && $connection->inTransaction()) {
+                $this->depths[$name] = 1;
+                return true;
+            }
+            $directory = \config_directory().'/locks';
+            if (!is_dir($directory) && !@mkdir($directory, 0700, true) && !is_dir($directory)) {
+                unset($this->connections[$name]);
+                return false;
+            }
+            $handle = @fopen($directory.'/'.hash('sha256', $name).'.lock', 'c');
+            if ($handle === false) {
+                unset($this->connections[$name]);
+                return false;
+            }
+            $deadline = microtime(true) + $timeout;
+            do {
+                if (@flock($handle, LOCK_EX | LOCK_NB)) {
+                    $this->depths[$name] = 1;
+                    $this->handles[$name] = $handle;
+                    return true;
+                }
+                if ($timeout === 0 || microtime(true) >= $deadline) break;
+                usleep(20000);
+            } while (true);
+            fclose($handle);
+            unset($this->connections[$name]);
+            return false;
+        }
+
+        $statement = $connection->prepare('SELECT GET_LOCK(?,?)');
+        $statement->execute([$name, $timeout]);
+        if ((string)$statement->fetchColumn() !== '1') {
+            unset($this->connections[$name]);
+            return false;
+        }
+        $this->depths[$name] = 1;
+        return true;
+    }
+
+    public function release(string $name): void
+    {
+        if (!isset($this->depths[$name])) return;
+        if (--$this->depths[$name] > 0) return;
+        unset($this->depths[$name]);
+        if (isset($this->handles[$name])) {
+            @flock($this->handles[$name], LOCK_UN);
+            @fclose($this->handles[$name]);
+            unset($this->handles[$name], $this->connections[$name]);
+            return;
+        }
+        $connection = $this->connections[$name] ?? null;
+        unset($this->connections[$name]);
+        if (database_driver() !== 'sqlite' && $connection instanceof \PDO) {
+            try {
+                $statement = $connection->prepare('SELECT RELEASE_LOCK(?)');
+                $statement->execute([$name]);
+                $statement->fetchColumn();
+            } catch (\Throwable) {
+                // Locks are released automatically when the connection closes.
+            }
+        }
+    }
+}
+
+}
+
+namespace LiteBBS\Application {
+
 function transaction_manager(): TransactionManager
 {
     static $manager;
@@ -796,7 +1489,81 @@ function start_session(): void { if (session_status() !== PHP_SESSION_ACTIVE) { 
 function release_session(): void { if (session_status() === PHP_SESSION_ACTIVE && !session_write_close()) throw new RuntimeException('PHP session write failed'); }
 function clear_session_cookie(): void { $params=session_get_cookie_params();setcookie(session_name(),'', ['expires'=>time()-3600,'path'=>(string)($params['path']??'/'),'secure'=>(bool)($params['secure']??false),'httponly'=>(bool)($params['httponly']??true),'samesite'=>(string)($params['samesite']??'Lax')]); }
 function request_is_https(): bool { return (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (PHP_SAPI !== 'cli' && getenv('LITEBBS_HTTPS') === '1'); }
-function database_error_message(PDOException $error): string { $info=$error->errorInfo;$driverCode=(int)($info[1]??$error->getCode());return match($driverCode){1045,1698=>'数据库认证失败：请检查数据库用户名、密码，以及该用户是否允许从当前 Web 服务器连接。',1049=>'数据库不存在：请先创建填写的数据库，或更正数据库名称。',1044,1142,1143=>'数据库权限不足：该账户需要访问目标数据库并创建表、索引和初始数据。',default=>'数据库不可用：请检查数据库主机、端口、网络访问和服务状态。'}; }
+function database_error_message(PDOException $error, ?string $driver = null): string
+{
+    $info = $error->errorInfo;
+    $driverCode = (int)($info[1] ?? $error->getCode());
+    if (($driver ?? database_driver()) === 'sqlite') {
+        return match ($driverCode) {
+            5, 6 => 'SQLite 数据库繁忙：请稍后重试，或检查数据库文件所在磁盘的写入性能。',
+            8 => 'SQLite 数据库文件为只读：请检查 database 目录及数据库文件的写入权限。',
+            13 => 'SQLite 数据库写入失败：数据库文件所在磁盘空间不足。',
+            14 => 'SQLite 数据库文件无法打开：请检查 database 目录权限和文件路径。',
+            19 => 'SQLite 数据库约束校验失败：请检查初始数据或已有数据。',
+            default => 'SQLite 数据库不可用：请检查 database 目录权限、磁盘空间和数据库文件状态。',
+        };
+    }
+    return match ($driverCode) {
+        1045, 1698 => '数据库认证失败：请检查数据库用户名、密码，以及该用户是否允许从当前 Web 服务器连接。',
+        1049 => '数据库不存在：请先创建填写的数据库，或更正数据库名称。',
+        1044, 1142, 1143 => '数据库权限不足：该账户需要访问目标数据库并创建表、索引和初始数据。',
+        default => '数据库不可用：请检查数据库主机、端口、网络访问和服务状态。',
+    };
+}
+
+function database_driver(): string
+{
+    static $driver;
+    if ($driver !== null) return $driver;
+    $config = load_config();
+    return $driver = strtolower((string)($config['driver'] ?? 'mysql')) === 'sqlite' ? 'sqlite' : 'mysql';
+}
+
+function database_is_sqlite(): bool
+{
+    return database_driver() === 'sqlite';
+}
+
+function database_table_exists(PDO $pdo, string $table): bool
+{
+    if (preg_match('/^[A-Za-z0-9_]{1,64}$/', $table) !== 1) return false;
+    if (database_is_sqlite()) {
+        $statement = $pdo->prepare("SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name=? LIMIT 1");
+    } else {
+        $statement = $pdo->prepare('SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=? LIMIT 1');
+    }
+    $statement->execute([$table]);
+    return (bool)$statement->fetchColumn();
+}
+
+function database_column_exists(PDO $pdo, string $table, string $column): bool
+{
+    if (preg_match('/^[A-Za-z0-9_]{1,64}$/', $table) !== 1 || preg_match('/^[A-Za-z0-9_]{1,64}$/', $column) !== 1) return false;
+    if (database_is_sqlite()) {
+        foreach ($pdo->query('PRAGMA table_info("'.$table.'")')->fetchAll() as $row) {
+            if (strcasecmp((string)($row['name'] ?? ''), $column) === 0) return true;
+        }
+        return false;
+    }
+    $statement = $pdo->prepare('SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name=? AND column_name=? LIMIT 1');
+    $statement->execute([$table, $column]);
+    return (bool)$statement->fetchColumn();
+}
+
+function database_index_exists(PDO $pdo, string $table, string $index): bool
+{
+    if (preg_match('/^[A-Za-z0-9_]{1,64}$/', $table) !== 1 || preg_match('/^[A-Za-z0-9_]{1,64}$/', $index) !== 1) return false;
+    if (database_is_sqlite()) {
+        foreach ($pdo->query('PRAGMA index_list("'.$table.'")')->fetchAll() as $row) {
+            if (strcasecmp((string)($row['name'] ?? ''), $index) === 0) return true;
+        }
+        return false;
+    }
+    $statement = $pdo->prepare('SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name=? AND index_name=? LIMIT 1');
+    $statement->execute([$table, $index]);
+    return (bool)$statement->fetchColumn();
+}
+
 function db(): PDO
 {
     static $pdo;
@@ -805,18 +1572,25 @@ function db(): PDO
     $startedAt = hrtime(true);
     try {
         $config = load_config();
+        $driver = strtolower((string)($config['driver'] ?? 'mysql')) === 'sqlite' ? 'sqlite' : 'mysql';
         $options = [
             PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-            PDO::ATTR_EMULATE_PREPARES => false,
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
             PDO::ATTR_TIMEOUT => max(1, min(10, (int)(getenv('LITEBBS_DB_CONNECT_TIMEOUT') ?: 2))),
         ];
-        if (getenv('LITEBBS_DB_PERSISTENT') === '1') $options[PDO::ATTR_PERSISTENT] = true;
-        $dsn = 'mysql:host='.$config['host'].';port='.$config['port'].';dbname='.$config['name'].';charset=utf8mb4';
-        return $pdo = new PDO($dsn, $config['user'], $config['pass'], $options);
+        if ($driver === 'mysql') {
+            $options[PDO::ATTR_EMULATE_PREPARES] = false;
+            if (getenv('LITEBBS_DB_PERSISTENT') === '1') $options[PDO::ATTR_PERSISTENT] = true;
+            $dsn = 'mysql:host='.$config['host'].';port='.$config['port'].';dbname='.$config['name'].';charset=utf8mb4';
+            return $pdo = new \LiteBBS\Framework\DatabaseConnection($dsn, $config['user'], $config['pass'], $options, 'mysql');
+        }
+
+        $path = (string)($config['path'] ?? '');
+        if ($path === '' || !is_file($path)) throw new PDOException('SQLite database file is missing.');
+        return $pdo = new \LiteBBS\Framework\DatabaseConnection('sqlite:'.$path, null, null, $options, 'sqlite');
     } catch (PDOException $error) {
         if (PHP_SAPI === 'cli') throw $error;
-        error_log('database connection failed code='.(string)$error->getCode());
+        error_log('database connection failed driver='.($driver ?? 'unknown').' code='.(string)$error->getCode());
         // The themed error page may depend on the same database.
         $response = (new \LiteBBS\Framework\Response('数据库暂不可用，请稍后重试。', 503))
             ->header('Content-Type', 'text/plain; charset=utf-8')
@@ -991,11 +1765,11 @@ function permanently_delete_topic(int $id): void
         ksort($deltas, SORT_NUMERIC);
         foreach ($deltas as $userId => $delta) h('UPDATE users SET points=points-? WHERE id=?', [$delta, $userId]);
         h('DELETE FROM point_ledger WHERE ref_type="topic" AND ref_id=?', [$id]);
-        h('DELETE l FROM posts p STRAIGHT_JOIN point_ledger l ON l.ref_type="post" AND l.ref_id=p.id WHERE p.topic_id=?', [$id]);
+        h('DELETE FROM point_ledger WHERE ref_type="post" AND ref_id IN (SELECT id FROM posts WHERE topic_id=?)', [$id]);
         h('DELETE FROM notifications WHERE topic_id=?', [$id]);
-        h('DELETE n FROM notifications n JOIN posts p ON p.id=n.post_id WHERE p.topic_id=?', [$id]);
-        h('DELETE r FROM post_revisions r JOIN posts p ON p.id=r.post_id WHERE p.topic_id=?', [$id]);
-        h('UPDATE post_attachments a JOIN posts p ON p.id=a.post_id SET a.post_id=NULL WHERE p.topic_id=?', [$id]);
+        h('DELETE FROM notifications WHERE post_id IN (SELECT id FROM posts WHERE topic_id=?)', [$id]);
+        h('DELETE FROM post_revisions WHERE post_id IN (SELECT id FROM posts WHERE topic_id=?)', [$id]);
+        h('UPDATE post_attachments SET post_id=NULL WHERE post_id IN (SELECT id FROM posts WHERE topic_id=?)', [$id]);
         h('DELETE FROM posts WHERE topic_id=?', [$id]);
         h('DELETE FROM topics WHERE id=?', [$id]);
         audit('topic.permanently_deleted', 'topic', $id);
@@ -1465,16 +2239,19 @@ function cached_topic_count(string $scope, ?int $categoryId = null, ?int $maximu
     return (int)($values[0] ?? 0);
 }
 function cached_sitemap_max_topic_id(): int { $versions=cache_versions(['topics','categories','sitemap']);$key='sitemap:max-topic-id:v1:'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['sitemap'];$value=public_cached($key,3600,static function():array{return [(int)h('SELECT COALESCE(MAX(t.id),0) FROM topics t JOIN categories c ON c.id=t.category_id WHERE t.status="normal" AND c.is_visible=1')->fetchColumn()];});return (int)($value[0]??0); }
-function topic_last_post_pointer_available(): bool { $value=cached('schema:topics:last-post-pointer',60,static function():array{return [(bool)h('SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name="topics" AND column_name="last_post_id" LIMIT 1')->fetchColumn()];});return !empty($value[0]); }
+function topic_last_post_pointer_available(): bool { $value=cached('schema:topics:last-post-pointer',60,static function():array{return [database_column_exists(db(),'topics','last_post_id')];});return !empty($value[0]); }
 function migrate_topic_last_post_pointer(?PDO $pdo=null): bool {
     $pdo=$pdo??db();
     $lock=$pdo->prepare('SELECT GET_LOCK(?, 5)');$lock->execute(['litebbs:topic-last-post-pointer']);
     if (!(bool)$lock->fetchColumn()) throw new RuntimeException('数据库优化正在由另一项任务执行，请稍后重试。');
     try {
-        $column=$pdo->prepare('SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name="topics" AND column_name="last_post_id" LIMIT 1');$column->execute();
-        if ($column->fetchColumn()) { write_cache('schema:topics:last-post-pointer',[true],60); return false; }
+        if (database_column_exists($pdo,'topics','last_post_id')) { write_cache('schema:topics:last-post-pointer',[true],60); return false; }
         $pdo->exec('ALTER TABLE topics ADD COLUMN last_post_id BIGINT UNSIGNED NULL AFTER view_count');
-        $pdo->exec('UPDATE topics t LEFT JOIN (SELECT topic_id,MAX(id) AS post_id FROM posts WHERE status="normal" GROUP BY topic_id) p ON p.topic_id=t.id SET t.last_post_id=p.post_id');
+        if (database_is_sqlite()) {
+            $pdo->exec('UPDATE topics SET last_post_id=(SELECT MAX(p.id) FROM posts p WHERE p.topic_id=topics.id AND p.status=\'normal\')');
+        } else {
+            $pdo->exec('UPDATE topics t LEFT JOIN (SELECT topic_id,MAX(id) AS post_id FROM posts WHERE status="normal" GROUP BY topic_id) p ON p.topic_id=t.id SET t.last_post_id=p.post_id');
+        }
         $migration=$pdo->prepare('INSERT IGNORE INTO schema_migrations(version,applied_at) VALUES(?,UTC_TIMESTAMP(6))');$migration->execute(['3.2.0-last-post-pointer']);
         write_cache('schema:topics:last-post-pointer',[true],60);
         return true;
@@ -1483,10 +2260,7 @@ function migrate_topic_last_post_pointer(?PDO $pdo=null): bool {
     }
 }
 function private_messages_sender_index_available(?PDO $pdo=null): bool {
-    $pdo=$pdo??db();
-    $index=$pdo->prepare('SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name="private_messages" AND index_name="ix_messages_sender" LIMIT 1');
-    $index->execute();
-    return (bool)$index->fetchColumn();
+    return database_index_exists($pdo??db(),'private_messages','ix_messages_sender');
 }
 function migrate_private_messages_sender_index(?PDO $pdo=null): bool {
     $pdo=$pdo??db();
@@ -1502,10 +2276,7 @@ function migrate_private_messages_sender_index(?PDO $pdo=null): bool {
     }
 }
 function private_messages_conversation_reverse_index_available(?PDO $pdo=null): bool {
-    $pdo=$pdo??db();
-    $index=$pdo->prepare('SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name="private_messages" AND index_name="ix_messages_conversation_reverse" LIMIT 1');
-    $index->execute();
-    return (bool)$index->fetchColumn();
+    return database_index_exists($pdo??db(),'private_messages','ix_messages_conversation_reverse');
 }
 function migrate_private_messages_conversation_reverse_index(?PDO $pdo=null): bool {
     $pdo=$pdo??db();
@@ -1570,7 +2341,9 @@ function database_maintenance_report(?PDO $pdo=null): array {
 }
 function legacy_database_table_pairs(?PDO $pdo=null): array {
     $pdo=$pdo??db();
-    $tables=$pdo->query("SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name LIKE 'plugin!_%' ESCAPE '!'")->fetchAll(PDO::FETCH_COLUMN);
+    $tables=database_is_sqlite()
+        ? $pdo->query("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'plugin!_%' ESCAPE '!'")->fetchAll(PDO::FETCH_COLUMN)
+        : $pdo->query("SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name LIKE 'plugin!_%' ESCAPE '!'")->fetchAll(PDO::FETCH_COLUMN);
     $available=array_fill_keys(array_map('strval',$tables),true);$pairs=[];
     $protected=[];
     foreach($pdo->query('SELECT name FROM plugins WHERE enabled=1')->fetchAll(PDO::FETCH_COLUMN) as $plugin){
@@ -1598,9 +2371,8 @@ function legacy_database_table_pairs(?PDO $pdo=null): array {
 function cleanup_legacy_database_tables(?PDO $pdo=null): array {
     $pdo=$pdo??db();$removed=[];
     foreach(legacy_database_table_pairs($pdo) as $legacy=>$current){
-        $exists=$pdo->prepare('SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=?');
-        $exists->execute([$legacy]);if(!$exists->fetchColumn())continue;
-        $exists->execute([$current]);if(!$exists->fetchColumn())throw new RuntimeException('新附件表不存在，拒绝删除 '.$legacy);
+        if(!database_table_exists($pdo,$legacy))continue;
+        if(!database_table_exists($pdo,$current))throw new RuntimeException('新附件表不存在，拒绝删除 '.$legacy);
         $oldCount=(int)$pdo->query('SELECT COUNT(*) FROM `'.$legacy.'`')->fetchColumn();
         $newCount=(int)$pdo->query('SELECT COUNT(*) FROM `'.$current.'`')->fetchColumn();
         if($newCount<$oldCount)throw new RuntimeException('新附件表数据少于旧表，拒绝删除 '.$legacy);
@@ -1609,9 +2381,7 @@ function cleanup_legacy_database_tables(?PDO $pdo=null): array {
     return $removed;
 }
 function database_index_available(PDO $pdo,string $table,string $index): bool {
-    $statement=$pdo->prepare('SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name=? AND index_name=? LIMIT 1');
-    $statement->execute([$table,$index]);
-    return (bool)$statement->fetchColumn();
+    return database_index_exists($pdo,$table,$index);
 }
 function message_review_indexes(): array {
     return [
@@ -1701,10 +2471,7 @@ function migrate_queue_cleanup_indexes(?PDO $pdo=null): bool {
     }
 }
 function topic_search_prefix_index_available(?PDO $pdo=null): bool {
-    $pdo=$pdo??db();
-    $index=$pdo->prepare('SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name="topics" AND index_name="ix_topics_search_prefix" LIMIT 1');
-    $index->execute();
-    return (bool)$index->fetchColumn();
+    return database_index_exists($pdo??db(),'topics','ix_topics_search_prefix');
 }
 function migrate_topic_search_prefix_index(?PDO $pdo=null): bool {
     $pdo=$pdo??db();
@@ -1721,7 +2488,7 @@ function migrate_topic_search_prefix_index(?PDO $pdo=null): bool {
 }
 function topic_participants_available(?PDO $pdo=null): bool {
     $pdo=$pdo??db();
-    $value=cached('schema:topic-participants',60,static function() use($pdo): array {$table=$pdo->prepare('SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name="topic_participants" LIMIT 1');$table->execute();return [(bool)$table->fetchColumn()];});
+    $value=cached('schema:topic-participants',60,static function() use($pdo): array {return [database_table_exists($pdo,'topic_participants')];});
     return !empty($value[0]);
 }
 function migrate_topic_participants(?PDO $pdo=null): bool {
@@ -2403,7 +3170,7 @@ function process_notification_outbox(int $limit = 1): int {
             // The cursor is a user ID so batches remain deterministic across workers.
             $recipientFilter = ' WHERE topic_id=? AND user_id>? AND user_id NOT IN (?,?)';
             $args = [(int)$event['topic_id'], (int)$event['fanout_cursor'], (int)$event['actor_id'], (int)$author];
-            $recipients = h('(SELECT user_id FROM topic_subscriptions'.$recipientFilter.' ORDER BY user_id LIMIT 501) UNION (SELECT '.$distinct.'user_id FROM '.$recipientSource.$recipientFilter.$participantStatus.' ORDER BY user_id LIMIT 501) ORDER BY user_id LIMIT 501', [...$args, ...$args])->fetchAll(PDO::FETCH_COLUMN);
+            $recipients = h('SELECT user_id FROM (SELECT user_id FROM topic_subscriptions'.$recipientFilter.' ORDER BY user_id LIMIT 501) UNION SELECT user_id FROM (SELECT '.$distinct.'user_id FROM '.$recipientSource.$recipientFilter.$participantStatus.' ORDER BY user_id LIMIT 501) ORDER BY user_id LIMIT 501', [...$args, ...$args])->fetchAll(PDO::FETCH_COLUMN);
             $hasMore=count($recipients)>500;
             if($hasMore)array_pop($recipients);
             if($recipients){
@@ -2701,7 +3468,8 @@ if ($request->path === '/search' && $request->method === 'GET') {
         if (text_length($term) < 3) $body .= '<p>请输入至少三个字符。</p>';
         else {
             limit_action('search', 10, 300, $viewer ? 'user:'.$viewer['id'] : 'ip:'.($request->server['REMOTE_ADDR'] ?? ''));
-            $ascii = preg_match('/^[\x00-\x7F]+$/', $term) === 1;
+            $sqlite = database_is_sqlite();
+            $ascii = !$sqlite && preg_match('/^[\x00-\x7F]+$/', $term) === 1;
             $sql = $ascii ? 'MATCH(t.title) AGAINST (? IN NATURAL LANGUAGE MODE)' : 't.title LIKE ?';
             $arg = $ascii ? $term : $term.'%';
             $loadRows = static function () use ($sql, $arg): array {
@@ -2712,7 +3480,7 @@ if ($request->path === '/search' && $request->method === 'GET') {
                 $rows = $loadRows();
             } else {
                 $versions = cache_versions(['topics', 'categories']);
-                $rows = cached('search:v3:'.hash('sha256', ($ascii ? 'fulltext:' : 'prefix:').$term).':'.(int)$versions['topics'].':'.(int)$versions['categories'], 30, $loadRows);
+                $rows = cached('search:v3:'.hash('sha256', (($ascii ? 'fulltext:' : ($sqlite ? 'sqlite-prefix:' : 'prefix:'))).$term).':'.(int)$versions['topics'].':'.(int)$versions['categories'], 30, $loadRows);
             }
             $visibleRows = [];
             foreach ($rows as $row) {
@@ -3032,9 +3800,9 @@ if ($recipientName !== '') {
 // Bound both directions with covering index reads before loading message bodies.
 $rows = h('SELECT m.id message_id,m.sender_id,m.recipient_id,m.body,m.created_at,m.read_at,s.username sender_name,r.username recipient_name
     FROM (
-        (SELECT id FROM private_messages WHERE sender_id=? ORDER BY id DESC LIMIT 100)
+        SELECT id FROM (SELECT id FROM private_messages WHERE sender_id=? ORDER BY id DESC LIMIT 100)
         UNION ALL
-        (SELECT id FROM private_messages WHERE recipient_id=? ORDER BY id DESC LIMIT 100)
+        SELECT id FROM (SELECT id FROM private_messages WHERE recipient_id=? ORDER BY id DESC LIMIT 100)
     ) recent
     JOIN private_messages m ON m.id=recent.id
     JOIN users s ON s.id=m.sender_id
