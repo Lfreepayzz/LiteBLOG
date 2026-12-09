@@ -98,6 +98,7 @@ if (!$worker) {
 }
 
 require $site.'/app/kernel.php';
+require_once $site.'/app/admin.php';
 $pdo = db();
 $second = null;
 $report = ['passed'=>true, 'started_at'=>gmdate('c'), 'database'=>$configuration['name'], 'site'=>$site,
@@ -359,6 +360,10 @@ try {
     $check('migration_and_plugin_compatibility', static function () use ($pdo, $assert): array {
         $changes = migrate_performance_indexes($pdo);
         $assert(!in_array(true, $changes, true), 'Performance migrations were not repeatable on the current schema.');
+        $schema = admin_schema_sync_report($pdo);
+        $assert($schema['ready'], 'The schema checker reports the current database as incomplete: '.json_encode($schema['missing'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+        $sync = admin_schema_sync($pdo);
+        $assert(!$sync['tables'] && !$sync['columns'] && !$sync['indexes'], 'A current database schema should synchronize without changes.');
         extension_runtime_load();
         $plugins = array_keys(extension_registry()['plugins']);
         $assert(in_array('markdown', $plugins, true) && in_array('site-stats', $plugins, true), 'Expected fixture plugins are not running.');
@@ -366,7 +371,7 @@ try {
         $assert(str_contains($markdown, '<strong>audit</strong>'), 'The markdown renderer did not run.');
         $sidebar = site_stats_render_sidebar();
         $assert(str_contains($sidebar, 'site-stats-sidebar'), 'The site-stats renderer did not run.');
-        return ['migration_changes'=>$changes, 'plugins'=>$plugins, 'markdown_verified'=>true, 'site_stats_verified'=>true];
+        return ['migration_changes'=>$changes, 'schema_report_ready'=>$schema['ready'], 'schema_sync_changes'=>$sync, 'plugins'=>$plugins, 'markdown_verified'=>true, 'site_stats_verified'=>true];
     });
 } catch (Throwable $error) {
     $report['passed'] = false;
