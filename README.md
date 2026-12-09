@@ -22,7 +22,7 @@ LiteBLOG 是一个轻量 PHP + MySQL/ 博客/论坛程序，提供主题讨论�
 ## 环境要求
 
 - PHP 8.1 或更高版本
-- MySQL 8.0+ 或 MariaDB 10.6+
+- MySQL 8.0+ 或 MariaDB 10.6 或 sqlite
 - PHP 扩展：`pdo_mysql`、`mbstring`、`json`、`fileinfo`、`zip`
 - 扩展市场清单签名需要 `openssl`。在线更新通过 PHP 的 HTTPS 流读取 GitHub，需启用 `allow_url_fopen` 和 OpenSSL 支持。
 - HTTP 或 HTTPS Web 站点（生产环境建议使用 HTTPS）
