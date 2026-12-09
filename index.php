@@ -239,6 +239,7 @@ $request->path = request_internal_path();
 define('LITEBBS_FRAMEWORK_DISPATCH',true);
 $kernel = new \LiteBBS\Framework\Kernel();
 extension_bind_core_services($kernel->container);
+theme_extension_boot();
 $kernel->middleware(new \LiteBBS\Application\RequestObservabilityMiddleware());
 $kernel->middleware(new \LiteBBS\Application\PluginRequestMiddleware());
 $kernel->middleware(new \LiteBBS\Application\AdminAuthorizationMiddleware());
@@ -402,6 +403,7 @@ register_application_routes($kernel->router);
 // Load only the extension that owns the requested public route. Plugin
 // management is dispatched inside the shared /admin/plugins controller.
 if (($publicPlugin = extension_public_route_plugin($path)) !== null) extension_runtime_register_routes($kernel->router, $publicPlugin);
+theme_extension_register_routes($kernel->router);
 $frameworkResponse = $kernel->handle($request, static fn(): \LiteBBS\Framework\Response => litebbs_not_found_response());
 if ($frameworkResponse instanceof \LiteBBS\Framework\Response) {
     $frameworkResponse->send(); exit;

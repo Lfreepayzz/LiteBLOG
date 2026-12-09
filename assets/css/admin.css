@@ -41,7 +41,14 @@ button, input, textarea, select { font: inherit; }
 .admin-sidebar .admin-link.active { background: var(--accent); color: var(--afg); font-weight: 650; }
 .admin-menu-icon { display: grid; flex: 0 0 18px; place-items: center; }
 .admin-menu-icon svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
+.admin-menu-group { position: relative; }
+.admin-menu-group > .admin-link { padding-right: 44px; }
+.admin-submenu-toggle { position: absolute; top: 4px; right: 6px; display: grid; width: 30px; height: 30px; padding: 0; place-items: center; border: 0; border-radius: 4px; background: transparent; color: #c3c4c7; cursor: pointer; }
+.admin-submenu-toggle:hover { background: #2c3338; color: #72aee6; }
+.admin-submenu-toggle span { transition: transform .2s; }
+.admin-submenu-toggle[aria-expanded="true"] span { transform: rotate(180deg); }
 .admin-submenu { padding: 3px 0; background: #2c3338; }
+.admin-submenu[hidden] { display: none; }
 .admin-submenu .admin-link { min-height: 32px; padding-left: 28px; font-size: 13px; }
 .admin-submenu .admin-menu-icon svg { width: 15px; height: 15px; }
 .admin-submenu [aria-current] { color: #fff; font-weight: 700; }

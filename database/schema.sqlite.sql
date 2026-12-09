@@ -31,6 +31,7 @@ CREATE TABLE topic_participants(topic_id INTEGER NOT NULL,user_id INTEGER NOT NU
 CREATE TABLE user_blocks(user_id INTEGER NOT NULL,blocked_user_id INTEGER NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(user_id,blocked_user_id),FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,FOREIGN KEY(blocked_user_id) REFERENCES users(id) ON DELETE CASCADE);
 CREATE TABLE private_messages(id INTEGER PRIMARY KEY AUTOINCREMENT,sender_id INTEGER NOT NULL,recipient_id INTEGER NOT NULL,body TEXT NOT NULL,read_at TEXT NULL,created_at TEXT NOT NULL,FOREIGN KEY(sender_id) REFERENCES users(id),FOREIGN KEY(recipient_id) REFERENCES users(id));
 CREATE TABLE permalink_aliases(id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,alias TEXT NOT NULL COLLATE NOCASE,target_id INTEGER NOT NULL,created_at TEXT NOT NULL);
+CREATE TABLE cmx_topic_tags(topic_id INTEGER NOT NULL PRIMARY KEY,tags TEXT NOT NULL,updated_at DATETIME NOT NULL);
 CREATE INDEX ix_users_role_status ON users(role,status,id);
 CREATE INDEX ix_users_status_created ON users(status,created_at,id);
 CREATE INDEX ix_sessions_user_expiry ON sessions(user_id,expires_at);

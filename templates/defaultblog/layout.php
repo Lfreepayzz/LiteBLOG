@@ -147,38 +147,43 @@ if ($isFeedPage) {
     ) ?? $body;
 }
 
-// Match only the fixed core heading prefix. Leave the body intact if its structure changes.
+// Extension output from topic.thread.before may precede the core heading; preserve it.
+// Match only the fixed core heading prefix and leave the body intact if it changes.
 // The core may attach extra attributes to <header> (e.g. data-topic-id); tolerate them
 // so a new attribute never hides the post hero.
 $hasPostHero = $isTopicPage && preg_match(
-    '~\A<header\b([^>]*\bclass="[^"]*\btopic-page-heading\b[^"]*"[^>]*)><div class="topic-heading-topline">'
+    '~<header\b([^>]*\bclass="[^"]*\btopic-page-heading\b[^"]*"[^>]*)><div class="topic-heading-topline">'
     .'(<a class="topic-category"[^>]*>[^<]*</a>)(<span class="topic-state(?: is-locked)?">[^<]*</span>)</div>'
     .'<div class="topic-title-row"><h1>([^<]*)</h1>((?:<a class="post-edit"[^>]*>[^<]*</a>)?)</div>'
     .'<div class="topic-page-meta">(.*?)</div>~s',
     $body,
-    $postHeading
+    $postHeading,
+    PREG_OFFSET_CAPTURE
 ) === 1;
 $postTopicId = '';
-if ($hasPostHero && preg_match('~\bdata-topic-id="([0-9]+)"~', $postHeading[1], $postTopicIdMatch)) {
-    $postTopicId = $postTopicIdMatch[1];
-}
 $postToc = [];
 if ($hasPostHero) {
+    $postHeadingOffset = $postHeading[0][1];
+    $postPrefix = substr($body, 0, $postHeadingOffset);
+    $postHeading = array_map(static fn(array $match): string => $match[0], $postHeading);
+    if (preg_match('~\bdata-topic-id="([0-9]+)"~', $postHeading[1], $postTopicIdMatch)) {
+        $postTopicId = $postTopicIdMatch[1];
+    }
     [, , $postCategory, $postState, $postTitle, $postEdit, $postMeta] = $postHeading;
     $postDates = '';
     $postStats = preg_replace_callback('~<time\b[^>]*>[^<]*</time>~', static function (array $date) use (&$postDates): string {
         $postDates .= $date[0];
         return '';
     }, $postMeta);
-    $postRemainder = substr($body, strlen($postHeading[0]));
+    $postRemainder = substr($body, $postHeadingOffset + strlen($postHeading[0]));
     $postActions = '';
     if (preg_match('~<div class="topic-actions">(?=<form method="post" action="/topic/[0-9]+/bookmark")((?:(?!</div>|</header>).)*)</div>(?=</header>)~s', $postRemainder, $actions, PREG_OFFSET_CAPTURE)) {
         $postActions = $actions[1][0];
         $postRemainder = substr_replace($postRemainder, '', $actions[0][1], strlen($actions[0][0]));
     }
-    $body = str_starts_with($postRemainder, '</header>')
+    $body = $postPrefix.(str_starts_with($postRemainder, '</header>')
         ? substr($postRemainder, strlen('</header>'))
-        : '<header'.$postHeading[1].'>'.$postRemainder;
+        : '<header'.$postHeading[1].'>'.$postRemainder);
 
     if (preg_match('~<article class="post post-original" id="(p[0-9]+)"><div class="body">(?<content>(?&div_content))</div>(?(DEFINE)(?<div_content>(?:[^<]++|<(?!/?div\b|/article\b)|<div\b[^>]*>(?&div_content)</div>)*))~i', $body, $firstPost, PREG_OFFSET_CAPTURE)) {
         [$content, $contentOffset] = $firstPost['content'];

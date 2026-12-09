@@ -3040,7 +3040,7 @@ if ($request->path === '/register' && in_array($request->method, ['GET', 'POST']
 
 if ($request->path === '/login' && in_array($request->method, ['GET', 'POST'], true)) {
     $returnTo = (string)($post['return_to'] ?? $query['return_to'] ?? '');
-    if (!preg_match('~^/new(?:\?[^#\r\n]{0,14000})?$~D', $returnTo)) $returnTo = '';
+    if (!preg_match('#^/(?!/)[A-Za-z0-9._~!$&\'()*+,;=:@%/?-]{0,280}$#D', $returnTo)) $returnTo = '';
     if ($request->method === 'POST') {
         require_post();
         $user = (new \LiteBBS\Application\AccountAuthenticator())->verify($request);
@@ -3110,6 +3110,7 @@ if ($request->path === '/me' && in_array($request->method, ['GET', 'POST'], true
     }
     $user = h('SELECT id,username,email,role,points,locale,bio,created_at FROM users WHERE id=?', [$user['id']])->fetch();
     $tabs = ['overview'=>'概览', 'profile'=>'个人资料', 'security'=>'账户安全', 'notifications'=>'通知', 'messages'=>'私信', 'bookmarks'=>'收藏', 'blocks'=>'屏蔽用户'];
+    foreach (theme_extension_member_tabs() as $themeTabId=>$themeTabLabel) $tabs[$themeTabId] = $themeTabLabel;
     $pluginTabs = extension_profile_tabs();
     foreach ($pluginTabs as $entry) $tabs[$entry['tab']->id] = $entry['tab']->label;
     $activePluginTab = null;
@@ -3120,7 +3121,10 @@ if ($request->path === '/me' && in_array($request->method, ['GET', 'POST'], true
     foreach ($tabs as $key=>$label) $themeTabs[] = ['id'=>$key,'label'=>$label,'href'=>$key === 'messages' ? '/messages' : '/me?tab='.rawurlencode($key),'active'=>$tab === $key];
     $themeOverview = ['unread_notifications'=>0,'unread_messages'=>0,'bookmark_count'=>0,'recent_posts'=>[]];
     $body = member_center_start($tab, $user);
-    if ($activePluginTab !== null) {
+    $themeMemberContent = theme_extension_member_content($tab, $user);
+    if ($themeMemberContent !== null) {
+        $body .= $themeMemberContent;
+    } elseif ($activePluginTab !== null) {
         $content = extension_item_callback($activePluginTab['plugin'], 'profile tab renderer', $activePluginTab['tab']->renderer, [['user'=>$user, 'viewer'=>$user, 'tab'=>$tab], new PluginPreloadContext($activePluginTab['plugin'], 'profile-tab', ['user'=>$user])]);
         if ($content === null) $content = '';
         if (!is_string($content) || strlen($content) > 1048576) $content = '';
@@ -3515,6 +3519,7 @@ namespace {
 function member_center_start(string $activeTab, array $user): string
 {
     $tabs = ['overview'=>'概览','profile'=>'个人资料','security'=>'账户安全','notifications'=>'通知','messages'=>'私信','bookmarks'=>'收藏','blocks'=>'屏蔽用户'];
+    foreach (theme_extension_member_tabs() as $themeTabId=>$themeTabLabel) $tabs[$themeTabId] = $themeTabLabel;
     foreach (extension_profile_tabs() as $entry) $tabs[$entry['tab']->id] = $entry['tab']->label;
     $html = '<section class="member-center"><header class="member-hero"><span class="member-avatar">'.e(text_slice($user['username'], 0, 1)).'</span><div><p class="eyebrow">ACCOUNT CENTER</p><h1>'.e($user['username']).'</h1><p>'.e($user['email'] ?? '').' · 积分 '.(int)($user['points'] ?? 0).'</p></div><a href="/u/'.rawurlencode($user['username']).'">公开资料</a></header><nav class="member-tabs" aria-label="会员中心">';
     foreach ($tabs as $key=>$label) $html .= '<a href="'.($key === 'messages' ? '/messages' : '/me?tab='.$key).'"'.($activeTab === $key ? ' aria-current="page"' : '').'>'.$label.'</a>';
@@ -3562,7 +3567,12 @@ if ($recipientName !== '') {
     if (!$recipient) fail(404, '用户不存在');
     $recipientId = (int)$recipient['id'];
     if ($recipientId === $viewerId) fail(400, '不能查看与自己的私信');
-    $messages = h('SELECT m.id message_id,m.sender_id,m.recipient_id,m.body,m.created_at,u.username sender_name FROM (SELECT id,sender_id,recipient_id,body,created_at FROM private_messages WHERE sender_id=? AND recipient_id=? ORDER BY id DESC LIMIT 100) m JOIN users u ON u.id=m.sender_id UNION ALL SELECT m.id message_id,m.sender_id,m.recipient_id,m.body,m.created_at,u.username sender_name FROM (SELECT id,sender_id,recipient_id,body,created_at FROM private_messages WHERE sender_id=? AND recipient_id=? ORDER BY id DESC LIMIT 100) m JOIN users u ON u.id=m.sender_id ORDER BY created_at DESC,message_id DESC LIMIT 100', [$viewerId, $recipientId, $recipientId, $viewerId])->fetchAll();
+    $sentIds = h('SELECT id FROM private_messages WHERE sender_id=? AND recipient_id=? ORDER BY id DESC LIMIT 100', [$viewerId, $recipientId])->fetchAll(\PDO::FETCH_COLUMN);
+    $receivedIds = h('SELECT id FROM private_messages WHERE sender_id=? AND recipient_id=? ORDER BY id DESC LIMIT 100', [$recipientId, $viewerId])->fetchAll(\PDO::FETCH_COLUMN);
+    $threadIds = array_values(array_unique(array_map('intval', array_merge($sentIds, $receivedIds))));
+    rsort($threadIds);
+    $threadIds = array_slice($threadIds, 0, 100);
+    $messages = $threadIds === [] ? [] : h('SELECT m.id message_id,m.sender_id,m.recipient_id,m.body,m.created_at,u.username sender_name FROM private_messages m JOIN users u ON u.id=m.sender_id WHERE m.id IN ('.implode(',', $threadIds).') ORDER BY m.created_at DESC,m.id DESC LIMIT 100')->fetchAll();
     $messages = array_reverse($messages);
     $body = member_center_start('messages', $user).'<a class="messages-back" href="/messages">返回私信列表</a><h2>与 '.e($recipient['username']).' 的私信</h2><div class="message-thread">';
     foreach ($messages as $message) $body .= '<article class="message'.((int)$message['sender_id'] === $viewerId ? ' message-sent' : '').'"><strong>'.e($message['sender_name']).'</strong><p>'.nl2br(e($message['body'])).'</p><time>'.e(substr((string)$message['created_at'], 0, 16)).'</time></article>';
@@ -3576,16 +3586,17 @@ if ($recipientName !== '') {
 }
 
 // Bound both directions with covering index reads before loading message bodies.
-$rows = h('SELECT m.id message_id,m.sender_id,m.recipient_id,m.body,m.created_at,m.read_at,s.username sender_name,r.username recipient_name
-    FROM (
-        (SELECT id FROM private_messages WHERE sender_id=? ORDER BY id DESC LIMIT 100)
-        UNION ALL
-        (SELECT id FROM private_messages WHERE recipient_id=? ORDER BY id DESC LIMIT 100)
-    ) recent
-    JOIN private_messages m ON m.id=recent.id
+$sentIds = h('SELECT id FROM private_messages WHERE sender_id=? ORDER BY id DESC LIMIT 100', [$viewerId])->fetchAll(\PDO::FETCH_COLUMN);
+$receivedIds = h('SELECT id FROM private_messages WHERE recipient_id=? ORDER BY id DESC LIMIT 100', [$viewerId])->fetchAll(\PDO::FETCH_COLUMN);
+$recentIds = array_values(array_unique(array_map('intval', array_merge($sentIds, $receivedIds))));
+rsort($recentIds);
+$recentIds = array_slice($recentIds, 0, 200);
+$rows = $recentIds === [] ? [] : h('SELECT m.id message_id,m.sender_id,m.recipient_id,m.body,m.created_at,m.read_at,s.username sender_name,r.username recipient_name
+    FROM private_messages m
     JOIN users s ON s.id=m.sender_id
     JOIN users r ON r.id=m.recipient_id
-    ORDER BY m.created_at DESC,m.id DESC LIMIT 100', [$viewerId, $viewerId])->fetchAll();
+    WHERE m.id IN ('.implode(',', $recentIds).')
+    ORDER BY m.created_at DESC,m.id DESC LIMIT 100')->fetchAll();
 $conversations = [];
 foreach ($rows as $message) {
     $otherId = (int)$message['sender_id'] === $viewerId ? (int)$message['recipient_id'] : (int)$message['sender_id'];
@@ -3662,6 +3673,7 @@ if ($method === 'POST') {
         // must either persist with its post or fail the entire submission.
         extension_event_or_fail('topic.created', ['topic_id'=>$topicId, 'post_id'=>$postId, 'actor_id'=>(int)$user['id'], 'post'=>$post, 'files'=>$files, 'user'=>$user]);
         extension_event_or_fail('topic.created.v2', ['topic_id'=>$topicId,'post_id'=>$postId,'actor_id'=>(int)$user['id'],'title'=>$title,'body'=>$body,'category_id'=>$category,'uploads'=>extension_safe_uploads($files)]);
+        theme_extension_topic_save('create', $topicId, $postId, $post, $user);
         extension_enqueue_async_event('topic.created.async', ['topic_id'=>$topicId, 'post_id'=>$postId, 'actor_id'=>(int)$user['id']]);
         return [$topicId, $postId];
     });
@@ -3676,7 +3688,7 @@ foreach ($categories as $category) $options .= '<option value="'.(int)$category[
     $draftBody = trim((string)($request->query['body'] ?? ''));
     if (text_length($draftTitle) > 120) $draftTitle = '';
     if (text_length($draftBody) > LITEBBS_BODY_MAX_CHARS) $draftBody = '';
-    page('发布主题','<form class="form" method="post" action="/new" enctype="multipart/form-data"><h1>发布一个主题</h1><input type="hidden" name="csrf" value="'.e(csrf()).'"><label>标题<input name="title" minlength="4" maxlength="120" value="'.e($draftTitle).'" required></label><label>分区<select name="category">'.$options.'</select></label><label>正文<textarea name="body" rows="12" maxlength="'.LITEBBS_BODY_MAX_CHARS.'" required>'.e($draftBody).'</textarea></label>'.extension_slot('topic.create.fields', ['user'=>$user]).extension_slot('topic.create.sidebar', ['user'=>$user]).'<button class="primary">发布主题</button></form>');
+    page('发布主题','<form class="form" method="post" action="/new" enctype="multipart/form-data"><h1>发布一个主题</h1><input type="hidden" name="csrf" value="'.e(csrf()).'"><label>标题<input name="title" minlength="4" maxlength="120" value="'.e($draftTitle).'" required></label><label>分区<select name="category">'.$options.'</select></label><label>正文<textarea name="body" rows="12" maxlength="'.LITEBBS_BODY_MAX_CHARS.'" required>'.e($draftBody).'</textarea></label>'.extension_slot('topic.create.fields', ['user'=>$user]).theme_extension_topic_fields(['mode'=>'create','topic'=>null,'post'=>null,'user'=>$user,'categories'=>$categories]).extension_slot('topic.create.sidebar', ['user'=>$user]).'<button class="primary">发布主题</button></form>');
     return;
 }
 
@@ -3775,6 +3787,7 @@ if ($method === 'POST') {
         }
         extension_event_or_fail('post.updated', ['topic_id'=>(int)$post['topic_id'],'post_id'=>(int)$post['id'],'actor_id'=>(int)$user['id'],'post'=>$eventPost,'previous_body_markdown'=>(string)$post['body_markdown'],'user'=>$user]);
         extension_event_or_fail('post.updated.v2', ['topic_id'=>(int)$post['topic_id'],'post_id'=>(int)$post['id'],'actor_id'=>(int)$user['id'],'body'=>$body,'previous_body_markdown'=>(string)$post['body_markdown']]);
+        if ($isOriginalPost) theme_extension_topic_save('edit', (int)$post['topic_id'], (int)$post['id'], $eventPost, $user);
     });
     $categoryChanged = $isOriginalPost && $categoryId !== $oldCategoryId;
     $titleChanged = $isOriginalPost && $title !== (string)$post['topic_title'];
@@ -3798,6 +3811,7 @@ if ($isOriginalPost) {
 }
 $formKind = $isOriginalPost ? 'topic' : 'reply';
 $fields .= '<label>正文<textarea name="body" rows="12" maxlength="'.LITEBBS_BODY_MAX_CHARS.'" required>'.e($post['body_markdown']).'</textarea></label>'.
+    ($isOriginalPost ? theme_extension_topic_fields(['mode'=>'edit','topic'=>['id'=>(int)$post['topic_id']],'post'=>$post,'user'=>$user,'original'=>$isOriginalPost]) : '').
     extension_slot($formKind.'.edit.fields', ['post'=>$post,'user'=>$user]).
     extension_slot('post.edit.fields', ['post'=>$post,'user'=>$user]).
     extension_slot($formKind.'.edit.sidebar', ['post'=>$post,'user'=>$user]).
@@ -4034,11 +4048,12 @@ if (preg_match('~^/(?:t/(\d+)|topic-(\d+)(?:-(\d+))?)$~', $path, $match)) {
         if ($nextAfter > 0 && $currentPage < \LiteBBS\Application\NumericPageCursor::MAX_COMPATIBILITY_PAGE) $nextUrl = '/topic-'.$id.'-'.($currentPage + 1);
         $pagination = ['context'=>'topic','page_size'=>$pageSize,'first_url'=>topic_url($topic),'current_page'=>$currentPage,'has_more'=>$nextUrl !== '','next_url'=>$nextUrl];
         $pagination += \LiteBBS\Application\Pagination::forView($currentPage, $selection === null ? (int)$topic['reply_count'] + 1 : null, $pageSize, topic_url($topic), '/topic-'.$id);
-        $body .= theme_render_standard('pagination', ['pagination'=>$pagination], static fn(array $view): string => template_pagination_fallback($view['pagination']));
+        $paginationHtml = theme_render_standard('pagination', ['pagination'=>$pagination], static fn(array $view): string => template_pagination_fallback($view['pagination']));
+        $body .= $paginationHtml;
         if (!empty($topic['is_locked'])) $body .= '<p class="locked-note">该主题已锁定，暂不能回复。</p>';
         elseif ($user) $body .= '<section class="reply-composer" id="reply-composer" aria-labelledby="reply-composer-title"><div class="reply-composer-heading"><div><p class="eyebrow">YOUR REPLY</p><h2 id="reply-composer-title">参与讨论</h2></div><span>以 '.e($user['username']).' 的身份回复</span></div><div class="reply-quote-note" hidden><strong></strong><blockquote></blockquote></div><form method="post" action="/t/'.$id.'/reply"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" id="reply-to-post" name="reply_to_post" value=""><label class="reply-editor" for="reply-body"><span>回复内容</span><textarea id="reply-body" name="body" maxlength="'.LITEBBS_BODY_MAX_CHARS.'" rows="7" placeholder="写下清晰、友善且有帮助的回复…" required></textarea></label>'.extension_slot('reply.create.fields', ['topic'=>$topic, 'user'=>$user]).extension_slot('reply.create.sidebar', ['topic'=>$topic, 'user'=>$user]).'<div class="reply-composer-actions"><small>支持换行纯文本，最多 '.number_format(LITEBBS_BODY_MAX_CHARS).' 字</small><button class="primary">发布回复</button></div>'.extension_slot('reply.form.after', ['topic'=>$topic, 'user'=>$user]).'</form></section>';
         $coreBody = $body;
-        $body = theme_render_page('topic', ['topic'=>$topic, 'posts'=>array_values($rows), 'viewer'=>$user, 'content'=>ThemeTrustedHtml::fromCore($coreBody)], static fn(array $view): string => $coreBody);
+        $body = theme_render_page('topic', ['topic'=>$topic, 'posts'=>array_values($rows), 'viewer'=>$user, 'content'=>ThemeTrustedHtml::fromCore($coreBody), 'pagination'=>ThemeTrustedHtml::fromCore($paginationHtml)], static fn(array $view): string => $coreBody);
 
     if ($cachePage) {
         ob_start();

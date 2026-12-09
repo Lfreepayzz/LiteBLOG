@@ -28,4 +28,28 @@
             setExpanded(false);
         }
     });
+
+    // Grouped menus start collapsed; the active group stays open.
+    menu.querySelectorAll('.admin-submenu').forEach((submenu) => {
+        const link = submenu.previousElementSibling;
+        if (!link || !link.classList.contains('admin-link')) return;
+        const wrapper = document.createElement('div');
+        wrapper.className = 'admin-menu-group';
+        link.before(wrapper);
+        wrapper.append(link, submenu);
+        if (!submenu.id) submenu.id = 'admin-submenu-' + Math.random().toString(36).slice(2, 8);
+        const toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'admin-submenu-toggle';
+        toggle.setAttribute('aria-controls', submenu.id);
+        toggle.innerHTML = '<span aria-hidden="true">\u25be</span>';
+        link.after(toggle);
+        const setOpen = (open) => {
+            submenu.hidden = !open;
+            toggle.setAttribute('aria-expanded', String(open));
+            toggle.setAttribute('aria-label', open ? '收起子菜单' : '展开子菜单');
+        };
+        setOpen(link.classList.contains('active') || submenu.querySelector('[aria-current="page"]') !== null);
+        toggle.addEventListener('click', () => setOpen(submenu.hidden));
+    });
 })();

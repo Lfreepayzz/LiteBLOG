@@ -9,7 +9,7 @@ const LITEBBS_THEME_VIEW_API_VERSION = 4;
 
 final class ThemeApiCapabilities
 {
-    public const SURFACES = ['all','home','category','topic.view','topic.create','post.edit','account.login','account.register','member','profile','search','messages'];
+    public const SURFACES = ['all','admin','home','category','topic.view','topic.create','post.edit','account.login','account.register','member','profile','search','messages'];
     public const CORE_ASSETS = ['topic.create'=>'share-draft.js'];
     public const OVERRIDABLE_VIEWS = ['layout','pagination','account.login','account.register','member','profile','search','messages','home','category','topic'];
 }
@@ -124,7 +124,7 @@ function theme_view_contracts(): array
     return [
         'home'=>['topics'=>'array','viewer'=>'nullable_array','pagination'=>'html'],
         'category'=>['category'=>'array','topics'=>'array','viewer'=>'nullable_array','pagination'=>'html'],
-        'topic'=>['topic'=>'array','posts'=>'array','viewer'=>'nullable_array','content'=>'html'],
+        'topic'=>['topic'=>'array','posts'=>'array','viewer'=>'nullable_array','content'=>'html','pagination'=>'html'],
         'pagination'=>['pagination'=>'array'],
         'account.login'=>['viewer'=>'nullable_array','content'=>'html'],
         'account.register'=>['viewer'=>'nullable_array','content'=>'html'],
@@ -401,7 +401,7 @@ function theme_validate_package(string $directory, string $name): array
             }
         }
         foreach ($cachedPhp as $relative=>$hash) {
-            if (!is_string($relative) || !is_string($hash) || !preg_match('~^(?:layout\.php|(?:views|partials)/[A-Za-z0-9._/-]+\.php)$~D', $relative) || !preg_match('/^[a-f0-9]{64}$/D', $hash)) {
+            if (!is_string($relative) || !is_string($hash) || !preg_match('~^(?:layout\.php|template\.php|(?:views|partials)/[A-Za-z0-9._/-]+\.php)$~D', $relative) || !preg_match('/^[a-f0-9]{64}$/D', $hash)) {
                 $valid = false;
                 break;
             }
@@ -440,7 +440,7 @@ function theme_validate_package(string $directory, string $name): array
             throw new RuntimeException('Invalid theme package file: '.$relative);
         }
         if ($extension !== 'php') continue;
-        if ($relative !== 'layout.php' && !preg_match('~^(?:views|partials)/[A-Za-z0-9._/-]+\.php$~D', $relative)) {
+        if ($relative !== 'layout.php' && $relative !== 'template.php' && !preg_match('~^(?:views|partials)/[A-Za-z0-9._/-]+\.php$~D', $relative)) {
             throw new RuntimeException('Unexpected theme PHP file: '.$relative);
         }
         $path = extension_secure_runtime_file($directory, $relative);
@@ -539,7 +539,8 @@ function theme_runtime_assets(string $theme, string $surface): string
     if ($package === null) return '';
     $html = '';
     foreach ($package['assets'] as $asset) {
-        if (!in_array('all', $asset['pages'], true) && !in_array($surface, $asset['pages'], true)) continue;
+        $sharedFront = $surface !== 'admin' && in_array('all', $asset['pages'], true);
+        if (!$sharedFront && !in_array($surface, $asset['pages'], true)) continue;
         $file = extension_secure_runtime_file($package['directory'], 'assets/'.$asset['path']);
         if ($file === null) continue;
         $url = '/theme-assets/'.rawurlencode($package['name']).'/'.rawurlencode($asset['path']).'?v='.asset_version($file);
@@ -618,4 +619,295 @@ function template_pagination_fallback(array $pagination): string
     $label = ($pagination['context'] ?? '') === 'topic' ? '更多回复' : '加载更多';
     $aria = ($pagination['context'] ?? '') === 'topic' ? ' aria-label="回复分页"' : '';
     return '<nav class="pagination"'.$aria.'><a class="pagination-next" href="'.e((string)($pagination['next_url'] ?? '')).'">'.$label.'</a></nav>';
+}
+
+/**
+ * Mutable registry populated by a package's root template.php during boot.
+ * A theme can add public routes, admin pages, member-center tabs and the
+ * topic pricing/download fields without changing core files per feature.
+ */
+final class ThemeExtensionRegistry
+{
+    public ?string $loadedTheme = null;
+    /** @var array<int, array{0: string[], 1: string, 2: callable}> */
+    public array $routes = [];
+    /** @var array<string, array{label: string, renderer: callable, order: int}> */
+    public array $memberTabs = [];
+    /** @var array<int, callable> */
+    public array $topicFields = [];
+    /** @var array<int, callable> */
+    public array $topicSaves = [];
+    /** @var array<string, array{title: string, renderer: callable, breadcrumbs: array, icon: string}> */
+    public array $adminPages = [];
+    public ?array $adminGroup = null;
+    /** @var array<int, callable> */
+    public array $activation = [];
+
+    public function reset(): void
+    {
+        $this->routes = [];
+        $this->memberTabs = [];
+        $this->topicFields = [];
+        $this->topicSaves = [];
+        $this->adminPages = [];
+        $this->adminGroup = null;
+        $this->activation = [];
+    }
+}
+
+final class ThemeExtensionApi
+{
+    public function __construct(private ThemeExtensionRegistry $registry, private array $package) {}
+
+    public function route(string|array $methods, string $pattern, callable $handler): void
+    {
+        $methods = array_values(array_unique(array_map('strtoupper', (array)$methods)));
+        if (!$methods || array_diff($methods, ['GET','POST','HEAD','PUT','PATCH','DELETE']) || strlen($pattern) > 320 || @preg_match($pattern, '/') === false) {
+            throw new InvalidArgumentException('Invalid theme route declaration.');
+        }
+        $this->registry->routes[] = [$methods, $pattern, $handler];
+    }
+
+    public function adminGroup(string $label, string $icon = 'extension', string $path = ''): void
+    {
+        if ($label === '' || text_length($label) > 40 || !preg_match('/^[a-z][a-z0-9_-]{0,31}$/', $icon)) throw new InvalidArgumentException('Invalid theme admin group.');
+        if ($path !== '' && (!preg_match('~^/admin/[a-z0-9][a-z0-9_/-]{0,120}$~D', $path) || str_contains($path, '//') || str_contains($path, '..'))) throw new InvalidArgumentException('Invalid theme admin group path.');
+        $this->registry->adminGroup = ['label'=>$label, 'icon'=>$icon, 'path'=>$path];
+    }
+
+    public function adminPage(string $path, string $title, callable $renderer, array $breadcrumbs = [], string $icon = 'shop'): void
+    {
+        if (!preg_match('~^/admin/[a-z0-9][a-z0-9_/-]{0,120}$~D', $path) || str_contains($path, '//') || str_contains($path, '..')) throw new InvalidArgumentException('Invalid theme admin path.');
+        if ($title === '' || text_length($title) > 80 || !preg_match('/^[a-z][a-z0-9_-]{0,31}$/', $icon)) throw new InvalidArgumentException('Invalid theme admin page.');
+        if (isset($this->registry->adminPages[$path])) throw new InvalidArgumentException('Duplicate theme admin page.');
+        $clean = [];
+        foreach ($breadcrumbs as $label=>$url) {
+            if (!is_string($label) || $label === '' || !(is_string($url) || $url === null)) throw new InvalidArgumentException('Invalid theme breadcrumbs.');
+            $clean[$label] = $url;
+        }
+        $this->registry->adminPages[$path] = ['title'=>$title, 'renderer'=>$renderer, 'breadcrumbs'=>$clean, 'icon'=>$icon];
+    }
+
+    public function memberTab(string $id, string $label, callable $renderer, int $order = 50): void
+    {
+        if (!preg_match('/^[a-z][a-z0-9_-]{0,31}$/D', $id) || $label === '' || text_length($label) > 40 || isset($this->registry->memberTabs[$id])) throw new InvalidArgumentException('Invalid theme member tab.');
+        $this->registry->memberTabs[$id] = ['label'=>$label, 'renderer'=>$renderer, 'order'=>max(0, min(999, $order))];
+    }
+
+    public function topicFields(callable $renderer): void
+    {
+        $this->registry->topicFields[] = $renderer;
+    }
+
+    public function topicSave(callable $handler): void
+    {
+        $this->registry->topicSaves[] = $handler;
+    }
+
+    public function activate(callable $handler): void
+    {
+        $this->registry->activation[] = $handler;
+    }
+}
+
+function theme_extension_registry(): ThemeExtensionRegistry
+{
+    static $registry = null;
+    return $registry ??= new ThemeExtensionRegistry();
+}
+
+function theme_extension_include(string $theme, ThemeExtensionRegistry $registry): bool
+{
+    if ($registry->loadedTheme !== null) return false;
+    $registry->loadedTheme = $theme;
+    $package = theme_runtime_package($theme);
+    if ($package === null) return false;
+    $file = theme_verified_php_file($package, 'template.php');
+    if ($file === null) return true;
+    $api = new ThemeExtensionApi($registry, $package);
+    $loader = static function (string $__themeTemplateFile, ThemeExtensionApi $themeExtension): mixed {
+        return include $__themeTemplateFile;
+    };
+    try {
+        $result = $loader($file, $api);
+        if (is_callable($result)) $result($api);
+    } catch (Throwable $error) {
+        error_log('theme template.php failed theme='.$theme.' error='.$error->getMessage());
+        $registry->reset();
+    }
+    return true;
+}
+
+function theme_extension_boot(): void
+{
+    static $booted = false;
+    if ($booted) return;
+    $booted = true;
+    try {
+        $theme = (string)(load_config()['theme'] ?? 'default');
+        theme_extension_include($theme, theme_extension_registry());
+    } catch (Throwable $error) {
+        error_log('theme extension boot failed: '.$error->getMessage());
+    }
+}
+
+function theme_extension_route_controller(callable $handler): callable
+{
+    return static function (\LiteBBS\Framework\Request $request, \LiteBBS\Framework\Container $container, array $params) use ($handler): \LiteBBS\Framework\Response {
+        $level = ob_get_level();
+        ob_start();
+        try {
+            $result = $handler($request, $params);
+            $html = '';
+            while (ob_get_level() > $level) $html = (string)ob_get_clean().$html;
+            if ($result instanceof \LiteBBS\Framework\Response) return $result;
+            if (is_string($result)) $html .= $result;
+            return new \LiteBBS\Framework\Response($html);
+        } catch (\LiteBBS\Framework\ResponseHalt $halt) {
+            while (ob_get_level() > $level) ob_end_clean();
+            return $halt->response;
+        } catch (Throwable $error) {
+            while (ob_get_level() > $level) ob_end_clean();
+            error_log('theme route failed path='.$request->path.' error='.$error->getMessage());
+            return (new \LiteBBS\Framework\Response('商城功能暂时不可用，请稍后重试。', 500))
+                ->header('Content-Type', 'text/plain; charset=utf-8')
+                ->header('Cache-Control', 'private, no-store');
+        }
+    };
+}
+
+function theme_extension_register_routes(\LiteBBS\Framework\Router $router): void
+{
+    $registry = theme_extension_registry();
+    if ($registry->loadedTheme === null) return;
+    foreach ($registry->routes as [$methods, $pattern, $handler]) {
+        $router->add($methods, $pattern, theme_extension_route_controller($handler));
+    }
+}
+
+function theme_extension_admin_menu(): ?array
+{
+    $registry = theme_extension_registry();
+    if ($registry->loadedTheme === null || !$registry->adminPages) return null;
+    $group = $registry->adminGroup;
+    $rootPath = is_array($group) ? (string)($group['path'] ?? '') : '';
+    if ($rootPath === '' || !isset($registry->adminPages[$rootPath])) {
+        // 分组入口由模板声明；未声明时取已注册页面中的最短路径，核心不写死任何业务路径
+        $paths = array_keys($registry->adminPages);
+        usort($paths, static fn(string $a, string $b): int => (substr_count($a, '/') <=> substr_count($b, '/')) ?: (strlen($a) <=> strlen($b)) ?: strcmp($a, $b));
+        $rootPath = $paths[0];
+    }
+    $children = [];
+    foreach ($registry->adminPages as $path=>$page) {
+        if ($path === $rootPath) continue;
+        $children[$path] = [$page['title'], $page['icon']];
+    }
+    $label = is_array($group) && (string)($group['label'] ?? '') !== '' ? (string)$group['label'] : $registry->adminPages[$rootPath]['title'];
+    $icon = is_array($group) && (string)($group['icon'] ?? '') !== '' ? (string)$group['icon'] : 'extension';
+    return ['path'=>$rootPath, 'label'=>$label, 'icon'=>$icon, 'children'=>$children, 'pages'=>$registry->adminPages];
+}
+
+function theme_extension_admin_page_definition(string $path): ?array
+{
+    $registry = theme_extension_registry();
+    return $registry->loadedTheme === null ? null : ($registry->adminPages[$path] ?? null);
+}
+
+function theme_extension_admin_assets(): string
+{
+    $theme = (string)(load_config()['theme'] ?? 'default');
+    return theme_runtime_assets($theme, 'admin');
+}
+
+function theme_extension_admin_page(string $title, string $body): void
+{
+    require_once __DIR__.'/admin.php';
+    admin_page($title, $body);
+}
+
+function theme_extension_member_tabs(): array
+{
+    $registry = theme_extension_registry();
+    if ($registry->loadedTheme === null || !$registry->memberTabs) return [];
+    $tabs = $registry->memberTabs;
+    uasort($tabs, static fn(array $a, array $b): int => $a['order'] <=> $b['order']);
+    $labels = [];
+    foreach ($tabs as $id=>$tab) $labels[$id] = $tab['label'];
+    return $labels;
+}
+
+function theme_extension_member_content(string $id, array $user): ?string
+{
+    $registry = theme_extension_registry();
+    if ($registry->loadedTheme === null || !isset($registry->memberTabs[$id])) return null;
+    $level = ob_get_level();
+    ob_start();
+    try {
+        $html = ($registry->memberTabs[$id]['renderer'])($user, ['tab'=>$id]);
+        $extra = '';
+        while (ob_get_level() > $level) $extra = (string)ob_get_clean().$extra;
+        $html = is_string($html) ? $html.$extra : $extra;
+        return strlen($html) <= 1048576 ? $html : '';
+    } catch (Throwable $error) {
+        while (ob_get_level() > $level) ob_end_clean();
+        error_log('theme member tab failed tab='.$id.' error='.$error->getMessage());
+        return '<p>该页面暂时不可用。</p>';
+    }
+}
+
+function theme_extension_topic_fields(array $context): string
+{
+    $registry = theme_extension_registry();
+    if ($registry->loadedTheme === null || !$registry->topicFields) return '';
+    $level = ob_get_level();
+    ob_start();
+    try {
+        foreach ($registry->topicFields as $renderer) $renderer($context);
+        $html = '';
+        while (ob_get_level() > $level) $html = (string)ob_get_clean().$html;
+        return strlen($html) <= 262144 ? $html : '';
+    } catch (Throwable $error) {
+        while (ob_get_level() > $level) ob_end_clean();
+        error_log('theme topic fields failed: '.$error->getMessage());
+        return '';
+    }
+}
+
+function theme_extension_topic_save(string $mode, int $topicId, int $postId, array $input, array $user): void
+{
+    $registry = theme_extension_registry();
+    if ($registry->loadedTheme === null) return;
+    foreach ($registry->topicSaves as $handler) $handler($mode, $topicId, $postId, $input, $user);
+}
+
+function theme_extension_render_view(string $view, array $variables): string
+{
+    if (!preg_match('/^[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)*$/D', $view) || strlen($view) > 64) throw new InvalidArgumentException('Invalid theme view.');
+    $theme = (string)(load_config()['theme'] ?? 'default');
+    $package = theme_effective_package($theme);
+    if ($package === null) throw new RuntimeException('Theme package unavailable.');
+    $file = theme_package_view($package, $view);
+    if ($file === null) throw new RuntimeException('Theme view unavailable.');
+    $variables['theme_api_version'] = LITEBBS_THEME_VIEW_API_VERSION;
+    $variables['theme'] = $theme;
+    $variables['safe'] = $theme;
+    $variables['settings'] = theme_settings($theme);
+    $variables['partials'] = new ThemePartials($package);
+    return theme_include_view($file, $variables);
+}
+
+function theme_extension_activate(string $theme): void
+{
+    if (!preg_match('/^[a-z][a-z0-9_-]{1,31}$/D', $theme)) return;
+    $registry = theme_extension_registry();
+    if ($registry->loadedTheme === $theme) {
+        $target = $registry;
+    } else {
+        $target = new ThemeExtensionRegistry();
+        theme_extension_include($theme, $target);
+    }
+    foreach ($target->activation as $handler) {
+        try { $handler($theme); }
+        catch (Throwable $error) { error_log('theme activation failed theme='.$theme.' error='.$error->getMessage()); }
+    }
 }

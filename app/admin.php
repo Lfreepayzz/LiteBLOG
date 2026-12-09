@@ -149,7 +149,7 @@ function admin_database_maintenance_report(?PDO $pdo=null): array
 {
     $report = database_maintenance_report($pdo);
     $schema = admin_schema_sync_report($pdo);
-    $report['checks'] = ['schema.sql 增量结构'=>$schema['ready']] + $report['checks'];
+    $report['checks'] = [admin_database_schema_file().' 增量结构'=>$schema['ready']] + $report['checks'];
     $report['ready'] = $schema['ready'] && $report['ready'];
     return $report;
 }
@@ -186,14 +186,20 @@ function admin_database_upgrade_handle(\LiteBBS\Framework\Request $request): boo
     return true;
 }
 
+function admin_database_schema_file(): string
+{
+    return database_driver() === 'sqlite' ? 'schema.sqlite.sql' : 'schema.sql';
+}
+
 function admin_database_upgrade_panel(array $query): string
 {
     $report = admin_database_maintenance_report();
+    $schemaFile = admin_database_schema_file();
     $result = isset($query['database_result']) && is_string($query['database_result']) ? '<p class="program-update-notice" data-state="success">'.e($query['database_result']).'</p>' : '';
     $checks = '';
     foreach ($report['checks'] as $label=>$ready) $checks .= '<li>'.e($label).'：'.($ready ? '已完成' : '待处理').'</li>';
     $csrf = e(csrf());
-    $content = $result.($report['ready'] ? '<p class="program-update-notice" data-state="success"><strong>已完成</strong> · 数据库结构与当前 schema.sql 一致。</p>' : '<p class="program-update-notice" data-state="warning"><strong>待升级</strong> · 点击下方按钮自动检查 schema.sql 差异，并补齐缺失的表、字段和索引。</p><p>不会删除数据、字段或索引，也不会修改字段类型或重建现有表。</p>').'<ul class="database-maintenance-checks">'.$checks.'</ul><form method="post" class="database-upgrade-form"><input type="hidden" name="csrf" value="'.$csrf.'"><input type="hidden" name="action" value="migrate_database"><button class="primary" type="submit"'.($report['ready'] ? ' disabled' : '').'>检查并升级数据库结构</button></form>';
+    $content = $result.($report['ready'] ? '<p class="program-update-notice" data-state="success"><strong>已完成</strong> · 数据库结构与当前 '.e($schemaFile).' 一致。</p>' : '<p class="program-update-notice" data-state="warning"><strong>待升级</strong> · 点击下方按钮自动检查 '.e($schemaFile).' 差异，并补齐缺失的表、字段和索引。</p><p>不会删除数据、字段或索引，也不会修改字段类型或重建现有表。</p>').'<ul class="database-maintenance-checks">'.$checks.'</ul><form method="post" class="database-upgrade-form"><input type="hidden" name="csrf" value="'.$csrf.'"><input type="hidden" name="action" value="migrate_database"><button class="primary" type="submit"'.($report['ready'] ? ' disabled' : '').'>检查并升级数据库结构</button></form>';
     if ($report['legacy_tables']) $content .= '<p>检测到已迁移的旧附件表：'.e(implode('、', $report['legacy_tables'])).'。</p><form method="post"><input type="hidden" name="csrf" value="'.$csrf.'"><input type="hidden" name="action" value="cleanup_legacy_database"><button type="submit">清理残留数据库表</button></form>';
     return '<section class="program-update-panel" aria-labelledby="database-upgrade-heading"><h2 id="database-upgrade-heading">数据库状态</h2><div class="program-update-panel-body">'.$content.'</div></section>';
 }
@@ -271,6 +277,14 @@ if ($showAdminSlots) {
         if ($registeredPage['path'] === $requestPath) $breadcrumbs = $registeredPage['breadcrumbs'];
     }
 }
+$themeAdminMenu = $showAdminSlots ? theme_extension_admin_menu() : null;
+if ($themeAdminMenu !== null) {
+    $menu[$themeAdminMenu['path']] = [$themeAdminMenu['label'], $themeAdminMenu['icon'], $themeAdminMenu['children']];
+    if (isset($themeAdminMenu['pages'][$requestPath])) {
+        $adminPageDefinition = $themeAdminMenu['pages'][$requestPath];
+        $breadcrumbs = [$themeAdminMenu['label']=>$themeAdminMenu['path']] + $adminPageDefinition['breadcrumbs'] + [$adminPageDefinition['title']=>null];
+    }
+}
 $adminExtensionView = ['path'=>$requestPath, 'user'=>$user, 'plugin_management'=>!$showAdminSlots, 'plugin'=>$pluginManagementPage['plugin'] ?? null];
 $adminContentView = $adminExtensionView + ['title'=>$title, 'is_admin'=>true];
 $siteName = $c['site'] ?? 'LiteBBS';
@@ -288,6 +302,7 @@ $siteName = $c['site'] ?? 'LiteBBS';
 <link rel="stylesheet" href="/assets/css/admin-confirm.css?v=<?=asset_version(__DIR__.'/../assets/css/admin-confirm.css')?>">
 <link rel="stylesheet" href="/assets/css/admin-extensions.css?v=<?=asset_version(__DIR__.'/../assets/css/admin-extensions.css')?>">
 <link rel="stylesheet" href="/assets/css/admin-scanner.css?v=<?=asset_version(__DIR__.'/../assets/css/admin-scanner.css')?>">
+<?=theme_extension_admin_assets()?>
 <?=extension_stylesheets($requestPath, $pluginManagementId)?>
 <?=$showAdminSlots ? extension_slot('admin.head', $adminExtensionView) : ''?>
 </head>
@@ -904,6 +919,10 @@ if ($method === 'POST') {
             fail(500, '模板设置保存失败');
         }
         audit($useDefault ? 'theme.default.activated' : 'theme.activated', 'theme', null, $useDefault ? [] : ['name' => $name]);
+        if (!$useDefault) {
+            try { theme_extension_activate($name); }
+            catch (Throwable $error) { error_log('theme activation hook failed: '.$error->getMessage()); }
+        }
         redirect('/admin/themes');
     }
 
