@@ -101,11 +101,11 @@ function admin_schema_sync_report(?PDO $pdo=null): array
 {
     $pdo = $pdo ?? db();
     $definitions = admin_schema_definitions();
-    $tables = array_fill_keys(array_map('strtolower', $pdo->query('SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE()')->fetchAll(PDO::FETCH_COLUMN)), true);
+    $tables = array_fill_keys(array_map('strtolower', $pdo->query('SELECT TABLE_NAME AS table_name FROM information_schema.tables WHERE table_schema=DATABASE()')->fetchAll(PDO::FETCH_COLUMN)), true);
     $columns = [];
-    foreach ($pdo->query('SELECT table_name,column_name FROM information_schema.columns WHERE table_schema=DATABASE()')->fetchAll() as $row) $columns[strtolower((string)$row['table_name'])][strtolower((string)$row['column_name'])] = true;
+    foreach ($pdo->query('SELECT TABLE_NAME AS table_name,COLUMN_NAME AS column_name FROM information_schema.columns WHERE table_schema=DATABASE()')->fetchAll() as $row) $columns[strtolower((string)$row['table_name'])][strtolower((string)$row['column_name'])] = true;
     $indexes = [];
-    foreach ($pdo->query('SELECT table_name,index_name FROM information_schema.statistics WHERE table_schema=DATABASE()')->fetchAll() as $row) $indexes[strtolower((string)$row['table_name'])][strtolower((string)$row['index_name'])] = true;
+    foreach ($pdo->query('SELECT TABLE_NAME AS table_name,INDEX_NAME AS index_name FROM information_schema.statistics WHERE table_schema=DATABASE()')->fetchAll() as $row) $indexes[strtolower((string)$row['table_name'])][strtolower((string)$row['index_name'])] = true;
     $missing = ['tables'=>[], 'columns'=>[], 'indexes'=>[]];
     foreach ($definitions as $table=>$definition) {
         if (!isset($tables[$table])) { $missing['tables'][] = $table; continue; }
@@ -131,10 +131,16 @@ function admin_schema_sync(?PDO $pdo=null): array
             $changed['tables'][] = $table;
         }
         foreach ($missing['columns'] as $table=>$columns) foreach ($columns as $column=>$sql) {
+            $exists = $pdo->prepare('SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name=? AND column_name=? LIMIT 1');
+            $exists->execute([$table, $column]);
+            if ($exists->fetchColumn()) continue;
             $pdo->exec('ALTER TABLE `'.$table.'` ADD COLUMN '.$sql);
             $changed['columns'][] = $table.'.'.$column;
         }
         foreach ($missing['indexes'] as $table=>$indexes) foreach ($indexes as $index=>$definition) {
+            $exists = $pdo->prepare('SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name=? AND index_name=? LIMIT 1');
+            $exists->execute([$table, $index]);
+            if ($exists->fetchColumn()) continue;
             $pdo->exec(database_driver() === 'sqlite' ? $definition : 'ALTER TABLE `'.$table.'` ADD '.$definition);
             $changed['indexes'][] = $table.'.'.$index;
         }
@@ -178,6 +184,12 @@ function admin_database_upgrade_handle(\LiteBBS\Framework\Request $request): boo
         // Historical migrations can populate newly introduced tables. Run them
         // first so the generic schema synchronizer never creates the same table.
         $changed = ['legacy'=>migrate_performance_indexes(), 'schema_sql'=>admin_schema_sync()];
+        $verification = admin_database_maintenance_report();
+        if (!$verification['ready']) {
+            $pending = [];
+            foreach ($verification['checks'] as $label=>$ready) if (!$ready) $pending[] = $label;
+            throw new RuntimeException('升级后仍有数据库项目未完成：'.implode('、', $pending));
+        }
         audit('database.migrated', 'schema', null, ['migration'=>'incremental-schema-sync', 'changed'=>$changed]);
         redirect('/admin/extensions');
     } catch (\LiteBBS\Framework\ResponseHalt $halt) {
@@ -199,7 +211,7 @@ function admin_database_upgrade_panel(array $query): string
     $checks = '';
     foreach ($report['checks'] as $label=>$ready) $checks .= '<li>'.e($label).'：'.($ready ? '已完成' : '待处理').'</li>';
     $csrf = e(csrf());
-    $content = $result.($report['ready'] ? '<p class="program-update-notice" data-state="success"><strong>已完成</strong> · 数据库结构与当前 '.e($schemaFile).' 一致。</p>' : '<p class="program-update-notice" data-state="warning"><strong>待升级</strong> · 点击下方按钮自动检查 '.e($schemaFile).' 差异，并补齐缺失的表、字段和索引。</p><p>不会删除数据、字段或索引，也不会修改字段类型或重建现有表。</p>').'<ul class="database-maintenance-checks">'.$checks.'</ul><form method="post" class="database-upgrade-form"><input type="hidden" name="csrf" value="'.$csrf.'"><input type="hidden" name="action" value="migrate_database"><button class="primary" type="submit"'.($report['ready'] ? ' disabled' : '').'>检查并升级数据库结构</button></form>';
+    $content = $result.($report['ready'] ? '<p class="program-update-notice" data-state="success"><strong>检查完成</strong> · 当前升级检查所需的表、字段和索引均已存在（'.e($schemaFile).'）。</p>' : '<p class="program-update-notice" data-state="warning"><strong>待升级</strong> · 点击下方按钮自动检查 '.e($schemaFile).' 差异，并补齐缺失的表、字段和索引。</p><p>不会删除数据、字段或索引，也不会修改字段类型或重建现有表。</p>').'<ul class="database-maintenance-checks">'.$checks.'</ul><form method="post" class="database-upgrade-form"><input type="hidden" name="csrf" value="'.$csrf.'"><input type="hidden" name="action" value="migrate_database"><button class="primary" type="submit"'.($report['ready'] ? ' disabled' : '').'>检查并升级数据库结构</button></form>';
     if ($report['legacy_tables']) $content .= '<p>检测到已迁移的旧附件表：'.e(implode('、', $report['legacy_tables'])).'。</p><form method="post"><input type="hidden" name="csrf" value="'.$csrf.'"><input type="hidden" name="action" value="cleanup_legacy_database"><button type="submit">清理残留数据库表</button></form>';
     return '<section class="program-update-panel" aria-labelledby="database-upgrade-heading"><h2 id="database-upgrade-heading">数据库状态</h2><div class="program-update-panel-body">'.$content.'</div></section>';
 }
