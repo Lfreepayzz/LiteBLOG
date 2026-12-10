@@ -1476,7 +1476,7 @@ function current_user(): ?array {
     // This permits parallel reads from the same signed-in browser.
     release_session();
 
-    $user=h('SELECT u.id,u.username,u.email,u.role,u.is_developer,u.points,u.locale,u.avatar_path,s.user_agent_hash,s.last_seen_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=? AND s.user_id=? AND s.token_hash=? AND s.expires_at>UTC_TIMESTAMP(6) AND u.status="active"',[$sid,$uid,hash('sha256',$token)])->fetch()?:null;
+    $user=h('SELECT u.id,u.username,u.email,u.role,u.is_developer,u.points,u.locale,u.avatar_path,u.bio,u.created_at,s.user_agent_hash,s.last_seen_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=? AND s.user_id=? AND s.token_hash=? AND s.expires_at>UTC_TIMESTAMP(6) AND u.status="active"',[$sid,$uid,hash('sha256',$token)])->fetch()?:null;
     if(!$user){
         start_session();
         $_SESSION=[];
@@ -3195,7 +3195,8 @@ if ($request->path === '/me' && in_array($request->method, ['GET', 'POST'], true
         }
         fail(400, '操作无效');
     }
-    $user = h('SELECT id,username,email,role,points,locale,bio,created_at FROM users WHERE id=?', [$user['id']])->fetch();
+    // current_user() already selected this row (including bio/created_at);
+    // avoid a second users roundtrip on every member-center request.
     $tabs = ['overview'=>'概览', 'profile'=>'个人资料', 'security'=>'账户安全', 'notifications'=>'通知', 'messages'=>'私信', 'bookmarks'=>'收藏', 'blocks'=>'屏蔽用户'];
     foreach (theme_extension_member_tabs() as $themeTabId=>$themeTabLabel) $tabs[$themeTabId] = $themeTabLabel;
     $pluginTabs = extension_profile_tabs();
@@ -4411,9 +4412,16 @@ final class Pagination
         if ($itemCount === null) return ['current_page'=>$currentPage, 'page_count'=>$currentPage, 'pages'=>[]];
         $pageCount = min(NumericPageCursor::MAX_COMPATIBILITY_PAGE, max(1, (int)ceil(max(0, $itemCount) / max(1, $pageSize))));
         $currentPage = min(max(1, $currentPage), $pageCount);
-        $numbers = $pageCount <= 7
-            ? range(1, $pageCount)
-            : array_values(array_unique(array_filter([1, 2, $currentPage - 1, $currentPage, $currentPage + 1, $pageCount - 1, $pageCount], static fn(int $number): bool => $number >= 1 && $number <= $pageCount)));
+        if ($pageCount <= 5) {
+            $numbers = range(1, $pageCount);
+        } elseif ($currentPage <= 4) {
+            $numbers = range(1, 5);
+        } else {
+            // Keep page 1 anchored so the strip always starts at the first page,
+            // then slide the remaining four slots with the current page.
+            $start = min($currentPage - 1, $pageCount - 3);
+            $numbers = array_merge([1], range($start, $start + 3));
+        }
         sort($numbers, SORT_NUMERIC);
         $pages = [];
         foreach ($numbers as $number) {

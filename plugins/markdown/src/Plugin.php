@@ -10,7 +10,13 @@ final class MarkdownPlugin implements LiteBBSPlugin
         $context->routes()->front('POST', '~^/markdown/preview$~', static function (\LiteBBS\Framework\Request $request): \LiteBBS\Framework\Response {
             $source = (string)($request->post['body'] ?? '');
             if (text_length($source) > LITEBBS_BODY_MAX_CHARS) return new \LiteBBS\Framework\Response('预览内容不能超过 '.number_format(LITEBBS_BODY_MAX_CHARS).' 个字符。', 422);
-            return (new \LiteBBS\Framework\Response(markdown_plugin_render($source)))
+            $html = markdown_plugin_render($source);
+            // Themes render their own shortcodes in saved posts; run the same
+            // renderer here so the preview matches the published page.
+            if (function_exists('theme_extension_post_preview')) {
+                $html = theme_extension_post_preview($html, ['viewer' => function_exists('current_user') ? current_user() : null]);
+            }
+            return (new \LiteBBS\Framework\Response($html))
                 ->header('Content-Type', 'text/html; charset=utf-8')
                 ->header('Cache-Control', 'no-store');
         }, ['auth'=>'user', 'csrf'=>true]);

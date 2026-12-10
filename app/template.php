@@ -342,8 +342,13 @@ function theme_validate_package(string $directory, string $name): array
     $assets = null;
     if ($preludeKey !== null) {
         $prelude = null;
-        if (\LiteBBS\Framework\RuntimeCache::get($preludeKey, $prelude)
-            && is_array($prelude)
+        // Without APCu the prelude must still survive between requests;
+        // otherwise the manifest read plus per-asset path validation runs on
+        // every page. Same 5s window as the validated-package cache below.
+        if (!\LiteBBS\Framework\RuntimeCache::get($preludeKey, $prelude)) {
+            $prelude = read_cache($preludeKey, 5);
+        }
+        if (is_array($prelude)
             && is_array($prelude['manifest'] ?? null)
             && is_array($prelude['settings'] ?? null)
             && is_array($prelude['assets'] ?? null)) {
@@ -372,7 +377,9 @@ function theme_validate_package(string $directory, string $name): array
             if (extension_secure_runtime_file($directory, 'assets/'.$asset['path']) === null) throw new RuntimeException('Declared theme asset is unavailable: '.$asset['path']);
         }
         if ($preludeKey !== null) {
-            \LiteBBS\Framework\RuntimeCache::put($preludeKey, ['manifest'=>$manifest, 'settings'=>$settings, 'assets'=>$assets], 5);
+            $prelude = ['manifest'=>$manifest, 'settings'=>$settings, 'assets'=>$assets];
+            \LiteBBS\Framework\RuntimeCache::put($preludeKey, $prelude, 5);
+            write_cache($preludeKey, $prelude, 5);
         }
     }
 
@@ -489,11 +496,18 @@ function theme_verified_php_file(array $package, string $relative): ?string
     if ($file === null) return null;
     // One page may include the layout, a view and the same partial several
     // times; hashing each file again per include costs more than the template
-    // render itself. Verification is per request and per resolved path, so a
-    // replacement between includes still fails the next request's hash check.
+    // render itself. The result is cached against the file stat: any content
+    // change updates mtime/ctime/size and forces a re-hash, and the 5s window
+    // matches the validated-package cache's own live-edit visibility.
     static $verified = [];
     if (($verified[$file] ?? null) === $expected) return $file;
+    $stat = @stat($file);
+    $cacheKey = is_array($stat)
+        ? 'theme-verified:v1:'.hash('sha256', $relative."\0".$expected."\0".(int)$stat['mtime']."\0".(int)$stat['ctime']."\0".(int)$stat['size'])
+        : null;
+    if ($cacheKey !== null && read_cache($cacheKey, 5) !== null) return $verified[$file] = $file;
     if (!hash_equals($expected, (string)@hash_file('sha256', $file))) return null;
+    if ($cacheKey !== null) write_cache($cacheKey, ['verified'=>true], 5);
     return $verified[$file] = $file;
 }
 
@@ -657,6 +671,8 @@ final class ThemeExtensionRegistry
     public ?array $adminGroup = null;
     /** @var array<int, callable> */
     public array $activation = [];
+    /** @var array<int, callable> */
+    public array $contentPreviews = [];
 
     public function reset(): void
     {
@@ -667,6 +683,7 @@ final class ThemeExtensionRegistry
         $this->adminPages = [];
         $this->adminGroup = null;
         $this->activation = [];
+        $this->contentPreviews = [];
     }
 }
 
@@ -722,6 +739,11 @@ final class ThemeExtensionApi
     public function activate(callable $handler): void
     {
         $this->registry->activation[] = $handler;
+    }
+
+    public function contentPreview(callable $renderer): void
+    {
+        $this->registry->contentPreviews[] = $renderer;
     }
 }
 
@@ -886,6 +908,25 @@ function theme_extension_topic_fields(array $context): string
         error_log('theme topic fields failed: '.$error->getMessage());
         return '';
     }
+}
+
+/**
+ * Themes that render shortcodes in published posts register a preview renderer,
+ * so the editor preview and the saved page do not disagree.
+ */
+function theme_extension_post_preview(string $html, array $context = []): string
+{
+    $registry = theme_extension_registry();
+    if ($registry->loadedTheme === null || !$registry->contentPreviews) return $html;
+    foreach ($registry->contentPreviews as $renderer) {
+        try {
+            $next = $renderer($html, $context);
+            if (is_string($next) && strlen($next) <= 1048576) $html = $next;
+        } catch (Throwable $error) {
+            error_log('theme preview renderer failed: '.$error->getMessage());
+        }
+    }
+    return $html;
 }
 
 function theme_extension_topic_save(string $mode, int $topicId, int $postId, array $input, array $user): void

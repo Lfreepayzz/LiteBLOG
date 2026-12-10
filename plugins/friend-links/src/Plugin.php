@@ -9,7 +9,7 @@ final class FriendLinksPlugin implements LiteBBSPlugin
     public function boot(PluginContext $context): void
     {
         $context->assets()->css('assets/style.css');
-        $context->slots()->add('sidebar.sections', static fn(array $view): string => ($view['path'] ?? '') === '/' ? friend_links_render_sidebar() : '');
+        $context->slots()->add('sidebar.sections', static fn(array $view): string => friend_links_is_homepage($view) ? friend_links_render_sidebar() : '');
         $context->routes()->front('GET', '~^/friend-links/apply$~', static function (Request $request): Response {
             return friend_links_application_response($request);
         });
@@ -23,6 +23,18 @@ final class FriendLinksPlugin implements LiteBBSPlugin
             'navigation' => '友情链接',
         ]);
     }
+}
+
+function friend_links_is_homepage(array $view): bool
+{
+    // Only the first page of the feed renders the widget. Layout context can be
+    // stale on error pages and non-GET renders that still sit on path '/', so
+    // also require a clean GET/HEAD request without a query string (the home
+    // route rejects queries outright, so error pages land without the widget).
+    $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+    if ($method !== 'GET' && $method !== 'HEAD') return false;
+    if (($_GET ?? []) !== []) return false;
+    return (string)($view['path'] ?? '') === '/';
 }
 
 function friend_links_render_sidebar(): string
