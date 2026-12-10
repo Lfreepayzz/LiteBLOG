@@ -21,6 +21,14 @@ function theme_pagination_manifest(string $theme): array
     return $cache[$theme] = theme_effective_package($theme)['manifest'] ?? [];
 }
 
+function theme_manifest_capability(string $capability): bool
+{
+    static $cache = [];
+    if (array_key_exists($capability, $cache)) return $cache[$capability];
+    $declared = theme_effective_package((string)(load_config()['theme'] ?? 'default'))['manifest']['capabilities'] ?? [];
+    return $cache[$capability] = is_array($declared) && in_array($capability, $declared, true);
+}
+
 function theme_page_size(string $theme, string $context): int
 {
     $defaults = ['home'=>30, 'category'=>30, 'topic'=>20];
@@ -478,8 +486,15 @@ function theme_verified_php_file(array $package, string $relative): ?string
     $signature = $package['signature'] ?? null;
     if (!is_string($expected) || !is_string($signature)) return null;
     $file = extension_secure_runtime_file((string)$package['directory'], $relative);
-    if ($file === null || !hash_equals($expected, (string)@hash_file('sha256', $file))) return null;
-    return $file;
+    if ($file === null) return null;
+    // One page may include the layout, a view and the same partial several
+    // times; hashing each file again per include costs more than the template
+    // render itself. Verification is per request and per resolved path, so a
+    // replacement between includes still fails the next request's hash check.
+    static $verified = [];
+    if (($verified[$file] ?? null) === $expected) return $file;
+    if (!hash_equals($expected, (string)@hash_file('sha256', $file))) return null;
+    return $verified[$file] = $file;
 }
 
 function theme_include_view(string $file, array $variables): string

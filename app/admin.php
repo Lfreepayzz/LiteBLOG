@@ -130,6 +130,9 @@ function admin_schema_sync(?PDO $pdo=null): array
             $pdo->exec($definitions[$table]['create']);
             $changed['tables'][] = $table;
         }
+        // Tables created above already own their columns; separate index
+        // statements (SQLite) only become visible after a fresh report.
+        if ($changed['tables']) $missing = admin_schema_sync_report($pdo)['missing'];
         foreach ($missing['columns'] as $table=>$columns) foreach ($columns as $column=>$sql) {
             $exists = $pdo->prepare('SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name=? AND column_name=? LIMIT 1');
             $exists->execute([$table, $column]);

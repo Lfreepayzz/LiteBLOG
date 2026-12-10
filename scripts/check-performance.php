@@ -41,6 +41,8 @@ $_SERVER['HTTP_IF_NONE_MATCH'] = 'W/"'.substr(hash('sha256', 'old'), 0, 32).'"';
 check_performance(page_cache_respond('old', [], 'HIT') === false && http_response_code() === 304, 'Unchanged HTML did not revalidate.');
 http_response_code(200);
 check_performance(page_cache_respond('new', [], 'MISS') && http_response_code() === 200, 'Changed HTML incorrectly returned 304.');
+check_performance(page_cache_respond('old', [], 'HIT', page_cache_etag('old')) === false && http_response_code() === 304, 'A stored ETag did not revalidate.');
+http_response_code(200);
 
 $key = 'performance-fixture:'.bin2hex(random_bytes(16));
 $expiredKey = $key.':expired';

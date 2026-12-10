@@ -73,10 +73,11 @@ function increment(array &$counts, string $value): void {
     $counts[$value] = ($counts[$value] ?? 0) + 1;
 }
 function summary(array $values): array {
-    if ($values === []) return ['count'=>0, 'p50'=>null, 'p95'=>null, 'p99'=>null, 'min'=>null, 'mean'=>null, 'max'=>null];
+    if ($values === []) return ['count'=>0, 'p50'=>null, 'p90'=>null, 'p95'=>null, 'p99'=>null, 'min'=>null, 'mean'=>null, 'max'=>null];
     sort($values, SORT_NUMERIC);
     $count = count($values);
-    return ['count'=>$count, 'p50'=>round($values[(int)ceil($count * .50) - 1], 3), 'p95'=>round($values[(int)ceil($count * .95) - 1], 3),
+    return ['count'=>$count, 'p50'=>round($values[(int)ceil($count * .50) - 1], 3), 'p90'=>round($values[(int)ceil($count * .90) - 1], 3),
+        'p95'=>round($values[(int)ceil($count * .95) - 1], 3),
         'p99'=>round($values[(int)ceil($count * .99) - 1], 3), 'min'=>round($values[0], 3), 'mean'=>round(array_sum($values) / $count, 3), 'max'=>round($values[$count - 1], 3)];
 }
 function business_thresholds(array $options, bool $soak = false): array {
@@ -163,12 +164,108 @@ function business_spawn(array $arguments, array $descriptors) {
     foreach ($pipes as $pipe) fclose($pipe);
     return [$process, []];
 }
+function business_console(array $command): string {
+    $system = rtrim((string)getenv('SystemRoot'), '/\\');
+    error_clear_last();
+    $process = @proc_open($command, [0=>['pipe','r'],1=>['pipe','w'],2=>['pipe','w']], $pipes, $system, null, ['bypass_shell'=>true]);
+    if (!is_resource($process)) throw new RuntimeException('Cannot run native audit utility '.basename($command[0]).'.');
+    fclose($pipes[0]);
+    $stdout = (string)stream_get_contents($pipes[1]);
+    $stderr = (string)stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    $exit = proc_close($process);
+    if ($exit !== 0) throw new RuntimeException('Native audit utility '.basename($command[0]).' exited '.$exit.': '.trim($stderr));
+    return $stdout;
+}
+function business_process_ticks(int $pid): ?int {
+    static $kernel32 = null;
+    if ($kernel32 === null) {
+        $kernel32 = FFI::cdef('typedef unsigned long DWORD; typedef void* HANDLE;
+            typedef struct { DWORD low; DWORD high; } FILETIME;
+            HANDLE OpenProcess(DWORD, int, DWORD);
+            int GetProcessTimes(HANDLE, FILETIME*, FILETIME*, FILETIME*, FILETIME*);
+            int CloseHandle(HANDLE);', 'kernel32.dll');
+    }
+    $handle = $kernel32->OpenProcess(0x1000, 0, $pid);
+    if (!$handle) return null;
+    try {
+        $creation = $kernel32->new('FILETIME'); $exited = $kernel32->new('FILETIME');
+        $kernel = $kernel32->new('FILETIME'); $user = $kernel32->new('FILETIME');
+        if (!$kernel32->GetProcessTimes($handle, FFI::addr($creation), FFI::addr($exited), FFI::addr($kernel), FFI::addr($user))) return null;
+        return (int)($creation->high * 4294967296 + $creation->low + 504911232000000000);
+    } finally { $kernel32->CloseHandle($handle); }
+}
+function business_iso_ticks(string $value): string {
+    if (!preg_match('/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,7}))?Z$/D', $value, $match)) throw new RuntimeException('Invalid registered database start time.');
+    $seconds = gmmktime((int)$match[4], (int)$match[5], (int)$match[6], (int)$match[2], (int)$match[3], (int)$match[1]);
+    return (string)(($seconds + 62135596800) * 10000000 + (int)str_pad($match[7] ?? '0', 7, '0'));
+}
+// Host security software can deny CreateProcess of script hosts from PHP. When the
+// monitor cannot start, verify the same invariants with kernel32 start ticks, the
+// OS task list and socket ownership instead of skipping the check.
+function business_process_check_native(string $relative, string $powerShellError): array {
+    if (!extension_loaded('ffi')) throw new RuntimeException('PowerShell cannot start ('.$powerShellError.') and ext-ffi is unavailable for the equivalent native process check.');
+    $evidence = audit_path($relative.'.json');
+    $system = rtrim((string)getenv('SystemRoot'), '/\\');
+    try {
+        $site = (string)realpath(audit_path('cache/performance-audit/site'));
+        $registry = json_decode((string)file_get_contents(audit_path('cache/performance-audit/runtime-web/processes.json')), true, 64, JSON_THROW_ON_ERROR);
+        if (strcasecmp((string)realpath((string)($registry['document_root'] ?? '')), $site) !== 0) throw new RuntimeException('Registered document root must be the isolated audit site.');
+        $registered = $registry['processes'] ?? [];
+        if (!is_array($registered)) throw new RuntimeException('Invalid process registry.');
+        $workers = array_values(array_filter($registered, static fn($entry): bool => is_array($entry) && ($entry['role'] ?? '') === 'php-cgi'));
+        $nginx = array_values(array_filter($registered, static fn($entry): bool => is_array($entry) && ($entry['role'] ?? '') === 'nginx'));
+        if (count($workers) < 4 || count($workers) > 8 || count($nginx) !== 1 || count($registered) !== count($workers) + 1) throw new RuntimeException('Expected the registered fixed Nginx/PHP-CGI pool.');
+        $database = json_decode((string)file_get_contents(audit_path('cache/performance-audit/runtime-db/process.json')), true, 32, JSON_THROW_ON_ERROR);
+        if (($database['endpoint'] ?? '') !== '127.0.0.1:13387') throw new RuntimeException('Only the owned fixture database listener is allowed.');
+        $entries = [];
+        foreach ($registered as $entry) $entries[] = ['pid'=>(int)$entry['pid'],'role'=>(string)$entry['role'],'port'=>(int)$entry['port'],'start_ticks'=>(string)$entry['start_ticks']];
+        $entries[] = ['pid'=>(int)$database['pid'],'role'=>'mariadbd','port'=>13387,'start_ticks'=>business_iso_ticks((string)$database['started_at'])];
+        $listeners = [];
+        foreach (preg_split('/\R/', business_console([$system.'\\System32\\NETSTAT.EXE','-ano','-p','tcp'])) as $line) {
+            if (preg_match('~^\s*TCP\s+(\S+):(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$~i', $line, $match)) $listeners[(int)$match[2]][] = ['address'=>$match[1],'pid'=>(int)$match[3]];
+        }
+        $executables = ['php-cgi'=>'php-cgi.exe','nginx'=>'nginx.exe','mariadbd'=>'mariadbd.exe'];
+        $identities = [];
+        $seen = [];
+        foreach ($entries as $entry) {
+            $pid = $entry['pid'];
+            if ($pid <= 0 || isset($seen[$pid])) throw new RuntimeException('Invalid/duplicate registered PID.');
+            $seen[$pid] = true;
+            if (!isset($executables[$entry['role']])) throw new RuntimeException('Unexpected registered role.');
+            if ($entry['role'] === 'php-cgi' && ($entry['port'] < 19000 || $entry['port'] > 19007)) throw new RuntimeException('Unexpected CGI listener.');
+            if ($entry['role'] === 'nginx' && $entry['port'] !== (int)$registry['nginx_port']) throw new RuntimeException('Nginx port mismatch.');
+            $fields = str_getcsv(trim(business_console([$system.'\\System32\\tasklist.exe','/FI','PID eq '.$pid,'/FO','CSV','/NH'])));
+            if (count($fields) < 2 || strcasecmp((string)$fields[0], $executables[$entry['role']]) !== 0) throw new RuntimeException('Registered PID/role changed.');
+            $ticks = business_process_ticks($pid);
+            if ($ticks === null || (string)$ticks !== $entry['start_ticks']) throw new RuntimeException('Registered PID/start identity changed.');
+            if ($entry['port'] > 0) {
+                $owned = $listeners[$entry['port']] ?? [];
+                if ($owned === [] || count(array_filter($owned, static fn(array $listener): bool => $listener['address'] !== '127.0.0.1' || $listener['pid'] !== $pid)) > 0) throw new RuntimeException('Listener does not belong exclusively to the owned loopback PID.');
+            }
+            $identities[] = ['pid'=>$pid,'role'=>$entry['role'],'port'=>$entry['port'],'start_ticks'=>$entry['start_ticks']];
+        }
+        $result = ['passed'=>true,'identities'=>$identities,'logical_processors'=>(int)getenv('NUMBER_OF_PROCESSORS') ?: null,
+            'identity_check'=>'Kernel32 creation ticks, OS image name and exclusive loopback listener ownership via netstat','method'=>'native-ffi-netstat-tasklist','powerShell_error'=>$powerShellError];
+        write_json($evidence, ['state'=>'finished','passed'=>true,'finished_utc'=>gmdate('c')] + $result);
+        return $result + ['evidence'=>$relative.'.json'];
+    } catch (Throwable $error) {
+        write_json($evidence, ['state'=>'finished','passed'=>false,'method'=>'native-ffi-netstat-tasklist','powerShell_error'=>$powerShellError,'failure'=>$error->getMessage(),'finished_utc'=>gmdate('c')]);
+        throw $error;
+    }
+}
 function business_process_check(): array {
     $relative = 'cache/performance-audit/runtime-web/logs/process-check-'.gmdate('Ymd-His').'-'.bin2hex(random_bytes(4));
     $evidence = audit_path($relative.'.json');
     write_json($evidence, ['state'=>'starting','started_utc'=>gmdate('c')]);
     // Windows anonymous pipes do not reliably honor stream_set_blocking(false).
-    [$process] = business_spawn(['-CheckOnly'], [0=>['file','NUL','r'], 1=>['file',audit_path($relative.'-stdout.log'),'a'], 2=>['file',audit_path($relative.'-stderr.log'),'a']]);
+    try {
+        [$process] = business_spawn(['-CheckOnly'], [0=>['file','NUL','r'], 1=>['file',audit_path($relative.'-stdout.log'),'a'], 2=>['file',audit_path($relative.'-stderr.log'),'a']]);
+    } catch (RuntimeException $error) {
+        if (!str_starts_with($error->getMessage(), 'Cannot start owned PowerShell check/monitor')) throw $error;
+        return business_process_check_native($relative, $error->getMessage());
+    }
     $deadline = hrtime(true) + 30_000_000_000;
     do {
         $status = proc_get_status($process);
@@ -386,7 +483,7 @@ function business_quantiles(array $distribution): array {
     $rank = 0;
     for ($bin = min(100000, (int)ceil($distribution['min'] * 10)); $bin <= min(100000, (int)ceil($distribution['max'] * 10)); $bin++) {
         $rank += unpack('V', $distribution['bins'], $bin * 4)[1];
-        foreach (['p50'=>.50, 'p95'=>.95, 'p99'=>.99] as $name=>$quantile) if (!isset($result[$name]) && $rank >= (int)ceil($count * $quantile)) $result[$name] = $bin === 100000 ? max(10000, $result['max']) : $bin / 10;
+        foreach (['p50'=>.50, 'p90'=>.90, 'p95'=>.95, 'p99'=>.99] as $name=>$quantile) if (!isset($result[$name]) && $rank >= (int)ceil($count * $quantile)) $result[$name] = $bin === 100000 ? max(10000, $result['max']) : $bin / 10;
     }
     return $result;
 }
@@ -533,6 +630,10 @@ Usage (project root): php -n -d extension_dir=cache/performance-audit/php/ext -d
   --base-url=http://127.0.0.1:PORT  Must match runtime-web/processes.json, isolated site only.
   --enforce-latency               Enforce P95 <=20ms AND P99 <=40ms total HTTP duration.
   --p95-ms=20 --p99-ms=40         Either explicit option also enables latency enforcement.
+                                  If host security software blocks PHP from starting the
+                                  monitor script, tasklist + kernel32 start ticks + netstat
+                                  verify the same invariants (requires -d extension=ffi
+                                  -d ffi.enable=1); run.json records the method.
   --max-error-rate=0              Fraction 0..1, inclusive, separately per path AND warmup.
                                   Default zero. Explicit tolerance can pass with correctness_passed=false.
   --cache-state=warm|cold|unspecified  Label only; cold requires --warmup=0. No cache deletion.
@@ -595,7 +696,7 @@ try {
         write_json($output.'/'.$case['name'].'.json', $pathResult);
         $results['paths'][] = ['json'=>$case['name'].'.json','warmup_errors'=>$reports['warmup']['errors']] + array_intersect_key($pathResult, array_flip(['name','path','authenticated','passed','correctness_passed','latency_passed','error_rate_passed','errors','error_rate','total_ms','ttfb_ms','warmup']));
         write_json($output.'/results.json', $results);
-        fwrite(STDERR, $case['name'].': '.($pathResult['passed'] ? 'PASS' : 'FAIL').' p95='.$pathResult['total_ms']['p95'].'ms p99='.$pathResult['total_ms']['p99'].'ms errors='.$pathResult['errors'].'/'.$requests.' warmup_errors='.$pathResult['warmup']['errors']."\n");
+        fwrite(STDERR, $case['name'].': '.($pathResult['passed'] ? 'PASS' : 'FAIL').' p90='.$pathResult['total_ms']['p90'].'ms p95='.$pathResult['total_ms']['p95'].'ms p99='.$pathResult['total_ms']['p99'].'ms errors='.$pathResult['errors'].'/'.$requests.' warmup_errors='.$pathResult['warmup']['errors']."\n");
     }
     $environment['hashes_after'] = business_hashes(); $environment['source_config_stable'] = $environment['hashes_before'] === $environment['hashes_after'];
     if (isset($options['suite'])) $environment['source_config_stable'] = $environment['source_config_stable'] && $environment['suite_sha256'] === hash_file('sha256', local_input((string)$options['suite']));

@@ -298,6 +298,10 @@ body.default .reply-editor { display: block; margin-top: 10px; font-weight: 600;
 body.default .reply-editor textarea { min-height: 8rem; font-weight: 400; }
 body.default .reply-quote-note blockquote { white-space: pre-wrap; }
 body.default .locked-note { padding: 8px 14px; border: var(--style-border); border-radius: 8px; background: var(--default-main-op); }
+body.default .reply-guest-frame { position: relative; }
+body.default .reply-guest-frame textarea { pointer-events: none; }
+body.default .reply-guest-cta { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 16px; text-align: center; }
+body.default .reply-guest-cta .primary { pointer-events: auto; }
 
 body.default .default-post-tail .post-copyright {
   position: relative;

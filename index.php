@@ -350,7 +350,7 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
             theme_asset_signature($theme),
             (string)$versions['page-shell'], (string)$versions['settings'], (string)$versions['permalink'],
         ]));
-        $pageCacheKey='home-page:v12:'.$pageSize.':'.hash('sha256',$cursor."\0".request_raw_path()).':'.$shellVersion.':'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['home-feed'].':'.(int)$versions['extension-read-pages'].':'.(int)$versions['plugins'].':'.(int)$versions['theme-settings:'.$theme];
+        $pageCacheKey='home-page:v13:'.$pageSize.':'.hash('sha256',$cursor."\0".request_raw_path()).':'.$shellVersion.':'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['home-feed'].':'.(int)$versions['extension-read-pages'].':'.(int)$versions['plugins'].':'.(int)$versions['theme-settings:'.$theme];
     }
     if (!$cachePage) {
         $bypassReason = !$anonymous || $hasSessionCookie
@@ -361,11 +361,11 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
     }
     if ($cachePage && ($cachedPage = page_cache_read($pageCacheKey, 120, true)) !== null) {
         $html = (string)($cachedPage[0] ?? '');
-        return page_cache_respond($html, $versions, 'HIT')
+        return page_cache_respond($html, $versions, 'HIT', is_string($cachedPage[1] ?? null) ? $cachedPage[1] : null)
             ? new \LiteBBS\Framework\Response($html)
             : new \LiteBBS\Framework\Response('', 304);
     }
-    $key='home:v7:'.$pageSize.':'.hash('sha256',$cursor).':'.(int)$versions['home-feed'].':'.(int)$versions['categories'].':'.(int)$versions['extension-read-pages'];
+    $key='home:v8:'.$pageSize.':'.hash('sha256',$cursor).':'.(int)$versions['home-feed'].':'.(int)$versions['categories'].':'.(int)$versions['extension-read-pages'];
     $readContext = new ReadSelection('home', $pageSize + 1, null, $cursorData, isset($viewer['id']) ? (int)$viewer['id'] : null);
     $selection = $numberedPage > 1 ? null : extension_select_ids($readContext);
     $loadRows = static fn(): array => read_feed_rows($cursorData, $pageSize, null, $selection, $viewer);
@@ -394,8 +394,9 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
     page($numberedPage === 1 ? '首页' : '更多讨论', $body, '最新社区讨论', true);
     $html=(string)ob_get_clean();
     if ($cachePage) {
-        page_cache_write($pageCacheKey, [$html], 120);
-        if (!page_cache_respond($html, $versions, 'MISS')) return new \LiteBBS\Framework\Response('', 304);
+        $etag = page_cache_etag($html);
+        page_cache_write($pageCacheKey, [$html, $etag], 120);
+        if (!page_cache_respond($html, $versions, 'MISS', $etag)) return new \LiteBBS\Framework\Response('', 304);
     }
     return new \LiteBBS\Framework\Response($html);
 });
