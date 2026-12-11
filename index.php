@@ -43,11 +43,10 @@ if (!is_string($uriPath) || $uriPath === '') {
     $uriPath = '/';
 }
 $assetMethod = (string)($_SERVER['REQUEST_METHOD'] ?? 'GET');
-// Repeated anonymous 404s (missing IDs, scanners) are answered before the
-// framework boots; the shared body plus a per-path marker keeps this bounded.
-require_once __DIR__.'/404.php';
 foreach ($securityHeaders as $header) header($header);
-if (litebbs_negative_404_lookup($uriPath, $assetMethod)) exit;
+// Shared with the static fast path below: stat-keyed hashes are immutable for
+// a given (path, mtime, size), so declaring something twice costs one lookup.
+$apcuAvailable = function_exists('apcu_fetch') && apcu_enabled();
 if ($assetMethod === 'GET' || $assetMethod === 'HEAD') {
     $root = __DIR__;
     $candidate = null;
@@ -60,8 +59,20 @@ if ($assetMethod === 'GET' || $assetMethod === 'HEAD') {
         $realBase = realpath($themeBase);
         if ($realBase !== false && is_dir($realBase) && !is_link($themeBase) && !is_link(dirname($themeBase))) {
             $manifestFile = $realBase.'/theme.json';
-            $manifestRaw = is_file($manifestFile) ? @file_get_contents($manifestFile, false, null, 0, 2097153) : false;
-            $manifest = is_string($manifestRaw) && strlen($manifestRaw) <= 2097152 ? json_decode($manifestRaw, true, 32) : null;
+            $manifest = null;
+            $manifestStat = is_file($manifestFile) ? @stat($manifestFile) : false;
+            if (is_array($manifestStat)) {
+                $manifestKey = 'theme-manifest:v1:'.hash('sha256', $manifestFile).':'.$manifestStat['mtime'].':'.$manifestStat['size'];
+                if ($apcuAvailable) {
+                    $manifestHit = apcu_fetch($manifestKey);
+                    if (is_array($manifestHit)) $manifest = $manifestHit;
+                }
+                if ($manifest === null) {
+                    $manifestRaw = @file_get_contents($manifestFile, false, null, 0, 2097153);
+                    $manifest = is_string($manifestRaw) && strlen($manifestRaw) <= 2097152 ? json_decode($manifestRaw, true, 32) : null;
+                    if (is_array($manifest) && $apcuAvailable) apcu_store($manifestKey, $manifest, 86400);
+                }
+            }
             $declared = false;
             if (is_array($manifest) && ($manifest['name'] ?? null) === $m[1] && is_array($manifest['assets'] ?? null)) {
                 foreach ($manifest['assets'] as $asset) {
@@ -90,10 +101,18 @@ if ($assetMethod === 'GET' || $assetMethod === 'HEAD') {
         $ext = strtolower(pathinfo($candidate, PATHINFO_EXTENSION));
         if (isset($mimeMap[$ext])) {
             $mtime = filemtime($candidate);
+            $size = filesize($candidate);
             // Match the framework's asset_version() ETag exactly (first 12 hex of
             // SHA-256) so a browser cached by either path revalidates instantly here
             // instead of falling through to a full kernel boot just to return a 304.
-            $etag = '"'.substr((string)hash_file('sha256', $candidate), 0, 12).'"';
+            // Cache the hash by (path, mtime, size) so a revalidation request does
+            // not re-read the asset just to rebuild an unchanged ETag.
+            $etagKey = 'asset-etag:v1:'.hash('sha256', $candidate).':'.$mtime.':'.$size;
+            $etag = $apcuAvailable ? apcu_fetch($etagKey) : false;
+            if (!is_string($etag) || !preg_match('/^"[0-9a-f]{12}"$/D', $etag)) {
+                $etag = '"'.substr((string)hash_file('sha256', $candidate), 0, 12).'"';
+                if ($apcuAvailable) apcu_store($etagKey, $etag, 86400);
+            }
             // Only an exact version match may be cached immutable for a year,
             // matching the framework's asset handlers.
             $versioned = isset($_GET['v']) && is_string($_GET['v']) && hash_equals(trim($etag, '"'), $_GET['v']);
@@ -213,6 +232,13 @@ if ($assetMethod === 'GET' || $assetMethod === 'HEAD') {
         }
     }
 }
+
+// Repeated anonymous 404s (missing IDs, scanners) are answered before the
+// framework boots; the static and mirror fast paths above answer first so a
+// valid file or cached page never pays for loading the 404 renderer. The
+// shared body plus a per-path marker keeps repeated misses bounded.
+require_once __DIR__.'/404.php';
+if (litebbs_negative_404_lookup($uriPath, $assetMethod)) exit;
 
 require __DIR__.'/app/kernel.php';
 

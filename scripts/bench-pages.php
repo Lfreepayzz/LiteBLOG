@@ -10,8 +10,10 @@ declare(strict_types=1);
  *
  * Without a cookie every route measures the anonymous mirror/page-cache path.
  * Set LITEBBS_BENCH_COOKIE to a valid session cookie to measure the dynamic
- * (BYPASS) path that logged-in browsers hit. The budget defaults to p95<=20ms
- * and can be changed with LITEBBS_BENCH_BUDGET_MS.
+ * (BYPASS) path that logged-in browsers hit. Sessions are bound to the
+ * User-Agent, so pass the same LITEBBS_BENCH_UA the session was created with;
+ * otherwise the server treats the cookie as stolen and signs it out. The
+ * budget defaults to p95<=20ms and can be changed with LITEBBS_BENCH_BUDGET_MS.
  */
 if (PHP_SAPI !== 'cli') {
     http_response_code(403);
@@ -29,16 +31,20 @@ if (!preg_match('~^https?://[^/]+$~', $base)) {
 $rounds = max(10, min(1000, (int)($argv[2] ?? 60)));
 $budgetMs = max(1.0, (float)(getenv('LITEBBS_BENCH_BUDGET_MS') ?: 20));
 $cookie = trim((string)getenv('LITEBBS_BENCH_COOKIE'));
+$userAgent = (string)(getenv('LITEBBS_BENCH_UA') ?: '');
 
-$request = static function (string $url) use ($cookie): array {
+$request = static function (string $url) use ($cookie, $userAgent): array {
     $headers = [];
     $handle = curl_init($url);
+    $requestHeaders = [];
+    if ($cookie !== '') $requestHeaders[] = 'Cookie: '.$cookie;
+    if ($userAgent !== '') $requestHeaders[] = 'User-Agent: '.$userAgent;
     curl_setopt_array($handle, [
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_TIMEOUT_MS => 5000,
         CURLOPT_PROXY => '',
         CURLOPT_ENCODING => '',
-        CURLOPT_HTTPHEADER => $cookie === '' ? [] : ['Cookie: '.$cookie],
+        CURLOPT_HTTPHEADER => $requestHeaders,
         CURLOPT_HEADERFUNCTION => static function ($handle, string $line) use (&$headers): int {
             $parts = explode(':', $line, 2);
             if (count($parts) === 2) $headers[strtolower(trim($parts[0]))] = trim($parts[1]);
