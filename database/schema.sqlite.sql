@@ -28,6 +28,7 @@ CREATE TABLE reactions(user_id INTEGER NOT NULL,post_id INTEGER NOT NULL,reactio
 CREATE TABLE reports(id INTEGER PRIMARY KEY AUTOINCREMENT,reporter_id INTEGER NOT NULL,target_type TEXT NOT NULL,target_id INTEGER NOT NULL,reason TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'open',reviewer_id INTEGER NULL,reviewed_at TEXT NULL,created_at TEXT NOT NULL,FOREIGN KEY(reporter_id) REFERENCES users(id),FOREIGN KEY(reviewer_id) REFERENCES users(id));
 CREATE TABLE topic_subscriptions(user_id INTEGER NOT NULL,topic_id INTEGER NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(user_id,topic_id),FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,FOREIGN KEY(topic_id) REFERENCES topics(id) ON DELETE CASCADE);
 CREATE TABLE topic_participants(topic_id INTEGER NOT NULL,user_id INTEGER NOT NULL,last_post_id INTEGER NOT NULL,PRIMARY KEY(topic_id,user_id),FOREIGN KEY(topic_id) REFERENCES topics(id) ON DELETE CASCADE,FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE);
+CREATE INDEX ix_topic_participants_feed ON topic_participants(topic_id,last_post_id);
 CREATE TABLE user_blocks(user_id INTEGER NOT NULL,blocked_user_id INTEGER NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(user_id,blocked_user_id),FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,FOREIGN KEY(blocked_user_id) REFERENCES users(id) ON DELETE CASCADE);
 CREATE TABLE private_messages(id INTEGER PRIMARY KEY AUTOINCREMENT,sender_id INTEGER NOT NULL,recipient_id INTEGER NOT NULL,body TEXT NOT NULL,read_at TEXT NULL,created_at TEXT NOT NULL,FOREIGN KEY(sender_id) REFERENCES users(id),FOREIGN KEY(recipient_id) REFERENCES users(id));
 CREATE TABLE permalink_aliases(id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,alias TEXT NOT NULL COLLATE NOCASE,target_id INTEGER NOT NULL,created_at TEXT NOT NULL);
@@ -37,9 +38,10 @@ CREATE INDEX ix_users_status_created ON users(status,created_at,id);
 CREATE INDEX ix_sessions_user_expiry ON sessions(user_id,expires_at);
 CREATE INDEX ix_sessions_expires ON sessions(expires_at);
 CREATE INDEX ix_topics_category_activity ON topics(category_id,status,is_pinned,last_post_at,id);
-CREATE INDEX ix_topics_activity ON topics(status,is_pinned,last_post_at,id);
+CREATE INDEX ix_topics_activity ON topics(status,is_pinned,last_post_at,id,category_id);
+CREATE INDEX ix_topics_status_created ON topics(status,created_at);
 CREATE INDEX ix_topics_status_id ON topics(status,id);
-CREATE INDEX ix_topics_search_prefix ON topics(status,title);
+CREATE INDEX ix_topics_search_prefix ON topics(status,title COLLATE NOCASE);
 CREATE INDEX ix_topics_user_last_post ON topics(user_id,last_post_at,id);
 CREATE INDEX ix_topics_user_created ON topics(user_id,created_at,id);
 CREATE INDEX ix_topic_view_flush_batches_flushed ON topic_view_flush_batches(flushed_at);
@@ -137,3 +139,4 @@ INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES('3.9.0-messag
 INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES('4.0.0-core-post-attachments',CURRENT_TIMESTAMP);
 INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES('4.1.0-cache-and-query-performance',CURRENT_TIMESTAMP);
 INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES('4.2.0-permalinks',CURRENT_TIMESTAMP);
+INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES('4.3.0-topic-archive-index',CURRENT_TIMESTAMP);

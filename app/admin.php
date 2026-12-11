@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__.'/version.php';
+
 /** Single admin file: layout, routes, and handlers. */
 function admin_page(string $title, string $body): void
 {
@@ -39,7 +41,7 @@ function admin_schema_definitions(): array
     static $definitions;
     if ($definitions !== null) return $definitions;
     $sqlite = database_driver() === 'sqlite';
-    $schema = @file_get_contents(dirname(__DIR__).'/database/'.($sqlite ? 'schema.sqlite.sql' : 'schema.sql'));
+    $schema = @file_get_contents(LITEBBS_ROOT.'/database/'.($sqlite ? 'schema.sqlite.sql' : 'schema.sql'));
     if (!is_string($schema)) throw new RuntimeException('Database schema is unavailable.');
     $definitions = [];
     foreach (preg_split('/\R/', $schema) ?: [] as $statement) {
@@ -279,10 +281,10 @@ $menu = [
     '/admin/users' => ['用户管理', 'users'],
     '/admin/reports' => ['举报审核', 'reports'],
     '/admin/audit' => ['审计日志', 'audit'],
+    '/admin/scanner' => ['加速检查', 'audit'],
     '/admin/settings' => ['站点设置', 'settings'],
     '/admin/extensions' => ['程序更新', 'extension'],
 ];
-if (setting('security_scanner_enabled', '0') === '1') $menu = array_slice($menu, 0, -1, true) + ['/admin/scanner' => ['病毒扫描', 'audit']] + array_slice($menu, -1, null, true);
 $showAdminSlots = $pluginManagementPage === null;
 $breadcrumbs = $pluginManagementPage['breadcrumbs'] ?? [];
 if ($showAdminSlots) {
@@ -316,7 +318,7 @@ $siteName = $c['site'] ?? 'LiteBBS';
 <link rel="stylesheet" href="/assets/css/admin-audit.css?v=<?=asset_version(__DIR__.'/../assets/css/admin-audit.css')?>">
 <link rel="stylesheet" href="/assets/css/admin-confirm.css?v=<?=asset_version(__DIR__.'/../assets/css/admin-confirm.css')?>">
 <link rel="stylesheet" href="/assets/css/admin-extensions.css?v=<?=asset_version(__DIR__.'/../assets/css/admin-extensions.css')?>">
-<link rel="stylesheet" href="/assets/css/admin-scanner.css?v=<?=asset_version(__DIR__.'/../assets/css/admin-scanner.css')?>">
+<link rel="stylesheet" href="/assets/css/admin-acceleration.css?v=<?=asset_version(__DIR__.'/../assets/css/admin-acceleration.css')?>">
 <?=theme_extension_admin_assets()?>
 <?=extension_stylesheets($requestPath, $pluginManagementId)?>
 <?=$showAdminSlots ? extension_slot('admin.head', $adminExtensionView) : ''?>
@@ -420,7 +422,7 @@ if ($method === 'POST') {
     redirect('/admin');
 }
 
-$maintenance = dirname(__DIR__).'/cache/cleanup-cache-locks.lock';
+$maintenance = LITEBBS_ROOT.'/cache/cleanup-cache-locks.lock';
 if (is_dir(dirname($maintenance)) && (!is_file($maintenance) || filemtime($maintenance) < time() - 86400)) {
     $handle = @fopen($maintenance, 'c');
     if ($handle !== false) {
@@ -446,7 +448,15 @@ $cards = [
     '公开回复' => (int)$stats['replies'],
     '待审扩展' => (int)$stats['pending_extensions'],
 ];
-$body = '<section class="dashboard-stats">';
+$opcacheStatus = function_exists('opcache_get_status') ? @opcache_get_status(false) : false;
+$opcacheOn = is_array($opcacheStatus) && !empty($opcacheStatus['opcache_enabled']);
+$apcuOn = function_exists('apcu_enabled') && apcu_enabled();
+$redisOn = (string)getenv('LITEBBS_REDIS_HOST') !== '';
+$accelerationReady = $opcacheOn && ($apcuOn || $redisOn);
+$health = '<section class="dashboard-section"><div class="dashboard-section-heading"><h2>性能状态</h2><a href="/admin/scanner">打开加速检查</a></div>'
+    .'<p class="admin-intro">OPcache '.($opcacheOn ? '已启用' : '未启用').' · APCu '.($apcuOn ? '已启用' : '未启用').' · 共享缓存 '.($redisOn ? 'Redis' : ($apcuOn ? 'APCu + 文件' : '文件')).'。'
+    .($accelerationReady ? '运行环境已达毫秒级，详细指标与验证命令见加速检查。' : '存在影响毫秒级的配置项，请打开加速检查查看原因与修复方法。').'</p></section>';
+$body = $health.'<section class="dashboard-stats">';
 foreach ($cards as $label => $value) $body .= '<div class="dashboard-stat"><span>'.e($label).'</span><strong>'.number_format($value).'</strong></div>';
 $body .= '</section><section class="dashboard-section"><div class="dashboard-section-heading"><h2>最近主题</h2><a href="/admin/content">查看内容管理</a></div>';
 if (!$recent) $body .= '<p class="admin-intro">目前还没有主题。请先在前台发布主题，或前往分区管理确认至少有一个可见分区。</p>';
@@ -515,7 +525,7 @@ if ($method==='POST') {
             return [$id, !$existing || (bool)$existing['is_visible'] !== $visible];
         });
     } catch (PDOException $error) {
-        if ($action === 'save' && (int)($error->errorInfo[1] ?? 0) === 1062) fail(409, '分区名称生成的 slug 已存在，请使用不同名称');
+        if ($action === 'save' && (($error->errorInfo[0] ?? null) === '23000' || (int)($error->errorInfo[1] ?? 0) === 1062)) fail(409, '分区名称生成的 slug 已存在，请使用不同名称');
         throw $error;
     }
     invalidate('categories');
@@ -640,6 +650,7 @@ if ($method === 'POST') {
                     invalidate_topic_read_cache($topicId, $categoryId, false, true);
                     invalidate_topic_listing_cache($categoryId, true);
                     invalidate('site-stats');
+                    search_remove_topics([$topicId]);
                 };
             }
         }
@@ -761,7 +772,7 @@ function handle_admin_market_review(\LiteBBS\Framework\Request $request): void
             if ($status === 'approved') {
                 $hash = preg_match('/\A[a-f0-9]{48}\.zip\z/', $row['package_file']) && is_file($package) ? hash_file('sha256', $package) : false;
                 if (!is_string($hash) || !hash_equals($row['sha256'], $hash)) throw new RuntimeException('扩展包缺失或哈希不一致');
-                $tmp = dirname(__DIR__).'/cache/inspect-'.bin2hex(random_bytes(8));
+                $tmp = LITEBBS_ROOT.'/cache/inspect-'.bin2hex(random_bytes(8));
                 try { $root = market_unpack($package, $tmp); $metadata = extension_market_manifest($root, $row['kind'], $row['package_name']); }
                 finally { remove_tree($tmp); }
                 if ($metadata['version'] !== $row['version'] || !admin_market_manifests_match($metadata['manifest_json'], $row['manifest_json'])) throw new RuntimeException('扩展清单已变化');
@@ -816,7 +827,7 @@ if (!in_array($path, ['/admin/themes', '/admin/plugins'], true) || !in_array($me
 
 $actor = admin();
 $section = $path === '/admin/themes' ? 'themes' : 'plugins';
-$root = dirname(__DIR__);
+$root = LITEBBS_ROOT;
 
 if ($section === 'plugins' && array_key_exists('plugin', $query)) {
     $pluginId = $query['plugin'];
@@ -1264,11 +1275,6 @@ if ($method === 'POST') {
     $site = trim((string)($post['site'] ?? ''));
     $registration = (string)($post['registration'] ?? '1');
     $interval = (int)($post['post_interval'] ?? 0);
-    $securityScannerEnabled = (string)($post['security_scanner_enabled'] ?? '0');
-    $virusTotalKey = trim((string)($post['virustotal_api_key'] ?? ''));
-    $malwareBazaarKey = trim((string)($post['malwarebazaar_api_key'] ?? ''));
-    $virusTotalUpload = (string)($post['virustotal_upload_unknown'] ?? '0');
-    $securityScannerProvider = (string)($post['security_scanner_provider'] ?? 'virustotal');
     $topicRateMax = (int)($post['topic_rate_max'] ?? 0);
     $topicRateWindow = (int)($post['topic_rate_window'] ?? 300);
     $replyRateMax = (int)($post['reply_rate_max'] ?? 0);
@@ -1278,7 +1284,14 @@ if ($method === 'POST') {
     $seoIndexing = (string)($post['seo_indexing'] ?? '1');
     $seoVerification = [];
     foreach (['google','bing','baidu','yandex','naver'] as $engine) $seoVerification[$engine] = trim((string)($post['seo_'.$engine.'_verification'] ?? ''));
-    if (text_length($site) < 2 || text_length($site) > 100 || !in_array($registration, ['0', '1'], true) || !in_array($securityScannerEnabled, ['0', '1'], true) || !in_array($securityScannerProvider, ['virustotal', 'malwarebazaar'], true) || !in_array($virusTotalUpload, ['0', '1'], true) || ($virusTotalKey !== '' && !preg_match('/^[A-Za-z0-9_-]{32,128}$/D', $virusTotalKey)) || ($malwareBazaarKey !== '' && (!preg_match('/^[A-Za-z0-9_-]{16,256}$/D', $malwareBazaarKey))) || $interval < 0 || $interval > 3600 || $topicRateMax < 0 || $topicRateMax > 1000 || $replyRateMax < 0 || $replyRateMax > 1000 || $topicRateWindow < 1 || $topicRateWindow > 86400 || $replyRateWindow < 1 || $replyRateWindow > 86400 || !in_array($locale, ['zh-CN', 'en-US'], true) || text_length($seoHomeDescription) > 220 || !in_array($seoIndexing, ['0', '1'], true)) fail(400, '设置值无效');
+    $searchDriver = (string)($post['search_driver'] ?? 'sql');
+    $searchMeiliUrl = rtrim(trim((string)($post['search_meili_url'] ?? '')), '/');
+    $searchMeiliKey = trim((string)($post['search_meili_key'] ?? ''));
+    if ($searchMeiliKey === '') $searchMeiliKey = trim((string)h('SELECT setting_value FROM settings WHERE setting_key="search_meili_key"')->fetchColumn());
+    $searchMeiliIndex = trim((string)($post['search_meili_index'] ?? 'topics'));
+    if ($searchMeiliIndex === '') $searchMeiliIndex = 'topics';
+    if (!in_array($searchDriver, ['sql', 'meilisearch'], true) || preg_match('/^[A-Za-z0-9_-]{0,128}$/D', $searchMeiliKey) !== 1 || preg_match('/^[A-Za-z0-9_-]{1,64}$/D', $searchMeiliIndex) !== 1 || ($searchMeiliUrl !== '' && (!preg_match('~^https?://[^\s]+$~i', $searchMeiliUrl) || strlen($searchMeiliUrl) > 200)) || ($searchDriver === 'meilisearch' && $searchMeiliUrl === '')) fail(400, '搜索引擎设置无效');
+    if (text_length($site) < 2 || text_length($site) > 100 || !in_array($registration, ['0', '1'], true) || $interval < 0 || $interval > 3600 || $topicRateMax < 0 || $topicRateMax > 1000 || $replyRateMax < 0 || $replyRateMax > 1000 || $topicRateWindow < 1 || $topicRateWindow > 86400 || $replyRateWindow < 1 || $replyRateWindow > 86400 || !in_array($locale, ['zh-CN', 'en-US'], true) || text_length($seoHomeDescription) > 220 || !in_array($seoIndexing, ['0', '1'], true)) fail(400, '设置值无效');
     foreach ($seoVerification as $value) if ($value !== '' && (!preg_match('/^[\x21-\x7E]{1,512}$/', $value) || strlen($value) > 512)) fail(400, '站长平台验证码格式无效');
     $permalinkStructures = [];
     foreach (['topic','category','user','home','post_edit'] as $kind) {
@@ -1290,13 +1303,9 @@ if ($method === 'POST') {
     $config['site'] = $site;
     $config['locale'] = $locale;
     $config['seo'] = ['home_description'=>$seoHomeDescription, 'indexing'=>(int)$seoIndexing];
-    $config['security_scanner_provider'] = $securityScannerProvider;
-    if ($virusTotalKey !== '') $config['virustotal_api_key'] = $virusTotalKey;
-    if ($malwareBazaarKey !== '') $config['malwarebazaar_api_key'] = $malwareBazaarKey;
-    $config['virustotal_upload_unknown'] = $virusTotalUpload === '1';
     foreach ($seoVerification as $engine=>$value) $config['seo'][$engine.'_verification'] = $value;
     try { write_config($config); } catch (Throwable $error) { fail(500, '配置写入失败'); }
-    foreach (['registration'=>$registration,'security_scanner_enabled'=>$securityScannerEnabled,'post_interval'=>(string)$interval,'topic_rate_max'=>(string)$topicRateMax,'topic_rate_window'=>(string)$topicRateWindow,'reply_rate_max'=>(string)$replyRateMax,'reply_rate_window'=>(string)$replyRateWindow] as $key => $value) {
+    foreach (['registration'=>$registration,'post_interval'=>(string)$interval,'topic_rate_max'=>(string)$topicRateMax,'topic_rate_window'=>(string)$topicRateWindow,'reply_rate_max'=>(string)$replyRateMax,'reply_rate_window'=>(string)$replyRateWindow,'search_driver'=>$searchDriver,'search_meili_url'=>$searchMeiliUrl,'search_meili_key'=>$searchMeiliKey,'search_meili_index'=>$searchMeiliIndex] as $key => $value) {
         h('INSERT INTO settings(setting_key,setting_value,updated_at) VALUES(?,?,UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE setting_value=VALUES(setting_value),updated_at=VALUES(updated_at)', [$key, $value]);
     }
     h('INSERT INTO settings(setting_key,setting_value,updated_at) VALUES("permalink_structures",?,UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE setting_value=VALUES(setting_value),updated_at=VALUES(updated_at)', [json_encode($permalinkStructures, JSON_UNESCAPED_UNICODE)]);
@@ -1332,20 +1341,13 @@ if ($path === '/admin/users') {
 }
 
 $settings = [];
-foreach (h('SELECT setting_key,setting_value FROM settings WHERE setting_key IN ("registration","security_scanner_enabled","post_interval","topic_rate_max","topic_rate_window","reply_rate_max","reply_rate_window")')->fetchAll() as $row) $settings[$row['setting_key']] = $row['setting_value'];
+foreach (h('SELECT setting_key,setting_value FROM settings WHERE setting_key IN ("registration","post_interval","topic_rate_max","topic_rate_window","reply_rate_max","reply_rate_window","search_driver","search_meili_url","search_meili_key","search_meili_index")')->fetchAll() as $row) $settings[$row['setting_key']] = $row['setting_value'];
 $seo = is_array($config['seo'] ?? null) ? $config['seo'] : [];
 $permalinkStructures = \LiteBBS\Application\Permalink::structures();
 $body = '<form class="admin-settings-form" method="post" action="/admin/settings"><input type="hidden" name="csrf" value="'.e(csrf()).'">'.
     '<section class="settings-section" id="site-general"><h2>社区信息</h2><div class="settings-grid">'.
     '<label>站点名称<input name="site" maxlength="100" value="'.e($config['site'] ?? 'LiteBBS').'" required></label>'.
     '<label>默认语言<select name="locale"><option value="zh-CN"'.(($config['locale'] ?? 'zh-CN') === 'zh-CN' ? ' selected' : '').'>简体中文</option><option value="en-US"'.(($config['locale'] ?? 'zh-CN') === 'en-US' ? ' selected' : '').'>English</option></select></label>'.
-    '</div></section>'.
-    '<section class="settings-section" id="site-security"><h2>安全工具</h2><div class="settings-grid">'.
-    '<label>插件和模板病毒扫描<select name="security_scanner_enabled"><option value="0"'.(($settings['security_scanner_enabled'] ?? '0') !== '1' ? ' selected' : '').'>关闭</option><option value="1"'.(($settings['security_scanner_enabled'] ?? '0') === '1' ? ' selected' : '').'>开启</option></select><small>开启后，后台侧边栏会显示病毒扫描入口。扫描仅分析插件和模板文件，不会执行它们。</small></label>'.
-    '<label>在线扫描情报源<select name="security_scanner_provider"><option value="virustotal"'.(($config['security_scanner_provider'] ?? 'virustotal') === 'virustotal' ? ' selected' : '').'>VirusTotal 多引擎</option><option value="malwarebazaar"'.(($config['security_scanner_provider'] ?? '') === 'malwarebazaar' ? ' selected' : '').'>MalwareBazaar 已知恶意样本</option></select><small>MalwareBazaar 仅用 SHA-256 查询已知恶意样本，不上传文件；VirusTotal 支持多引擎查询及可选未知文件上传。</small></label>'.
-    '<label>MalwareBazaar API 密钥<input name="malwarebazaar_api_key" type="password" maxlength="256" placeholder="'.(!empty($config['malwarebazaar_api_key']) ? '已配置，留空则保持不变' : '选择 MalwareBazaar 时填写 Auth-Key').'" autocomplete="off"><small>MalwareBazaar 当前接口需要 Auth-Key。密钥仅保存到私有配置文件，查询只发送文件 SHA-256。<a href="https://bazaar.abuse.ch/api/" target="_blank" rel="noopener noreferrer">查看官方 API 文档与申请说明</a></small></label>'.
-    '<label>VirusTotal API 密钥<input name="virustotal_api_key" type="password" maxlength="128" placeholder="'.(!empty($config['virustotal_api_key']) ? '已配置，留空则保持不变' : '填写 VirusTotal v3 API Key').'" autocomplete="off"><small>密钥保存在私有配置文件，不会显示在页面或扫描报告中。默认仅查询文件 SHA-256。</small></label>'.
-    '<label>上传未知文件到 VirusTotal<select name="virustotal_upload_unknown"><option value="0"'.(empty($config['virustotal_upload_unknown']) ? ' selected' : '').'>关闭</option><option value="1"'.(!empty($config['virustotal_upload_unknown']) ? ' selected' : '').'>开启</option></select><small>开启会将 VirusTotal 未收录的插件或模板文件上传到第三方分析，可能泄露私有源码。</small></label>'.
     '</div></section>'.
     '<section class="settings-section" id="site-community"><h2>注册与发帖</h2><div class="settings-grid">'.
     '<label>注册开关<select name="registration"><option value="1"'.(($settings['registration'] ?? '1') === '1' ? ' selected' : '').'>开放注册</option><option value="0"'.(($settings['registration'] ?? '1') === '0' ? ' selected' : '').'>暂停注册</option></select><small>关闭后，现有会员仍可正常登录和使用。</small></label>'.
@@ -1354,6 +1356,12 @@ $body = '<form class="admin-settings-form" method="post" action="/admin/settings
     '<label>主题统计周期（秒）<input name="topic_rate_window" type="number" min="1" max="86400" value="'.(int)($settings['topic_rate_window'] ?? 300).'" inputmode="numeric"><small>仅在主题发布次数大于 0 时生效。</small></label>'.
     '<label>回复发布次数<input name="reply_rate_max" type="number" min="0" max="1000" value="'.(int)($settings['reply_rate_max'] ?? 0).'" inputmode="numeric"><small>设为 0 表示关闭回复次数限制。</small></label>'.
     '<label>回复统计周期（秒）<input name="reply_rate_window" type="number" min="1" max="86400" value="'.(int)($settings['reply_rate_window'] ?? 300).'" inputmode="numeric"><small>仅在回复发布次数大于 0 时生效。</small></label>'.
+    '</div></section>'.
+    '<section class="settings-section" id="site-search-engine"><h2>搜索引擎</h2><p>Meilisearch 提供完整的毫秒级模糊搜索：任意错字容错、前缀匹配与中文分词；内置 SQL 搜索匹配标题包含关系，并对英文搜索词做共享前缀的 1 个字符容错（如 BBB 可命中 BBS）。启用 Meilisearch 后请运行 <code>php scripts/search-reindex.php</code> 建立初始索引；之后新发主题、编辑与回复会自动同步。</p><div class="settings-grid">'.
+    '<label>搜索驱动<select name="search_driver"><option value="sql"'.(($settings['search_driver'] ?? 'sql') !== 'meilisearch' ? ' selected' : '').'>内置 SQL（标题匹配）</option><option value="meilisearch"'.(($settings['search_driver'] ?? 'sql') === 'meilisearch' ? ' selected' : '').'>Meilisearch（模糊搜索）</option></select></label>'.
+    '<label>Meilisearch 地址<input name="search_meili_url" maxlength="200" value="'.e($settings['search_meili_url'] ?? '').'" placeholder="http://127.0.0.1:7700" autocomplete="off"><small>含协议与端口，例如 http://127.0.0.1:7700。</small></label>'.
+    '<label>索引名称<input name="search_meili_index" maxlength="64" value="'.e($settings['search_meili_index'] ?? 'topics').'" placeholder="topics" pattern="[A-Za-z0-9_-]{1,64}" autocomplete="off"><small>默认 topics；字母、数字、下划线与短横线。</small></label>'.
+    '<label>API 密钥<input name="search_meili_key" type="password" maxlength="128" placeholder="'.(!empty($settings['search_meili_key']) ? '已配置，留空则保持不变' : '可选，用于受保护的实例').'" autocomplete="off"><small>密钥仅保存在站点设置中，不会回显。</small></label>'.
     '</div></section>'.
     '<section class="settings-section" id="site-search"><h2>搜索展示</h2><div class="settings-grid">'.
     '<label>首页 SEO 描述<textarea name="seo_home_description" maxlength="220" rows="4" placeholder="用于首页搜索结果摘要与社交分享">'.e($seo['home_description'] ?? '').'</textarea><small>建议填写 50–160 个字符。</small></label>'.
@@ -1374,7 +1382,7 @@ $body = '<form class="admin-settings-form" method="post" action="/admin/settings
     '<label>帖子编辑<input name="permalink_post_edit" maxlength="200" value="'.e($permalinkStructures['post_edit'] ?? '/p/%post_id%/edit').'" placeholder="/p/%post_id%/edit"><small>默认 /p/%post_id%/edit；须含 %post_id%。</small></label>'.
     '</div></section>'.
     '<footer class="settings-actions"><p><strong>安全说明</strong> 配置会写入私有目录；保存不会修改模板、插件配置或现有内容。</p><button class="primary" type="submit">保存更改</button></footer></form>';
-admin_page('站点设置', '<nav class="settings-sections" aria-label="设置分组"><a href="#site-general">社区信息</a><a href="#site-security">安全工具</a><a href="#site-community">注册与发帖</a><a href="#site-search">搜索展示</a><a href="#site-verification">站长平台验证</a><a href="#site-permalink">固定链接</a></nav>'.$body);
+admin_page('站点设置', '<nav class="settings-sections" aria-label="设置分组"><a href="#site-general">社区信息</a><a href="#site-community">注册与发帖</a><a href="#site-search-engine">搜索引擎</a><a href="#site-search">搜索展示</a><a href="#site-verification">站长平台验证</a><a href="#site-permalink">固定链接</a></nav>'.$body);
 return;
 }
 
@@ -1393,7 +1401,7 @@ function handle_backend_routes(\LiteBBS\Framework\Request $request): void
         '/admin/audit' => 'admin-audit.php',
         '/admin/reports' => 'admin-reports.php',
         '/admin/themes', '/admin/plugins' => 'admin-extensions-manage.php',
-        '/admin/scanner' => 'admin-scanner.php',
+        '/admin/scanner' => 'admin-acceleration.php',
         '/admin/users', '/admin/settings', '/admin/content' => 'admin-users-settings.php',
         '/admin/market' => 'admin-market-review.php',
         '/admin/extensions' => 'admin-update.php',
@@ -1405,12 +1413,12 @@ function handle_backend_routes(\LiteBBS\Framework\Request $request): void
         'admin-audit.php' => 'handle_admin_audit',
         'admin-reports.php' => 'handle_admin_reports',
         'admin-extensions-manage.php' => 'handle_admin_extensions_manage',
-        'admin-scanner.php' => 'handle_admin_security_scan',
+        'admin-acceleration.php' => 'handle_admin_acceleration_check',
         'admin-users-settings.php' => 'handle_admin_users_settings',
         'admin-market-review.php' => 'handle_admin_market_review',
         'admin-update.php' => 'handle_admin_program_update',
     ];
     if ($file === 'admin-update.php') require_once __DIR__.'/update.php';
-    if ($file === 'admin-scanner.php') require_once __DIR__.'/scanner.php';
+    if ($file === 'admin-acceleration.php') require_once __DIR__.'/scanner.php';
     $handlers[$file]($request);
 }

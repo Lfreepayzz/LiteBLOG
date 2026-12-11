@@ -2,7 +2,10 @@
 declare(strict_types=1);
 
 if (PHP_SAPI !== 'cli') { http_response_code(403); exit; }
-require dirname(__DIR__).'/app/kernel.php';
+require (string)realpath(__DIR__."/..").'/app/kernel.php';
+// Mirror the web dispatch contract so fail() surfaces as ResponseHalt and the
+// backpressure assertions below can catch it instead of terminating the run.
+if (!defined('LITEBBS_FRAMEWORK_DISPATCH')) define('LITEBBS_FRAMEWORK_DISPATCH', true);
 
 function check_performance(bool $condition, string $message): void
 {
@@ -35,7 +38,10 @@ $offset = new ReflectionMethod(NumericPageCursor::class, 'boundaryOffset');
 check_performance($offset->invoke(null, 2, 30) === 29, 'Page two has an incorrect boundary.');
 check_performance($offset->invoke(null, 25, 100) === 2399, 'The compatibility scan exceeds the expected bound.');
 $pagination = Pagination::forView(25, 900000, 30, '/', '/forum');
-check_performance($pagination['page_count'] === 25 && end($pagination['pages'])['url'] === '/forum-25', 'Pagination exposed unsupported URLs.');
+check_performance($pagination['page_count'] === 30000 && end($pagination['pages'])['url'] === '/forum-27', 'Pagination exposed unsupported URLs.');
+$cursorPagination = Pagination::forView(25, 900000, 30, '/', '/forum', '?after=cursor-token');
+$cursorUrls = array_column($cursorPagination['pages'], 'url', 'number');
+check_performance(($cursorUrls[26] ?? '') === '?after=cursor-token' && ($cursorUrls[27] ?? '') === '/forum-27', 'Pagination did not route the next page through the cursor URL.');
 
 $_SERVER['HTTP_IF_NONE_MATCH'] = 'W/"'.substr(hash('sha256', 'old'), 0, 32).'"';
 check_performance(page_cache_respond('old', [], 'HIT') === false && http_response_code() === 304, 'Unchanged HTML did not revalidate.');
@@ -47,9 +53,9 @@ http_response_code(200);
 $key = 'performance-fixture:'.bin2hex(random_bytes(16));
 $expiredKey = $key.':expired';
 $ageKey = $key.':age';
-$files = array_map(static fn(string $key): string => dirname(__DIR__).'/cache/'.hash('sha256', 'value:v2:'.$key).'.cache', [$key, $expiredKey, $ageKey]);
+$files = array_map(static fn(string $key): string => (string)realpath(__DIR__."/..").'/cache/'.hash('sha256', 'value:v2:'.$key).'.cache', [$key, $expiredKey, $ageKey]);
 $lockFile = cache_lock_path($key);
-$themeFixture = dirname(__DIR__).'/cache/performance-theme-'.bin2hex(random_bytes(8));
+$themeFixture = (string)realpath(__DIR__."/..").'/cache/performance-theme-'.bin2hex(random_bytes(8));
 try {
     check_performance(page_cache_read($key, 120, true) === null, 'A cold key unexpectedly hit.');
     $state =& request_cache_state();
@@ -159,7 +165,7 @@ $regressions['Cache version order and duplicates'] = static function (): void {
     $prefix = 'performance-versions:'.bin2hex(random_bytes(16));
     $a = $prefix.':a';
     $b = $prefix.':b';
-    $paths = array_map(static fn(string $key): string => dirname(__DIR__).'/cache/version-'.hash('sha256', $key), [$a, $b]);
+    $paths = array_map(static fn(string $key): string => (string)realpath(__DIR__."/..").'/cache/version-'.hash('sha256', $key), [$a, $b]);
     try {
         foreach ($paths as $path) check_performance(file_put_contents($path, '17') !== false, 'Cannot seed a version fixture.');
         check_performance(cache_versions([$a, $b, $a, '', null, 7, $b]) === [$a=>17, $b=>17], 'A cold version batch did not retain distinct keys and deduplicate repeated keys.');
@@ -178,17 +184,17 @@ $regressions['Cache version order and duplicates'] = static function (): void {
 
 $regressions['Local version file authority across requests'] = static function (): void {
     $key = 'performance-version:'.bin2hex(random_bytes(16));
-    $path = dirname(__DIR__).'/cache/version-'.hash('sha256', $key);
+    $path = (string)realpath(__DIR__."/..").'/cache/version-'.hash('sha256', $key);
     $process = null;
     $pipes = [];
     try {
         $before = advance_local_cache_version($key);
         // Relative argv avoids Windows code-page conversion of non-ASCII checkout paths.
-        $root = str_replace('\\', '/', dirname(__DIR__));
+        $root = str_replace('\\', '/', (string)realpath(__DIR__."/.."));
         $binary = str_replace('\\', '/', PHP_BINARY);
         if (str_starts_with($binary, $root.'/')) $binary = substr($binary, strlen($root) + 1);
         $process = proc_open([$binary, '-n', 'scripts/check-performance.php', '--advance-local-version', $key],
-            [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes, dirname(__DIR__), null, ['bypass_shell'=>true]);
+            [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes, (string)realpath(__DIR__."/.."), null, ['bypass_shell'=>true]);
         check_performance(is_resource($process), 'Cannot start the local version writer.');
         fclose($pipes[0]);
         $deadline = microtime(true) + 5;
@@ -229,8 +235,8 @@ $regressions['Old cache lock cleanup'] = static function (): void {
     $idle = cache_lock_path($prefix.':idle');
     $held = cache_lock_path($heldKey);
     $recent = cache_lock_path($prefix.':recent');
-    $unrelated = dirname(__DIR__).'/cache/performance-lock-'.bin2hex(random_bytes(16)).'.lock';
-    $guard = dirname(__DIR__).'/cache/refresh-guard-'.substr(hash('sha256', $heldKey), 0, 2).'.lock';
+    $unrelated = (string)realpath(__DIR__."/..").'/cache/performance-lock-'.bin2hex(random_bytes(16)).'.lock';
+    $guard = (string)realpath(__DIR__."/..").'/cache/refresh-guard-'.substr(hash('sha256', $heldKey), 0, 2).'.lock';
     try {
         foreach ([$idle, $recent, $unrelated] as $file) check_performance(file_put_contents($file, '') !== false, 'Cannot create a lock fixture.');
         check_performance(acquire_local_cache_lock($heldKey, $stateKey) === true, 'Cannot hold the cleanup lock fixture.');
@@ -271,6 +277,27 @@ $regressions['ResponseHalt timing headers'] = static function (): void {
     } finally {
         putenv($timingHeaders === false ? 'LITEBBS_TIMING_HEADERS' : 'LITEBBS_TIMING_HEADERS='.$timingHeaders);
     }
+};
+
+$regressions['Legacy non-UTF-8 cache values'] = static function (): void {
+    $key = 'performance-utf8:'.bin2hex(random_bytes(16));
+    $path = (string)realpath(__DIR__."/..").'/cache/'.hash('sha256', 'value:v2:'.$key).'.cache';
+    try {
+        write_cache($key, ['title'=>"\xd0\xd4\xc4\xdc"], 60);
+        check_performance(is_file($path), 'A cache entry with invalid UTF-8 was not published.');
+        reset_request_scoped_cache();
+        $read = read_cache($key, 60);
+        check_performance(is_array($read) && is_string($read['title'] ?? null) && mb_check_encoding($read['title'], 'UTF-8'), 'Invalid UTF-8 was not substituted in the cache entry.');
+    } finally {
+        reset_request_scoped_cache();
+        if (is_file($path)) unlink($path);
+    }
+};
+
+$regressions['Request UTF-8 validation'] = static function (): void {
+    check_performance(request_values_utf8_valid(['q'=>"\xe6\x80\xa7\xe8\x83\xbd", 'nested'=>['value'=>"\xe5\x80\xbc"]]), 'Valid UTF-8 request values were rejected.');
+    check_performance(!request_values_utf8_valid(['q'=>"\xd6\xd8"]), 'Invalid UTF-8 in a query value was accepted.');
+    check_performance(!request_values_utf8_valid(['nested'=>['body'=>"\xff"]]), 'Invalid UTF-8 in a nested request value was accepted.');
 };
 
 $failures = 0;

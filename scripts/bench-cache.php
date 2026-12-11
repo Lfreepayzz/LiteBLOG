@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 if (PHP_SAPI !== 'cli') { http_response_code(403); exit; }
 
-$root = dirname(__DIR__);
+$root = (string)realpath(__DIR__."/..");
 $mode = $argv[1] ?? 'current';
 if ($mode === '--owner') {
     $fixture = realpath((string)($argv[2] ?? ''));

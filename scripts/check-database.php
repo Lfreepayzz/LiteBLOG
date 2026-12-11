@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 if (PHP_SAPI !== 'cli') { http_response_code(403); exit; }
-$root = realpath(dirname(__DIR__));
+$root = realpath(__DIR__."/..");
 if ($root === false) throw new RuntimeException('Project root is unavailable.');
 $runtime = $root.'/cache/performance-audit/runtime-db';
 $site = $root.'/cache/performance-audit/site';
@@ -109,18 +109,25 @@ $assert = static function (bool $condition, string $message): void { if (!$condi
 $check = static function (string $name, callable $test) use (&$report): void {
     $start = hrtime(true);
     try { $evidence = $test(); $report['checks'][$name] = ['status'=>'passed', 'evidence'=>$evidence]; }
-    catch (Throwable $error) { $report['passed'] = false; $report['checks'][$name] = ['status'=>'failed', 'error'=>$error->getMessage()]; }
+    catch (Throwable $error) { $report['passed'] = false; $report['checks'][$name] = ['status'=>'failed', 'error'=>$error->getMessage(), 'trace'=>array_slice(array_map(static fn(array $frame): string => ($frame['file'] ?? '?').':'.($frame['line'] ?? '?').' '.($frame['function'] ?? ''), $error->getTrace()), 0, 4)]; }
     $report['checks'][$name]['duration_ms'] = (hrtime(true) - $start) / 1e6;
 };
 $explain = static function (string $name, string $sql, array $arguments, array $rows, float $readMs) use ($pdo, &$report): void {
     $entry = ['sql'=>$sql, 'arguments'=>$arguments, 'read_ms'=>$readMs, 'row_count'=>count($rows), 'read_results'=>$rows];
     foreach (['explain'=>'EXPLAIN ', 'explain_json'=>'EXPLAIN FORMAT=JSON ', 'analyze'=>'ANALYZE FORMAT=JSON '] as $key=>$prefix) {
-        $statement = $pdo->prepare($prefix.$sql);
+        $statement = null;
         try {
+            $statement = $pdo->prepare($prefix.$sql);
             $statement->execute($arguments);
             $value = $statement->fetchAll();
             $entry[$key] = $key === 'explain' ? $value : json_decode((string)array_values($value[0])[0], true, 64, JSON_THROW_ON_ERROR);
-        } finally { $statement->closeCursor(); }
+        } catch (Throwable $error) {
+            $entry['error'] = $prefix.trim($error->getMessage());
+            $entry['error_arguments'] = count($arguments);
+            $entry['error_placeholders'] = substr_count($sql, '?');
+            $report['queries'][$name] = $entry;
+            throw $error;
+        } finally { if ($statement !== null) $statement->closeCursor(); }
     }
     $report['queries'][$name] = $entry;
 };
@@ -157,7 +164,7 @@ try {
         $pageSize = theme_page_size((string)load_config()['theme'], 'home');
         $prefix = 'SELECT t.id,t.title,t.reply_count';
         [$sql, $home, $ms] = $capture(static fn(): array => read_feed_rows(null, $pageSize, null, null), $prefix);
-        $explain('homepage', $sql, [], $home, $ms);
+        $explain('homepage', $sql, visible_category_ids(), $home, $ms);
         [$sql, $category, $ms] = $capture(static fn(): array => read_feed_rows(null, $pageSize, 1, null), $prefix);
         $explain('category', $sql, [1], $category, $ms);
         invalidate('home-feed');
@@ -168,17 +175,23 @@ try {
         }, 'SELECT t.id,t.is_pinned,t.last_post_at FROM topics t');
         $assert(count($boundary) === 1, 'Page 25 did not produce a cursor.');
         $statement = $pdo->prepare($boundarySql);
-        $statement->execute();
+        $statement->execute(visible_category_ids());
         $boundaryRows = $statement->fetchAll();
-        $explain('feed_page_25_boundary', $boundarySql, [], $boundaryRows, $boundaryMs);
+        $explain('feed_page_25_boundary', $boundarySql, visible_category_ids(), $boundaryRows, $boundaryMs);
         $diagnosticSql = str_replace('FROM topics t JOIN categories c', 'FROM topics t FORCE INDEX (ix_topics_activity) STRAIGHT_JOIN categories c', $boundarySql);
         $started = hrtime(true);
-        $diagnosticRows = $pdo->query($diagnosticSql)->fetchAll();
-        $explain('feed_page_25_boundary_topic_first_diagnostic', $diagnosticSql, [], $diagnosticRows, (hrtime(true) - $started) / 1e6);
+        $statement = $pdo->prepare($diagnosticSql);
+        $statement->execute(visible_category_ids());
+        $diagnosticRows = $statement->fetchAll();
+        $explain('feed_page_25_boundary_topic_first_diagnostic', $diagnosticSql, visible_category_ids(), $diagnosticRows, (hrtime(true) - $started) / 1e6);
         $assert($diagnosticRows === $boundaryRows, 'The read-only topic-first diagnostic changed the boundary.');
         $cursor = $boundary[0];
         [$sql, $page25, $ms] = $capture(static fn(): array => read_feed_rows($cursor, $pageSize, null, null), $prefix);
-        $args = [$cursor['p'], $cursor['p'], $cursor['d'], $cursor['d'], $cursor['i']];
+        // The production keyset helper picks row-value (SQLite) or OR terms
+        // (MariaDB) and its own argument count; mirror it instead of hardcoding.
+        [, $rangeArgs] = \keyset_after('t.last_post_at', 't.id', (string)$cursor['d'], (int)$cursor['i']);
+        $scopeArgs = visible_category_ids();
+        $args = (int)$cursor['p'] === 0 ? array_merge($scopeArgs, $rangeArgs) : array_merge($scopeArgs, $rangeArgs, $scopeArgs);
         $explain('feed_page_25', $sql, $args, $page25, $ms);
         $expected = $pdo->query('SELECT t.id FROM topics t JOIN categories c ON c.id=t.category_id WHERE t.status="normal" AND c.is_visible=1 ORDER BY t.is_pinned DESC,t.last_post_at DESC,t.id DESC LIMIT '.($pageSize + 1).' OFFSET '.(24 * $pageSize))->fetchAll(PDO::FETCH_COLUMN);
         $assert(array_map('intval', array_column($page25, 'id')) === array_map('intval', $expected), 'Page 25 does not match the reference ordering.');

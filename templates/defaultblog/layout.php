@@ -170,11 +170,19 @@ if ($hasPostHero) {
         $postTopicId = $postTopicIdMatch[1];
     }
     [, , $postCategory, $postState, $postTitle, $postEdit, $postMeta] = $postHeading;
-    $postDates = '';
-    $postStats = preg_replace_callback('~<time\b[^>]*>[^<]*</time>~', static function (array $date) use (&$postDates): string {
-        $postDates .= $date[0];
+    $postTimes = [];
+    $postStats = preg_replace_callback('~<time\b[^>]*>[^<]*</time>~', static function (array $date) use (&$postTimes): string {
+        $postTimes[] = $date[0];
         return '';
     }, $postMeta);
+    // Author first, then the publish time; "最近更新" times trail the stats.
+    $postAuthor = '';
+    if (preg_match('~<span class="topic-owner-avatar"[^>]*>[^<]*</span>\s*<a\b[^>]*>[^<]*</a>~', $postStats, $postAuthorMatch)) {
+        $postAuthor = $postAuthorMatch[0];
+        $postStats = preg_replace('~<span class="topic-owner-avatar"[^>]*>[^<]*</span>\s*<a\b[^>]*>[^<]*</a>~', '', $postStats, 1) ?? $postStats;
+    }
+    $postDates = (string)($postTimes[0] ?? '');
+    $postUpdatedDates = implode('', array_slice($postTimes, 1));
     $postRemainder = substr($body, $postHeadingOffset + strlen($postHeading[0]));
     $postActions = '';
     if (preg_match('~<div class="topic-actions">(?=<form method="post" action="/topic/[0-9]+/bookmark")((?:(?!</div>|</header>).)*)</div>(?=</header>)~s', $postRemainder, $actions, PREG_OFFSET_CAPTURE)) {
@@ -249,6 +257,7 @@ if ($hasPostHero) {
     <link rel="preload" as="image" href="<?= e($assets.'default_cover.jpg') ?>">
   <?php endif; ?>
   <?= seo_head($title, $description, $indexable, $canonical, $c) ?>
+  <?= !empty($indexable) ? seo_breadcrumb_jsonld($canonical, $title) : '' ?>
   <?= $theme_assets ?>
   <?= $plugin_stylesheets ?>
   <?= $theme_slots['head'] ?? '' ?>
@@ -295,7 +304,7 @@ if ($hasPostHero) {
           <?php if ($postEdit !== '' || $postActions !== ''): ?>
             <div class="topic-actions" role="group" aria-label="主题操作"><?= $postEdit ?><?= $postActions ?></div>
           <?php endif; ?>
-          <div id="post-meta"><div class="meta-firstline"><?= $postDates ?></div><div class="meta-secondline"><?= $postStats ?></div></div>
+          <div id="post-meta"><div class="meta-firstline"><?= $postAuthor ?><?= $postDates ?></div><div class="meta-secondline"><?= $postStats ?><?= $postUpdatedDates ?></div></div>
         </div>
         <div class="main-hero-waves-area waves-area" aria-hidden="true">
           <svg class="waves-svg" viewBox="0 24 150 28" preserveAspectRatio="none" shape-rendering="auto">

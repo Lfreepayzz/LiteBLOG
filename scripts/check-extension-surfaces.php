@@ -128,8 +128,8 @@ if (($argv[1] ?? '') === '--plugin-fixtures') {
     }
     function db(): PDO { static $pdo; return $pdo ??= new SurfacePdo(); }
 
-    require dirname(__DIR__).'/app/version.php';
-    require dirname(__DIR__).'/app/plugin.php';
+    require (string)realpath(__DIR__."/..").'/app/version.php';
+    require (string)realpath(__DIR__."/..").'/app/plugin.php';
 
     final class SurfaceFixturePlugin implements LiteBBSPlugin
     {
@@ -467,7 +467,7 @@ if (($argv[1] ?? '') === '--plugin-fixtures') {
     exit;
 }
 
-require dirname(__DIR__).'/app/kernel.php';
+require (string)realpath(__DIR__."/..").'/app/kernel.php';
 
 function check_surface(bool $condition, string $message): void
 {

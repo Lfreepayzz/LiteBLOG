@@ -364,6 +364,14 @@ function markdown_plugin_inline(string $source, array $references, array $footno
     $text = '';
     $length = strlen($source);
     for ($offset = 0; $offset < $length;) {
+        // Copy whole runs of ordinary bytes in one C-level scan; the per-byte
+        // loop below only needs to look at a byte if it can start markup.
+        $plain = strcspn($source, "\\[!<`", $offset);
+        if ($plain > 0) {
+            $text .= substr($source, $offset, $plain);
+            $offset += $plain;
+            continue;
+        }
         if ($source[$offset] === '`' && preg_match('/\G(`+)/', $source, $match, 0, $offset)) {
             $marker = $match[1];
             $end = strpos($source, $marker, $offset + strlen($marker));
@@ -434,22 +442,34 @@ function markdown_plugin_inline(string $source, array $references, array $footno
         $text .= $source[$offset++];
     }
 
-    $text = html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    // Most prose contains none of the emphasis/link markers; the guards skip
+    // whole regex passes (each pass rescans the text) when nothing can match.
+    $text = str_contains($text, '&') ? html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8') : $text;
     $output = e($text);
-    $output = preg_replace_callback('/(?<!\*)\*\*\*([^\n]+?)\*\*\*(?!\*)|(?<!_)___([^\n]+?)___(?!_)/', static fn(array $m): string => '<strong><em>'.(($m[1] ?? '') !== '' ? $m[1] : ($m[2] ?? '')).'</em></strong>', $output) ?? $output;
-    $output = preg_replace_callback('/(?<!\*)\*\*([^\n]+?)\*\*(?!\*)|(?<!_)__([^\n]+?)__(?!_)/', static fn(array $m): string => '<strong>'.(($m[1] ?? '') !== '' ? $m[1] : ($m[2] ?? '')).'</strong>', $output) ?? $output;
-    $output = preg_replace('/~~([^\n]+?)~~/', '<del>$1</del>', $output) ?? $output;
-    $output = preg_replace('/(?<![\pL\pN_*])(\*|_)(?!\s)([^\n]+?)(?<!\s)\1(?![\pL\pN_])/u', '<em>$2</em>', $output) ?? $output;
-    $output = preg_replace_callback('~(?<!["=])(https?://[^\s<>\x1f]+|www\.[^\s<>\x1f]+|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})~i', static function (array $match): string {
-        $target = rtrim($match[1], '.,:;!?)]}');
-        $trailing = substr($match[1], strlen($target));
-        $email = preg_match('/^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$/i', $target) === 1;
-        $url = $email ? 'mailto:'.$target : (str_starts_with(strtolower($target), 'www.') ? 'https://'.$target : $target);
-        return '<a href="'.e(html_entity_decode($url, ENT_QUOTES | ENT_HTML5, 'UTF-8')).'" rel="nofollow noopener">'.$target.'</a>'.$trailing;
-    }, $output) ?? $output;
+    if (strpbrk($output, '*_~') !== false) {
+        $output = preg_replace_callback('/(?<!\*)\*\*\*([^\n]+?)\*\*\*(?!\*)|(?<!_)___([^\n]+?)___(?!_)/', static fn(array $m): string => '<strong><em>'.(($m[1] ?? '') !== '' ? $m[1] : ($m[2] ?? '')).'</em></strong>', $output) ?? $output;
+        $output = preg_replace_callback('/(?<!\*)\*\*([^\n]+?)\*\*(?!\*)|(?<!_)__([^\n]+?)__(?!_)/', static fn(array $m): string => '<strong>'.(($m[1] ?? '') !== '' ? $m[1] : ($m[2] ?? '')).'</strong>', $output) ?? $output;
+        $output = preg_replace('/~~([^\n]+?)~~/', '<del>$1</del>', $output) ?? $output;
+        $output = preg_replace('/(?<![\pL\pN_*])(\*|_)(?!\s)([^\n]+?)(?<!\s)\1(?![\pL\pN_])/u', '<em>$2</em>', $output) ?? $output;
+    }
+    if (str_contains($output, '://') || stripos($output, 'www.') !== false || str_contains($output, '@')) {
+        $output = preg_replace_callback('~(?<!["=])(https?://[^\s<>\x1f]+|www\.[^\s<>\x1f]+|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})~i', static function (array $match): string {
+            $target = rtrim($match[1], '.,:;!?)]}');
+            $trailing = substr($match[1], strlen($target));
+            $email = preg_match('/^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$/i', $target) === 1;
+            $url = $email ? 'mailto:'.$target : (str_starts_with(strtolower($target), 'www.') ? 'https://'.$target : $target);
+            return '<a href="'.e(html_entity_decode($url, ENT_QUOTES | ENT_HTML5, 'UTF-8')).'" rel="nofollow noopener">'.$target.'</a>'.$trailing;
+        }, $output) ?? $output;
+    }
     $output = preg_replace('/ {2,}\n/', '<br>', $output) ?? $output;
     $output = str_replace("\n", ' ', $output);
-    foreach ($tokens as $index => $token) $output = str_replace($tokenPrefix.$index."\x1f", $token, $output);
+    // Single-pass restore: a token-by-token str_replace rescans the whole
+    // document once per token (a max-length link-heavy post spent ~95ms here).
+    if ($tokens) {
+        $map = [];
+        foreach ($tokens as $index => $token) $map[$tokenPrefix.$index."\x1f"] = $token;
+        $output = strtr($output, $map);
+    }
     return $output;
 }
 

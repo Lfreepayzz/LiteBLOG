@@ -149,6 +149,13 @@ namespace {
         catch (UploadRedirect $redirect) { upload_check($redirect->getMessage() === '/me?tab=profile', 'Avatar redirect changed.'); }
     }
     function upload_run_shutdown(): void {
+        // The ZIP listener retains a destructor guard in the plugin request
+        // cache until teardown instead of registering a shutdown callback.
+        $cache =& \UploadResourceFixture\zip_attachment_request_cache();
+        $guards = $cache['upload_cleanup'] ?? [];
+        $cache['upload_cleanup'] = [];
+        unset($guards);
+        gc_collect_cycles();
         $callbacks = $GLOBALS['uploadShutdown']; $GLOBALS['uploadShutdown'] = [];
         foreach ($callbacks as $callback) $callback();
     }
@@ -178,7 +185,7 @@ namespace {
         rmdir($directory);
     }
 
-    $root = dirname(__DIR__);
+    $root = (string)realpath(__DIR__."/..");
     $fixture = $root.'/cache/upload-resources-'.bin2hex(random_bytes(8));
     if (!is_dir($root.'/cache')) throw new RuntimeException('Project cache directory is missing.');
     mkdir($fixture, 0700);
@@ -187,13 +194,17 @@ namespace {
     $database = null; $second = null;
     try {
         mkdir($fixture.'/uploads'); mkdir($fixture.'/uploads/avatars');
+        // The plugin resolves its upload root through __DIR__/../../..; the
+        // synthetic tree must exist or realpath() silently yields C:\uploads.
+        mkdir($fixture.'/plugins/zip-remote-attachments/src', 0700, true);
         file_put_contents($fixture.'/input.png', 'fixture PNG');
         $core = file_get_contents($root.'/app/core.php');
         eval('namespace LiteBBS\\Framework; '.upload_fixture_code($core, $fixture.'/app', T_CLASS, 'Request'));
         eval('namespace LiteBBS\\Application; use PDO; '.upload_fixture_code($core, $fixture.'/app', T_CLASS, 'AttachmentService'));
-        $imports = 'namespace UploadResourceFixture; use PDO; use Throwable; use RuntimeException; ';
+        $imports = 'namespace UploadResourceFixture; use PDO; use Throwable; use RuntimeException; const LITEBBS_ROOT = '.var_export($fixture, true).'; ';
         eval($imports.upload_fixture_code($core, $fixture.'/app', T_FUNCTION, 'handle_community_routes'));
-        eval($imports.upload_fixture_code(file_get_contents($root.'/plugins/zip-remote-attachments/src/Plugin.php'), $fixture.'/plugins/zip-remote-attachments/src'));
+        $pluginImports = 'namespace UploadResourceFixture; use PDO; use Throwable; use RuntimeException; ';
+        eval($pluginImports.upload_fixture_code(file_get_contents($root.'/plugins/zip-remote-attachments/src/Plugin.php'), $fixture.'/plugins/zip-remote-attachments/src'));
 
         $database = new UploadPdo($fixture.'/fixture.sqlite');
         $GLOBALS['uploadDatabase'] = $database;
@@ -262,7 +273,8 @@ namespace {
             $database->beginTransaction();
             $storage = upload_zip_create($postId);
             $path = $fixture.'/uploads/plugin-zip/'.$storage;
-            upload_check(is_file($path) && count($GLOBALS['uploadShutdown']) === 1, 'ZIP listener did not retain and track its moved file.');
+            $guards =& \UploadResourceFixture\zip_attachment_request_cache();
+            upload_check(is_file($path) && count($guards['upload_cleanup'] ?? []) === 1, 'ZIP listener did not retain and track its moved file: storage='.var_export($storage, true).' exists='.(is_file($path) ? 'yes' : 'no').' guards='.count($guards['upload_cleanup'] ?? []).' logs='.implode(' | ', $GLOBALS['uploadLogs']));
             if ($mode === 'commit') $database->commit();
             elseif ($mode === 'commit-uncertain') {
                 $database->commitMode = 'throw-after';

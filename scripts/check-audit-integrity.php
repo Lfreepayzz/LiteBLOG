@@ -12,7 +12,7 @@ if (PHP_SAPI !== 'cli') { http_response_code(403); exit; }
 // --offline and --help return before bootstrapping, connecting, or creating files.
 function path(string $relative): string
 {
-    $root = (string)realpath(dirname(__DIR__));
+    $root = (string)realpath(__DIR__."/..");
     if (!preg_match('~^(?:cache/performance-audit|app|database|scripts|404\.php)(?:/[A-Za-z0-9_.-]+)*$~D', $relative)
         || in_array('..', explode('/', $relative), true)) throw new RuntimeException('Invalid audit path.');
     $result = $root;
@@ -175,7 +175,7 @@ function bootstrap(array $context, string $work): PDO
     putenv('LITEBBS_REDIS_HOST=');
     putenv('LITEBBS_DB_PERSISTENT=0');
     putenv('LITEBBS_ALLOW_TRUSTED_PLUGINS=1');
-    ini_set('open_basedir', (string)realpath(dirname(__DIR__)));
+    ini_set('open_basedir', (string)realpath(__DIR__."/.."));
     ini_set('session.save_handler', 'files');
     ini_set('session.save_path', $work);
     ini_set('session.gc_probability', '0');
@@ -659,7 +659,7 @@ try {
     }
     if (isset($options['worker']) !== isset($options['run']) || ((isset($options['offline']) || isset($options['preflight'])) && count($options) !== 1)) throw new RuntimeException('Invalid mode combination.');
     if (!isset($options['offline']) && !isset($options['worker'])) {
-        if (strcasecmp((string)realpath((string)getcwd()), (string)realpath(dirname(__DIR__))) !== 0) throw new RuntimeException('Run from the project root.');
+        if (strcasecmp((string)realpath((string)getcwd()), (string)realpath(__DIR__."/..")) !== 0) throw new RuntimeException('Run from the project root.');
         $unique = bin2hex(random_bytes(6));
         $prefix = 'ia-'.$unique;
         $relative = 'cache/performance-audit/runtime-db/tmp/integrity-'.$unique;
@@ -680,7 +680,7 @@ try {
         exit(0);
     }
     foreach (['pdo_mysql','mbstring'] as $extension) if (!extension_loaded($extension)) throw new RuntimeException('Missing extension: '.$extension);
-    if (strcasecmp((string)realpath((string)getcwd()), (string)realpath(dirname(__DIR__))) !== 0) throw new RuntimeException('Run from the project root.');
+    if (strcasecmp((string)realpath((string)getcwd()), (string)realpath(__DIR__."/..")) !== 0) throw new RuntimeException('Run from the project root.');
     if (isset($options['worker'])) exit(worker($context, $options['run'], $options['worker']));
     $report += ['source_hashes_before'=>$context['sources'],
         'fixture_sha256'=>$context['fixture_sha256'],'fixture_source_signature'=>$context['fixture']['source_signature'] ?? null,

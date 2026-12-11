@@ -89,6 +89,9 @@ body.default #post-meta {
 body.default #post-meta :is(.meta-firstline, .meta-secondline) { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; }
 body.default #post-meta > :empty { display: none; }
 body.default #post-meta .topic-owner-avatar { color: #fff; background: #ffffff29; }
+body.default #post-meta .topic-views { display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
+body.default #post-meta .topic-views i { position: relative; display: inline-block; width: 15px; height: 10px; border: 1.4px solid currentColor; border-radius: 50%; opacity: .7; }
+body.default #post-meta .topic-views i::after { content: ""; position: absolute; left: 50%; top: 50%; width: 4px; height: 4px; margin: -2px 0 0 -2px; border-radius: 50%; background: currentColor; }
 body.default #post-info a:hover { color: #fff; text-decoration: underline; }
 body.default #post-info a:focus-visible { outline-color: #fff; }
 body.default #post-info .topic-actions { margin: 0 0 .85rem; width: 100%; }

@@ -15,7 +15,7 @@ if (PHP_SAPI !== 'cli') {
     exit("CLI only\n");
 }
 
-require dirname(__DIR__).'/app/kernel.php';
+require (string)realpath(__DIR__."/..").'/app/kernel.php';
 
 final class Preflight
 {
@@ -70,7 +70,7 @@ final class Preflight
 }
 
 $check = new Preflight();
-$root = dirname(__DIR__);
+$root = (string)realpath(__DIR__."/..");
 
 $check->check(version_compare(PHP_VERSION, '8.1.0', '>='), 'PHP 8.1+', PHP_VERSION);
 
@@ -143,30 +143,46 @@ try {
 }
 
 if (is_array($config)) {
-    $database = (string)($config['name'] ?? '');
-    $check->check($database !== '', 'Database configuration present', $database);
-    $check->check(extension_loaded('pdo_mysql'), 'pdo_mysql extension');
-    if ($database !== '' && extension_loaded('pdo_mysql')) {
-        try {
-            $dsn = 'mysql:host='.(string)($config['host'] ?? 'localhost')
-                .';port='.(int)($config['port'] ?? 3306)
-                .';dbname='.$database.';charset=utf8mb4';
-            $pdo = new PDO($dsn, (string)($config['user'] ?? ''), (string)($config['pass'] ?? ''), [
-                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-                PDO::ATTR_TIMEOUT => 3,
-            ]);
-            $pdo->query('SELECT 1');
-            $check->pass('Database reachable', (string)$pdo->getAttribute(PDO::ATTR_SERVER_VERSION));
-        } catch (Throwable $error) {
-            $check->fail('Database reachable', $error->getMessage());
+    $driver = strtolower((string)($config['driver'] ?? 'mysql'));
+    if ($driver === 'sqlite') {
+        $path = (string)($config['path'] ?? '');
+        $check->check($path !== '' && is_file($path), 'Database configuration present', $path);
+        $check->check(extension_loaded('pdo_sqlite'), 'pdo_sqlite extension');
+        if ($path !== '' && is_file($path) && extension_loaded('pdo_sqlite')) {
+            try {
+                $pdo = new PDO('sqlite:'.$path, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_TIMEOUT => 3]);
+                $pdo->query('SELECT 1');
+                $check->pass('Database reachable', 'SQLite '.(string)$pdo->query('SELECT sqlite_version()')->fetchColumn());
+            } catch (Throwable $error) {
+                $check->fail('Database reachable', $error->getMessage());
+            }
         }
+    } else {
+        $database = (string)($config['name'] ?? '');
+        $check->check($database !== '', 'Database configuration present', $database);
+        $check->check(extension_loaded('pdo_mysql'), 'pdo_mysql extension');
+        if ($database !== '' && extension_loaded('pdo_mysql')) {
+            try {
+                $dsn = 'mysql:host='.(string)($config['host'] ?? 'localhost')
+                    .';port='.(int)($config['port'] ?? 3306)
+                    .';dbname='.$database.';charset=utf8mb4';
+                $pdo = new PDO($dsn, (string)($config['user'] ?? ''), (string)($config['pass'] ?? ''), [
+                    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                    PDO::ATTR_TIMEOUT => 3,
+                ]);
+                $pdo->query('SELECT 1');
+                $check->pass('Database reachable', (string)$pdo->getAttribute(PDO::ATTR_SERVER_VERSION));
+            } catch (Throwable $error) {
+                $check->fail('Database reachable', $error->getMessage());
+            }
+        }
+        $check->check(
+            getenv('LITEBBS_DB_PERSISTENT') === '1',
+            'Persistent database connections',
+            'set LITEBBS_DB_PERSISTENT=1',
+            false
+        );
     }
-    $check->check(
-        getenv('LITEBBS_DB_PERSISTENT') === '1',
-        'Persistent database connections',
-        'set LITEBBS_DB_PERSISTENT=1',
-        false
-    );
 }
 
 $cacheDir = $root.'/cache';

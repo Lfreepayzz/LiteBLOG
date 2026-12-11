@@ -43,6 +43,11 @@ if (!is_string($uriPath) || $uriPath === '') {
     $uriPath = '/';
 }
 $assetMethod = (string)($_SERVER['REQUEST_METHOD'] ?? 'GET');
+// Repeated anonymous 404s (missing IDs, scanners) are answered before the
+// framework boots; the shared body plus a per-path marker keeps this bounded.
+require_once __DIR__.'/404.php';
+foreach ($securityHeaders as $header) header($header);
+if (litebbs_negative_404_lookup($uriPath, $assetMethod)) exit;
 if ($assetMethod === 'GET' || $assetMethod === 'HEAD') {
     $root = __DIR__;
     $candidate = null;
@@ -151,7 +156,13 @@ if ($assetMethod === 'GET' || $assetMethod === 'HEAD') {
         && stripos((string)($_SERVER['HTTP_CACHE_CONTROL'] ?? ''), 'no-cache') === false
         && stripos((string)($_SERVER['HTTP_PRAGMA'] ?? ''), 'no-cache') === false
         && is_file(__DIR__.'/database/install.lock')) {
-        $mirrorFile = __DIR__.'/cache/mirror-v3-'.hash('sha256', $uriPath).'.html';
+        // Canonical tags embed the Host when the site URL is unconfigured, so
+        // those mirrors must not be shared between hosts.
+        $mirrorConfig = (require __DIR__.'/database/config.php');
+        $mirrorHostScope = is_array($mirrorConfig) && trim((string)($mirrorConfig['url'] ?? '')) === ''
+            ? (string)($_SERVER['HTTP_HOST'] ?? '')
+            : '';
+        $mirrorFile = __DIR__.'/cache/mirror-v3-'.hash('sha256', $mirrorHostScope."\0".$uriPath).'.html';
         $mirrorStream = @fopen($mirrorFile, 'rb');
         if ($mirrorStream !== false) {
             $mirrorStat = fstat($mirrorStream);
@@ -214,6 +225,9 @@ ini_set('display_errors', '0');
 error_reporting(E_ALL);
 configure_session();
 $request = \LiteBBS\Framework\Request::fromGlobals();
+if (!request_values_utf8_valid($request->query) || !request_values_utf8_valid($request->post) || !request_values_utf8_valid($request->cookies)) {
+    fail(400, '请求包含无效的 UTF-8 数据');
+}
 $path = $request->path;
 header('Cache-Control: private, no-store');
 foreach ($securityHeaders as $header) header($header);
@@ -221,7 +235,7 @@ $method = $request->method;
 if (!is_file(install_lock_file()) && !in_array($path, ['/install', '/install.php', '/assets/css/install.css'], true)) redirect('/install.php');
 
 $rawRequestPath = parse_url((string)($_SERVER['REQUEST_URI'] ?? '/'), PHP_URL_PATH) ?: '/';
-if (in_array($method, ['GET','HEAD'], true) && preg_match('~^/(?:t/\d+(?:-[^/]+)?|c/\d+|u/[^/]+)/+$~', $rawRequestPath)) {
+if (in_array($method, ['GET','HEAD'], true) && preg_match('~^/(?:t/\d+(?:-[^/]+)?|c/\d+|u/[^/]+|forum-(?:[2-9]|[1-9][0-9]+)|topic-\d+(?:-\d+)?|category-\d+(?:-\d+)?)/+$~', $rawRequestPath)) {
     $query = parse_url((string)($_SERVER['REQUEST_URI'] ?? ''), PHP_URL_QUERY);
     redirect(rtrim($rawRequestPath, '/').(is_string($query) && $query !== '' ? '?'.$query : ''), 301);
 }
@@ -260,16 +274,17 @@ $kernel->router->add('POST', '~^/t/(?P<topicId>[0-9]+)/reply$~', static function
 $kernel->router->add('GET', '~^/robots\.txt$~', static function (): \LiteBBS\Framework\Response {
     $body = "User-agent: *\nDisallow: /\n";
     if (seo_indexing_enabled()) {
-        $body = "User-agent: *\nDisallow: /admin\nDisallow: /me\n";
-        $base = rtrim((string)(load_config()['url'] ?? ''), '/');
-        if ($base !== '') $body .= 'Sitemap: '.$base."/sitemap.xml\n";
+        $body = "User-agent: *\nDisallow: /admin\nDisallow: /me\nDisallow: /search\n";
+        $base = public_site_base();
+        $body .= 'Sitemap: '.$base."/sitemap.xml\n";
     }
     return (new \LiteBBS\Framework\Response($body))
-        ->header('Content-Type', 'text/plain; charset=utf-8');
+        ->header('Content-Type', 'text/plain; charset=utf-8')
+        ->header('Cache-Control', 'public, max-age=300');
 });
 $kernel->router->add('GET', '~^/sitemap\.xml$~', static function (): \LiteBBS\Framework\Response {
     if (!seo_indexing_enabled()) return (new \LiteBBS\Framework\Response('Not Found',404))->header('X-Robots-Tag','noindex');
-    $base=rtrim((string)load_config()['url'],'/');
+    $base=public_site_base();
     $versions=cache_versions(['topics','categories','sitemap']);
     $key='sitemap:index:v2:'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['sitemap'].':'.hash('sha256',$base);
     $document=public_cached($key, 3600, static function () use ($base): array {
@@ -279,11 +294,11 @@ $kernel->router->add('GET', '~^/sitemap\.xml$~', static function (): \LiteBBS\Fr
         for($page=1;$page<=$chunks;$page++)$xml.='<sitemap><loc>'.e($base.'/sitemap-topics-'.$page.'.xml').'</loc></sitemap>';
         return [$xml.'</sitemapindex>'];
     });
-    return (new \LiteBBS\Framework\Response($document[0]??''))->header('Content-Type','application/xml; charset=utf-8');
+    return (new \LiteBBS\Framework\Response($document[0]??''))->header('Content-Type','application/xml; charset=utf-8')->header('Cache-Control','public, max-age=600');
 });
 $kernel->router->add('GET', '~^/sitemap-static\.xml$~', static function (): \LiteBBS\Framework\Response {
     if (!seo_indexing_enabled()) return (new \LiteBBS\Framework\Response('Not Found',404))->header('X-Robots-Tag','noindex');
-    $base=rtrim((string)load_config()['url'],'/');
+    $base=public_site_base();
     $versions=cache_versions(['topics','categories','sitemap']);
     $key='sitemap:static:v3:'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['sitemap'].':'.hash('sha256',$base);
     $document=public_cached($key, 3600, static function () use ($base): array {
@@ -291,11 +306,11 @@ $kernel->router->add('GET', '~^/sitemap-static\.xml$~', static function (): \Lit
         foreach(h('SELECT id,slug FROM categories WHERE is_visible=1 ORDER BY id')->fetchAll() as $category)$xml.='<url><loc>'.e($base.category_url(['id'=>(int)$category['id'],'slug'=>(string)$category['slug']])).'</loc></url>';
         return [$xml.'</urlset>'];
     });
-    return (new \LiteBBS\Framework\Response($document[0]??''))->header('Content-Type','application/xml; charset=utf-8');
+    return (new \LiteBBS\Framework\Response($document[0]??''))->header('Content-Type','application/xml; charset=utf-8')->header('Cache-Control','public, max-age=600');
 });
 $kernel->router->add('GET', '~^/sitemap-topics-(?P<page>[1-9][0-9]*)\.xml$~', static function (\LiteBBS\Framework\Request $request, \LiteBBS\Framework\Container $container, array $params): \LiteBBS\Framework\Response {
     if (!seo_indexing_enabled()) return (new \LiteBBS\Framework\Response('Not Found',404))->header('X-Robots-Tag','noindex');
-    $base=rtrim((string)load_config()['url'],'/');
+    $base=public_site_base();
     $page=(int)$params['page'];
     $chunkSize=45000;
     $maxTopicId=cached_sitemap_max_topic_id();
@@ -309,18 +324,41 @@ $kernel->router->add('GET', '~^/sitemap-topics-(?P<page>[1-9][0-9]*)\.xml$~', st
         while($topic=$rows->fetch())$xml.='<url><loc>'.e($base.topic_url($topic)).'</loc><lastmod>'.e(substr((string)$topic['last_post_at'],0,10)).'</lastmod></url>';
         return [$xml.'</urlset>'];
     });
-    return (new \LiteBBS\Framework\Response($document[0]??''))->header('Content-Type','application/xml; charset=utf-8');
+    return (new \LiteBBS\Framework\Response($document[0]??''))->header('Content-Type','application/xml; charset=utf-8')->header('Cache-Control','public, max-age=600');
 });
 $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static function (\LiteBBS\Framework\Request $request): \LiteBBS\Framework\Response {
     $legacyNumbered = $request->path !== '/';
     $numberedPage = $legacyNumbered ? (int)substr($request->path, 7) : 1;
+    // ?page=N is not a supported surface: it would render page-1 content under
+    // the "/" canonical, creating an infinite set of duplicate URLs. Send it to
+    // the numbered canonical so crawlers only see one URL per page.
+    if (isset($request->query['page']) && !$legacyNumbered) {
+        $pageParam = $request->query['page'];
+        $pageNumber = is_string($pageParam) && preg_match('~^[1-9][0-9]{0,6}$~', $pageParam) === 1 ? (int)$pageParam : 0;
+        if ($pageNumber < 1 || array_diff(array_keys($request->query), ['page']) !== []) fail(400, '分页参数无效');
+        redirect($pageNumber === 1 ? '/' : '/forum-'.$pageNumber, 301);
+    }
     $config = load_config();
     $theme = (string)($config['theme'] ?? 'default');
     $pageSize = theme_page_size($theme, 'home');
-    if ($request->query) fail(400, '分页参数无效');
-    if ($legacyNumbered) \LiteBBS\Application\NumericPageCursor::assertAllowed($numberedPage);
-    $cursor = $legacyNumbered ? \LiteBBS\Application\NumericPageCursor::feed($numberedPage, $pageSize) : '';
-    if ($legacyNumbered && $cursor === '') fail(404, '页面不存在');
+    // Cursor links navigate by keyset, so any depth costs one index range step.
+    // Numbered paths remain as a compatibility/SEO surface.
+    $cursorToken = $request->query['after'] ?? null;
+    $page = $numberedPage;
+    if ($cursorToken !== null) {
+        if (!is_string($cursorToken) || array_diff(array_keys($request->query), ['after']) !== [] || $legacyNumbered) fail(400, '分页参数无效');
+        try { $page = \LiteBBS\Application\FeedCursor::decode($cursorToken)['n']; }
+        catch (InvalidArgumentException) { fail(400, '分页游标无效'); }
+        $cursor = $cursorToken;
+    } elseif ($legacyNumbered) {
+        $numberedItemCount = cached_topic_count('pagination');
+        $numberedPageCount = \LiteBBS\Application\NumericPageCursor::pageCount($numberedItemCount, $pageSize);
+        if ($numberedPage > $numberedPageCount) fail(404, '页面不存在');
+        $cursor = \LiteBBS\Application\NumericPageCursor::feed($numberedPage, $pageSize, null, $numberedItemCount);
+        if ($cursor === '') fail(404, '页面不存在');
+    } else {
+        $cursor = '';
+    }
     try {
         $cursorData = $cursor === '' ? null : \LiteBBS\Application\FeedCursor::decode($cursor);
     } catch (InvalidArgumentException) {
@@ -350,7 +388,7 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
             theme_asset_signature($theme),
             (string)$versions['page-shell'], (string)$versions['settings'], (string)$versions['permalink'],
         ]));
-        $pageCacheKey='home-page:v13:'.$pageSize.':'.hash('sha256',$cursor."\0".request_raw_path()).':'.$shellVersion.':'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['home-feed'].':'.(int)$versions['extension-read-pages'].':'.(int)$versions['plugins'].':'.(int)$versions['theme-settings:'.$theme];
+        $pageCacheKey='home-page:v13:'.$pageSize.':'.hash('sha256',public_host_scope()."\0".$cursor."\0".request_raw_path()).':'.$shellVersion.':'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['home-feed'].':'.(int)$versions['extension-read-pages'].':'.(int)$versions['plugins'].':'.(int)$versions['theme-settings:'.$theme];
     }
     if (!$cachePage) {
         $bypassReason = !$anonymous || $hasSessionCookie
@@ -359,29 +397,38 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
         header('Cache-Control: private, no-store');
         header('X-LiteBBS-Page-Cache: BYPASS; reason='.$bypassReason);
     }
-    if ($cachePage && ($cachedPage = page_cache_read($pageCacheKey, 120, true)) !== null) {
+    $pageStale = page_cache_stale_seconds();
+    if ($cachePage && ($cachedPage = page_cache_read($pageCacheKey, 120, true, $pageStale)) !== null) {
         $html = (string)($cachedPage[0] ?? '');
-        return page_cache_respond($html, $versions, 'HIT', is_string($cachedPage[1] ?? null) ? $cachedPage[1] : null)
+        return page_cache_respond($html, $versions, page_cache_was_stale($pageCacheKey) ? 'HIT-STALE' : 'HIT', is_string($cachedPage[1] ?? null) ? $cachedPage[1] : null)
             ? new \LiteBBS\Framework\Response($html)
             : new \LiteBBS\Framework\Response('', 304);
     }
     $key='home:v8:'.$pageSize.':'.hash('sha256',$cursor).':'.(int)$versions['home-feed'].':'.(int)$versions['categories'].':'.(int)$versions['extension-read-pages'];
     $readContext = new ReadSelection('home', $pageSize + 1, null, $cursorData, isset($viewer['id']) ? (int)$viewer['id'] : null);
-    $selection = $numberedPage > 1 ? null : extension_select_ids($readContext);
+    $selection = $page > 1 ? null : extension_select_ids($readContext);
     $loadRows = static fn(): array => read_feed_rows($cursorData, $pageSize, null, $selection, $viewer);
     $categoryPolicies = extension_candidate_plugins('policies', 'category.view');
-    $rows = $cursorData === null && $selection === null && $categoryPolicies === [] ? cached($key, 120, $loadRows) : $loadRows();
+    // Rebuilding the page cache already single-flights this exact page; the
+    // inner feed cache would only add a second lock + publish for a value the
+    // outer page entry supersedes. Signed-in readers still use it.
+    $rows = $cursorData === null && $selection === null && $categoryPolicies === [] && !$cachePage ? cached($key, 120, $loadRows) : $loadRows();
     $hasMore = count($rows) > $pageSize;
     if ($hasMore) array_pop($rows);
-    $hasMore = $hasMore && $numberedPage < \LiteBBS\Application\NumericPageCursor::MAX_COMPATIBILITY_PAGE;
+    $boundaryTopic = $rows ? end($rows) : null;
+    if ($hasMore && $legacyNumbered && $selection === null && is_array($boundaryTopic)) {
+        \LiteBBS\Application\NumericPageCursor::rememberNext(null, $page, $pageSize, $boundaryTopic);
+    }
     $rows = extension_transform_rows($readContext, $rows);
-    $nextUrl = $hasMore ? home_page_url($numberedPage + 1) : '';
-    $homeView = ['topics'=>$rows,'viewer'=>$viewer,'next_page'=>$hasMore ? $numberedPage + 1 : null];
+    $nextUrl = $hasMore && is_array($boundaryTopic)
+        ? '/forum-'.($page + 1)
+        : '';
+    $homeView = ['topics'=>$rows,'viewer'=>$viewer,'next_page'=>$hasMore ? $page + 1 : null];
     extension_preload('home.feed.items', $homeView);
     $topicCount = extension_has_slot_plugins('home.feed.before', 'home.feed.after') ? cached_topic_count('all') : null;
     if ($topicCount !== null) $homeView['topic_count'] = $topicCount;
-    $pagination = ['context'=>'home','page_size'=>$pageSize,'first_url'=>'/','current_page'=>$numberedPage,'has_more'=>$hasMore,'next_url'=>$nextUrl];
-    $pagination += \LiteBBS\Application\Pagination::forView($numberedPage, $selection === null ? cached_topic_count('pagination', null, $pageSize * \LiteBBS\Application\NumericPageCursor::MAX_COMPATIBILITY_PAGE) : null, $pageSize, '/', '/forum');
+    $pagination = ['context'=>'home','page_size'=>$pageSize,'first_url'=>'/','current_page'=>$page,'has_more'=>$hasMore,'next_url'=>$nextUrl];
+    $pagination += \LiteBBS\Application\Pagination::forView($page, $selection === null ? feed_pagination_count($page, $hasMore, $pageSize) : null, $pageSize, '/', '/forum');
     $paginationHtml = theme_render_standard('pagination',['pagination'=>$pagination],static fn(array $view): string => template_pagination_fallback($view['pagination']));
     $body = theme_render_page('home', ['topics'=>$rows, 'viewer'=>$viewer, 'pagination'=>ThemeTrustedHtml::fromCore($paginationHtml)], static function (array $view) use ($homeView): string {
         $viewer = $view['viewer'];
@@ -391,11 +438,11 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
         return $body.'</section>'.extension_slot('home.feed.after',$homeView).$view['pagination'];
     });
     ob_start();
-    page($numberedPage === 1 ? '首页' : '更多讨论', $body, '最新社区讨论', true);
+    page($page === 1 ? '首页' : '更多讨论 · 第 '.$page.' 页', $body, '最新社区讨论', true);
     $html=(string)ob_get_clean();
     if ($cachePage) {
         $etag = page_cache_etag($html);
-        page_cache_write($pageCacheKey, [$html, $etag], 120);
+        page_cache_write($pageCacheKey, [$html, $etag], 120, $pageStale);
         if (!page_cache_respond($html, $versions, 'MISS', $etag)) return new \LiteBBS\Framework\Response('', 304);
     }
     return new \LiteBBS\Framework\Response($html);
@@ -407,6 +454,7 @@ if (($publicPlugin = extension_public_route_plugin($path)) !== null) extension_r
 theme_extension_register_routes($kernel->router);
 $frameworkResponse = $kernel->handle($request, static fn(): \LiteBBS\Framework\Response => litebbs_not_found_response());
 if ($frameworkResponse instanceof \LiteBBS\Framework\Response) {
+    litebbs_negative_404_store($uriPath, $assetMethod, $frameworkResponse->status, $frameworkResponse->body, ($frameworkResponse->headers()['X-LiteBBS-Error'] ?? '') === '404');
     $frameworkResponse->send(); exit;
 }
 exit;

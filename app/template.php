@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__.'/version.php';
+
 /**
  * Versioned, single-file template discovery and rendering runtime.
  */
@@ -245,20 +247,41 @@ function theme_manifest_assets(array $manifest): array
 }
 
 /**
+ * Builds the request context handed to every extension slot. Plugins cannot
+ * read $_SERVER/$_GET directly (extension preflight forbids it), so the method,
+ * query string and a derived first-page flag travel with the view instead.
+ * Templates calling extension_slot() themselves may omit the request keys;
+ * renderers must then fall back to structural checks (see bundled plugins).
+ */
+function theme_slot_context(array $variables): array
+{
+    $user = is_array($variables['user'] ?? null) ? $variables['user'] : null;
+    $path = (string)($variables['requestPath'] ?? '/');
+    $query = is_array($variables['requestQuery'] ?? null) ? $variables['requestQuery'] : [];
+    return [
+        'title'=>(string)($variables['title'] ?? ''),
+        'user'=>$user,
+        'path'=>$path,
+        'is_admin'=>(($user['role'] ?? '') === 'admin'),
+        'method'=>strtoupper((string)($variables['requestMethod'] ?? 'GET')),
+        'query'=>$query,
+        'home_first_page'=>$path === '/' && $query === [],
+    ];
+}
+
+/**
  * Supplies the same stable extension points to package layouts and the core
  * fallback layout. Themes render these values instead of calling plugin APIs.
  */
 function theme_layout_slots(array $variables): array
 {
-    $user = is_array($variables['user'] ?? null) ? $variables['user'] : null;
-    $path = (string)($variables['requestPath'] ?? '/');
     $empty = ['head'=>'', 'navigation'=>'', 'header_after'=>'', 'content_before'=>'', 'content_after'=>'', 'main_before'=>'', 'main_after'=>'', 'sidebar'=>'', 'footer'=>'', 'footer_before'=>'', 'body_end'=>''];
     // Without an enabled plugin no slot can produce output; skip the runtime
     // lookup for every global slot on the common, plugin-less deployment.
     if (!function_exists('extension_slot') || (function_exists('extension_runtime_plugins') && extension_runtime_plugins() === [])) return $empty;
     // Cross-plugin layouts receive the same page context for every slot, so a
     // renderer never has to re-parse the request to learn the current page.
-    $context = ['title'=>(string)($variables['title'] ?? ''), 'user'=>$user, 'path'=>$path, 'is_admin'=>(($user['role'] ?? '') === 'admin')];
+    $context = theme_slot_context($variables);
     // page.main.* are framework slots; fold them into the content slots every
     // bundled layout already prints, so no layout file has to know their names.
     $mainBefore = extension_slot('page.main.before', $context);
@@ -290,7 +313,7 @@ function theme_render_page(string $view, array $variables, callable $fallback): 
 /** Resolves one package identity, without substituting a fallback package. */
 function theme_runtime_package(string $name, ?string $root = null): ?array
 {
-    $root ??= dirname(__DIR__).'/templates';
+    $root ??= LITEBBS_ROOT.'/templates';
     if (!preg_match('/^[a-z][a-z0-9_-]{1,31}$/D', $name)) return null;
     static $packages = [];
     $key = $root.'/'.$name;
@@ -500,9 +523,12 @@ function theme_verified_php_file(array $package, string $relative): ?string
     // change updates mtime/ctime/size and forces a re-hash, and the 5s window
     // matches the validated-package cache's own live-edit visibility.
     static $verified = [];
-    if (($verified[$file] ?? null) === $expected) return $file;
     $stat = @stat($file);
-    $cacheKey = is_array($stat)
+    // A file touched within the cache window may have same-second, same-size
+    // content replacement that stat cannot distinguish; hash it again.
+    $recent = !is_array($stat) || (time() - (int)$stat['mtime']) < 5;
+    if (!$recent && ($verified[$file] ?? null) === $expected) return $file;
+    $cacheKey = is_array($stat) && !$recent
         ? 'theme-verified:v1:'.hash('sha256', $relative."\0".$expected."\0".(int)$stat['mtime']."\0".(int)$stat['ctime']."\0".(int)$stat['size'])
         : null;
     if ($cacheKey !== null && read_cache($cacheKey, 5) !== null) return $verified[$file] = $file;
@@ -533,7 +559,7 @@ function theme_include_view(string $file, array $variables): string
 
 function theme_core_view(string $fallback): string
 {
-    $root = str_replace('\\', '/', dirname(__DIR__)).'/';
+    $root = str_replace('\\', '/', LITEBBS_ROOT).'/';
     $path = str_replace('\\', '/', $fallback);
     $relative = substr($path, strlen($root));
     if (str_starts_with($path, $root) && !preg_match('~^templates(?:/|$)~i', $relative)) {
@@ -582,7 +608,7 @@ function core_page_assets(string $surface): string
 {
     $asset = ThemeApiCapabilities::CORE_ASSETS[$surface] ?? null;
     if ($asset === null) return '';
-    $file = dirname(__DIR__).'/assets/js/'.$asset;
+    $file = LITEBBS_ROOT.'/assets/js/'.$asset;
     return is_file($file) ? '<script src="/assets/js/'.rawurlencode($asset).'?v='.asset_version($file).'" defer></script>' : '';
 }
 

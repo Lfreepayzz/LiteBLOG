@@ -9,7 +9,7 @@ use Throwable;
 
 if (PHP_SAPI !== 'cli') { http_response_code(403); exit; }
 
-$root = (string)realpath(dirname(__DIR__));
+$root = (string)realpath(__DIR__."/..");
 $options = getopt('', ['help', 'label:', 'base-url:', 'requests:', 'concurrency:', 'reply-rounds:',
     'toggle-rounds:', 'timeout-ms:', 'worker-seconds:', 'snapshot-note:', 'preflight', 'cleanup:',
     'worker:', 'worker-id:', 'compact']);

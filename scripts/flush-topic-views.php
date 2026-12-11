@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 if (PHP_SAPI !== 'cli') { http_response_code(403); exit("CLI only\n"); }
-require dirname(__DIR__).'/app/kernel.php';
+require (string)realpath(__DIR__."/..").'/app/kernel.php';
 if (!is_file(config_file())) {
     fwrite(STDERR, "Database configuration is missing.\n");
     exit(1);
@@ -134,7 +134,7 @@ try {
 }
 
 try {
-    $cache = dirname(__DIR__).'/cache';
+    $cache = (string)realpath(__DIR__."/..").'/cache';
     $current = $cache.'/topic-views';
     if (!is_dir($current) && !@mkdir($current, 0700, true) && !is_dir($current)) throw new RuntimeException('Topic view cache is unavailable.');
     $localFlushLock = @fopen($cache.'/topic-views-flush.lock', 'c');

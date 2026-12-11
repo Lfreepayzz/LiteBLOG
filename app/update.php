@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__.'/version.php';
+
 /** Administrative core update endpoint and verified GitHub release client. */
 
 function program_feedback_url(): string {
@@ -71,7 +73,7 @@ function handle_admin_program_update(\LiteBBS\Framework\Request $request): void
     admin_page('程序更新', $body);
 }
 
-function program_update_root(): string { return dirname(__DIR__); }
+function program_update_root(): string { return LITEBBS_ROOT; }
 function program_update_repository(): string { return 'Lfreepayzz/LiteBBS'; }
 function program_update_lock() {
     $file = config_directory().'/program-update.lock';

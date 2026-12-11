@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__.'/version.php';
+
 /**
  * Versioned, single-file trusted plugin runtime.
  * This is the only supported plugin entry point for web, admin, install, and CLI.
@@ -174,6 +176,39 @@ function extension_validate_theme_pagination(array $manifest): void {
     }
 }
 
+function extension_runtime_file_map(string $root, ?array $write = null): array {
+    // Without APCu every request would repeat the realpath/is_link walk for each
+    // theme view, asset and plugin entry. Keep one resolution map per root on
+    // disk so a request costs a single cache read instead of N walks. The map
+    // holds only previously validated absolute paths and expires like the APCu
+    // layer, so replacements and fresh installs are picked up within 5 s.
+    static $maps = [];
+    static $flushRegistered = false;
+    if ($write !== null) {
+        $maps[$root] = $write;
+        if (!$flushRegistered && function_exists('write_cache')) {
+            // New resolutions are buffered and persisted once per request;
+            // writing per file would turn the cache back into O(n) disk IO.
+            $flushRegistered = true;
+            register_shutdown_function(static function () use (&$maps): void {
+                foreach ($maps as $mapRoot => $map) {
+                    if ($map !== []) write_cache('runtime-file-map:v1:'.hash('sha256', (string)$mapRoot), $map, 5);
+                }
+            });
+        }
+        return $write;
+    }
+    if (isset($maps[$root])) return $maps[$root];
+    $map = [];
+    if (function_exists('read_cache')) {
+        $stored = read_cache('runtime-file-map:v1:'.hash('sha256', $root), 5);
+        if (is_array($stored)) {
+            foreach ($stored as $key => $value) if (is_string($key) && is_string($value)) $map[$key] = $value;
+        }
+    }
+    return $maps[$root] = $map;
+}
+
 function extension_secure_runtime_file(string $root, string $relative): ?string {
     if ($relative === '' || str_contains($relative, "\0") || str_contains($relative, "\n") || str_contains($relative, "\r")) return null;
     $relative = str_replace('\\', '/', $relative);
@@ -185,6 +220,15 @@ function extension_secure_runtime_file(string $root, string $relative): ?string 
     static $resolvedFiles = [];
     $memoKey = $root."\0".$relative;
     if (isset($resolvedFiles[$memoKey])) return $resolvedFiles[$memoKey];
+    // Walk costs ~0.2 ms on Windows and repeats for every theme view, asset and
+    // manifest on every request. Positive results are reusable for the same 5 s
+    // window as the theme/plugin caches; a replaced file keeps the same resolved
+    // path, while fresh installs use new keys and are never masked.
+    $cacheKey = 'runtime-file:v1:'.$memoKey;
+    $cachedFile = null;
+    if (\LiteBBS\Framework\RuntimeCache::get($cacheKey, $cachedFile) && is_string($cachedFile)) return $resolvedFiles[$memoKey] = $cachedFile;
+    $fileMap = extension_runtime_file_map($root);
+    if (isset($fileMap[$relative])) return $resolvedFiles[$memoKey] = $fileMap[$relative];
     $rootReal = realpath($root);
     if ($rootReal === false || !is_dir($rootReal) || str_starts_with($relative, '/') || preg_match('~(?:^|/)\.\.(?:/|$)~', $relative)) return null;
     $parts = preg_split('~/+~', $relative, -1, PREG_SPLIT_NO_EMPTY);
@@ -202,6 +246,9 @@ function extension_secure_runtime_file(string $root, string $relative): ?string 
     } elseif (!str_starts_with($resolved, $prefix)) {
         return null;
     }
+    \LiteBBS\Framework\RuntimeCache::put($cacheKey, $resolved, 5);
+    $fileMap[$relative] = $resolved;
+    extension_runtime_file_map($root, $fileMap);
     return $resolvedFiles[$memoKey] = $resolved;
 }
 
@@ -2222,7 +2269,7 @@ function extension_plugin_manifest(string $id): ?array
         $cache[$id] = ['generation'=>$generation, 'signature'=>'runtime', 'manifest'=>$runtimeManifest];
         return $runtimeManifest;
     }
-    $directory = dirname(__DIR__).'/plugins/'.$id;
+    $directory = LITEBBS_ROOT.'/plugins/'.$id;
     $file = is_link($directory) ? null : extension_secure_runtime_file($directory, 'plugin.json');
     if ($file === null) return null;
     $signature = (string)@filemtime($file).':'.(string)@filectime($file).':'.(string)@filesize($file);
@@ -2421,7 +2468,7 @@ function extension_plugin_asset_response(string $plugin, string $asset): \LiteBB
     }
     if ($type === null) return new \LiteBBS\Framework\Response('Not Found', 404);
 
-    $file = extension_secure_runtime_file(dirname(__DIR__).'/plugins/'.$plugin, $asset);
+    $file = extension_secure_runtime_file(LITEBBS_ROOT.'/plugins/'.$plugin, $asset);
     if ($file === null) return new \LiteBBS\Framework\Response('Not Found', 404);
     return extension_asset_http_response($type, asset_version($file), static fn() => file_get_contents($file));
 }
@@ -2507,7 +2554,7 @@ function extension_runtime_load(?string $onlyPlugin = null, ?string $hookKind = 
     $runtimePlugins = extension_runtime_plugins();
     $enabled = $hookKind === null ? $runtimePlugins : extension_candidate_plugins($hookKind, $hook);
     
-    $root = dirname(__DIR__).'/plugins/';
+    $root = LITEBBS_ROOT.'/plugins/';
     $registryChanged = false;
     foreach ($enabled as $record) {
         $id = (string)($record['name'] ?? '');
@@ -3060,7 +3107,7 @@ function extension_asset_handles(?string $requestPath, ?string $onlyPlugin = nul
                 continue;
             }
         }
-        $file = extension_secure_runtime_file(dirname(__DIR__).'/plugins/'.$asset['plugin'], $asset['path']);
+        $file = extension_secure_runtime_file(LITEBBS_ROOT.'/plugins/'.$asset['plugin'], $asset['path']);
         if ($file === null) continue;
         $url = '/plugin-assets/'.rawurlencode($asset['plugin']).'/'.implode('/', array_map('rawurlencode', explode('/', $asset['path']))).'?v='.asset_version($file);
         $handles[] = ['type'=>$asset['type'], 'url'=>$url];
@@ -3086,7 +3133,7 @@ final class ExtensionAssetBundle
         $assets = array_filter(extension_declared_assets(), static fn(array $asset): bool => $asset['common'] && $asset['type'] === $type);
         usort($assets, static fn(array $a, array $b): int => strcmp($a['plugin'], $b['plugin']));
         foreach ($assets as $asset) {
-            $file = extension_secure_runtime_file(dirname(__DIR__).'/plugins/'.$asset['plugin'], $asset['path']);
+            $file = extension_secure_runtime_file(LITEBBS_ROOT.'/plugins/'.$asset['plugin'], $asset['path']);
             if ($file === null) continue;
             $size = filesize($file);
             if ($size === false || $bytes + $size > self::MAX_BYTES) continue;
@@ -3426,7 +3473,7 @@ function extension_plugin_lifecycle(string $id, string $action, bool $preserveDa
 
 function extension_apply_plugin_lifecycle(string $id, string $action, bool $preserveData, bool $approvedByAdmin): void
 {
-    $directory = dirname(__DIR__).'/plugins/'.$id;
+    $directory = LITEBBS_ROOT.'/plugins/'.$id;
     $manifest = extension_plugin_manifest($id);
     if (in_array($action, ['install','upgrade','enable'], true)) {
         if (!is_array($manifest)) throw new RuntimeException('Plugin manifest is unavailable.');
@@ -3493,7 +3540,7 @@ function extension_plugin_tables_for_purge(string $id, ?string $installedVersion
 
     $otherPrefixes = [];
     $known = array_keys(extension_installed_plugin_versions());
-    foreach (new DirectoryIterator(dirname(__DIR__).'/plugins') as $directory) {
+    foreach (new DirectoryIterator(LITEBBS_ROOT.'/plugins') as $directory) {
         if ($directory->isDir() && !$directory->isDot()) $known[] = $directory->getFilename();
     }
     foreach ($known as $other) {
@@ -3516,7 +3563,7 @@ function extension_plugin_tables_for_purge(string $id, ?string $installedVersion
 function extension_remove_plugin_storage(string $id): void
 {
     if (!preg_match('/^[a-z][a-z0-9_-]{1,31}$/', $id)) throw new InvalidArgumentException('Invalid plugin ID.');
-    $directory = dirname(__DIR__).'/uploads/plugin/'.$id;
+    $directory = LITEBBS_ROOT.'/uploads/plugin/'.$id;
     if (is_dir($directory) || is_link($directory)) remove_tree($directory);
     if (file_exists($directory) || is_link($directory)) throw new RuntimeException('Plugin storage could not be fully removed.');
 }
@@ -3582,7 +3629,7 @@ function extension_purge_plugin(string $id, bool $deleteDirectory = true, bool $
         if ($tables) h('DROP TABLE '.implode(', ', array_map(static fn(string $table): string => '`'.$table.'`', $tables)));
         extension_remove_plugin_storage($id);
         if ($deleteDirectory) {
-            $directory = dirname(__DIR__).'/plugins/'.$id;
+            $directory = LITEBBS_ROOT.'/plugins/'.$id;
             remove_tree($directory);
             if (file_exists($directory) || is_link($directory)) throw new RuntimeException('Plugin directory could not be fully removed.');
         }
@@ -3806,7 +3853,7 @@ final class PluginUploads
     public function __construct(private string $id) {}
     public function store(array $file,array $allowedMime,int $maxBytes=5242880): array
     {
-        if(($file['error']??UPLOAD_ERR_NO_FILE)!==UPLOAD_ERR_OK||!is_uploaded_file((string)($file['tmp_name']??'')))throw new RuntimeException('Upload is invalid.');$size=(int)($file['size']??0);if($size<1||$size>$maxBytes)throw new RuntimeException('Upload size is invalid.');$mime=(new finfo(FILEINFO_MIME_TYPE))->file((string)$file['tmp_name']);if(!is_string($mime)||!in_array($mime,$allowedMime,true))throw new RuntimeException('Upload type is not allowed.');$extensions=['image/jpeg'=>'jpg','image/png'=>'png','image/gif'=>'gif','image/webp'=>'webp','application/pdf'=>'pdf','text/plain'=>'txt','application/zip'=>'zip'];if(!isset($extensions[$mime]))throw new RuntimeException('Upload type has no safe storage mapping.');$name=bin2hex(random_bytes(20)).'.'.$extensions[$mime];$relative='plugin/'.$this->id.'/'.$name;$directory=dirname(__DIR__).'/uploads/plugin/'.$this->id;if(!is_dir($directory)&&!mkdir($directory,0700,true))throw new RuntimeException('Upload directory is unavailable.');if(!move_uploaded_file((string)$file['tmp_name'],$directory.'/'.$name))throw new RuntimeException('Upload could not be stored.');return ['path'=>$relative,'name'=>basename((string)$file['name']),'mime'=>$mime,'size'=>$size];
+        if(($file['error']??UPLOAD_ERR_NO_FILE)!==UPLOAD_ERR_OK||!is_uploaded_file((string)($file['tmp_name']??'')))throw new RuntimeException('Upload is invalid.');$size=(int)($file['size']??0);if($size<1||$size>$maxBytes)throw new RuntimeException('Upload size is invalid.');$mime=(new finfo(FILEINFO_MIME_TYPE))->file((string)$file['tmp_name']);if(!is_string($mime)||!in_array($mime,$allowedMime,true))throw new RuntimeException('Upload type is not allowed.');$extensions=['image/jpeg'=>'jpg','image/png'=>'png','image/gif'=>'gif','image/webp'=>'webp','application/pdf'=>'pdf','text/plain'=>'txt','application/zip'=>'zip'];if(!isset($extensions[$mime]))throw new RuntimeException('Upload type has no safe storage mapping.');$name=bin2hex(random_bytes(20)).'.'.$extensions[$mime];$relative='plugin/'.$this->id.'/'.$name;$directory=LITEBBS_ROOT.'/uploads/plugin/'.$this->id;if(!is_dir($directory)&&!mkdir($directory,0700,true))throw new RuntimeException('Upload directory is unavailable.');if(!move_uploaded_file((string)$file['tmp_name'],$directory.'/'.$name))throw new RuntimeException('Upload could not be stored.');return ['path'=>$relative,'name'=>basename((string)$file['name']),'mime'=>$mime,'size'=>$size];
     }
 }
 

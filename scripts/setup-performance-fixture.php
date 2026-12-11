@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 if (PHP_SAPI !== 'cli') { http_response_code(403); exit; }
 
-$root = realpath(dirname(__DIR__));
+$root = realpath(__DIR__."/..");
 if ($root === false) throw new RuntimeException('Project root is unavailable.');
 $options = getopt('', ['topics:', 'refresh-only']);
 $topicCount = filter_var($options['topics'] ?? 10000, FILTER_VALIDATE_INT);

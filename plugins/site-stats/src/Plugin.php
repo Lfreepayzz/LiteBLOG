@@ -12,16 +12,19 @@ final class SiteStatsPlugin implements LiteBBSPlugin
 
 function site_stats_render_sidebar(): string
 {
-    // 回复写入会持续推进 site-stats 代际；若把该代际纳入缓存键，每次回复后
-    // 的首个页面都会重跑一次全表聚合（COUNT topics JOIN categories + SUM
-    // reply_count + COUNT users）。统计侧栏不要求实时，改由 60 秒 TTL 收敛，
-    // 仅主题新增/用户注册/分区变化时立即失效，避免写多读少的放大效应。
-    $versions = cache_versions(['categories', 'topics', 'users']);
-    $data = cached('plugin:site-stats:sidebar:v4:'.implode(':', $versions), 60, static function (): array {
+    // Reply writes change reply_count but must not force the aggregate on every
+    // homepage rebuild. The key follows only rare generations (topic creation,
+    // registration, category changes); the 60s TTL converges reply totals, so a
+    // write-heavy feed recomputes at most once per minute instead of once per
+    // reply. The aggregate scans every visible topic (tens of ms on 100k rows),
+    // so expired values are served stale for up to an hour while one request
+    // rebuilds them through the single-flight lock.
+    $versions = cache_versions(['categories', 'site-stats', 'users']);
+    $data = cached('plugin:site-stats:sidebar:v5:'.implode(':', $versions), 60, static function (): array {
         $stats = h('SELECT COUNT(*) AS topics, COALESCE(SUM(t.reply_count),0) AS replies, (SELECT COUNT(*) FROM users WHERE status="active") AS users FROM topics t JOIN categories c ON c.id=t.category_id WHERE t.status="normal" AND c.is_visible=1')->fetch() ?: ['topics'=>0, 'replies'=>0, 'users'=>0];
         $users = h('SELECT username FROM users WHERE status="active" ORDER BY created_at DESC,id DESC LIMIT 10')->fetchAll();
         return ['stats'=>$stats, 'users'=>$users];
-    });
+    }, 3600);
     $stats = is_array($data['stats'] ?? null) ? $data['stats'] : ['topics'=>0, 'replies'=>0, 'users'=>0];
     $users = is_array($data['users'] ?? null) ? $data['users'] : [];
     $html = '<aside class="site-stats-sidebar"><div class="site-stats-heading"><h2>站点统计</h2></div><dl class="site-stats-summary">';

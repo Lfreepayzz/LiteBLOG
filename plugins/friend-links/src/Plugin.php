@@ -27,14 +27,12 @@ final class FriendLinksPlugin implements LiteBBSPlugin
 
 function friend_links_is_homepage(array $view): bool
 {
-    // Only the first page of the feed renders the widget. Layout context can be
-    // stale on error pages and non-GET renders that still sit on path '/', so
-    // also require a clean GET/HEAD request without a query string (the home
-    // route rejects queries outright, so error pages land without the widget).
-    $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
-    if ($method !== 'GET' && $method !== 'HEAD') return false;
-    if (($_GET ?? []) !== []) return false;
-    return (string)($view['path'] ?? '') === '/';
+    // Only the first page of the feed renders the widget. The framework hands
+    // plugins a request context (method, query, first-page flag); plugins may
+    // not read superglobals directly. Older layouts that call the slot with a
+    // bare path fall back to the structural check.
+    if (array_key_exists('home_first_page', $view)) return (bool)$view['home_first_page'];
+    return (string)($view['path'] ?? '') === '/' && (string)($view['method'] ?? 'GET') !== 'POST';
 }
 
 function friend_links_render_sidebar(): string

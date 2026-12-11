@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__.'/version.php';
+
 /** Administrative extension-share package and permanent draft service. */
 final class ExtensionShareService
 {
@@ -21,11 +23,11 @@ final class ExtensionShareService
         if (!in_array($kind, ['plugin', 'theme'], true) || !preg_match('/^[a-z][a-z0-9_-]{1,31}$/D', $name)) fail(400, '扩展信息无效');
         if (!class_exists('ZipArchive')) fail(503, '服务器未启用 ZIP 打包支持');
         $forumOrigin = self::forumOrigin();
-        $directory = dirname(__DIR__).'/'.($kind === 'plugin' ? 'plugins' : 'templates').'/'.$name;
+        $directory = LITEBBS_ROOT.'/'.($kind === 'plugin' ? 'plugins' : 'templates').'/'.$name;
         extension_validate_directory($directory, $kind, $name);
         $manifest = $kind === 'plugin' ? extension_plugin_manifest($name) : theme_runtime_package($name)['manifest'] ?? null;
         if (!is_array($manifest)) fail(404, '扩展清单不可用');
-        $storage = dirname(__DIR__).'/share-packages';
+        $storage = LITEBBS_ROOT.'/share-packages';
         if (!is_dir($storage) && !mkdir($storage, 0700, true) && !is_dir($storage)) fail(500, '分享包目录不可写');
         if (!is_writable($storage)) fail(500, '分享包目录不可写');
         $token = bin2hex(random_bytes(24));
@@ -61,7 +63,7 @@ final class ExtensionShareService
     public static function draftResponse(string $token): \LiteBBS\Framework\Response
     {
         if (!preg_match(self::TOKEN_PATTERN, $token) || !same_request_origin((string)($_SERVER['HTTP_ORIGIN'] ?? ''), self::forumOrigin())) fail(403, '无权读取分享草稿');
-        $file = dirname(__DIR__).'/cache/share-drafts/'.$token.'.json';
+        $file = LITEBBS_ROOT.'/cache/share-drafts/'.$token.'.json';
         if (!is_file($file)) fail(404, '分享草稿不存在');
         $payload = file_get_contents($file);
         if (!is_string($payload)) fail(404, '分享草稿不存在');
@@ -71,14 +73,14 @@ final class ExtensionShareService
     public static function downloadResponse(string $token): \LiteBBS\Framework\Response
     {
         if (!preg_match(self::TOKEN_PATTERN, $token)) fail(404, '分享包不存在');
-        $file = dirname(__DIR__).'/share-packages/'.$token.'.zip';
+        $file = LITEBBS_ROOT.'/share-packages/'.$token.'.zip';
         if (!is_file($file)) fail(404, '分享包不存在');
         return (new \LiteBBS\Framework\Response())->header('Content-Type', 'application/zip')->header('Content-Disposition', 'attachment; filename="extension-'.$token.'.zip"')->header('Content-Length', (string)filesize($file))->header('Cache-Control', 'public, max-age=86400')->header('X-Content-Type-Options', 'nosniff')->stream(static function () use ($file): void { readfile($file); });
     }
 
     private static function storeDraft(string $title, string $body): string
     {
-        $directory = dirname(__DIR__).'/cache/share-drafts';
+        $directory = LITEBBS_ROOT.'/cache/share-drafts';
         if (!is_dir($directory) && !mkdir($directory, 0700, true) && !is_dir($directory)) fail(500, '分享草稿目录不可写');
         if (!is_writable($directory)) fail(500, '分享草稿目录不可写');
         $token = bin2hex(random_bytes(24));

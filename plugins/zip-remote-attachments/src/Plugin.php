@@ -97,7 +97,7 @@ function zip_attachment_create(array $event): void
         // Keep the quota check and record insertion under the same user-row
         // lock so concurrent topic submissions cannot exceed the quota.
         zip_attachment_check_user_quota((int)$event['user']['id'], (int)$prepared['size']);
-        $directory = dirname(__DIR__, 3).'/uploads/plugin-zip';
+        $directory = (string)realpath(__DIR__."/../../..").'/uploads/plugin-zip';
         if (!is_dir($directory) && !mkdir($directory, 0750, true) && !is_dir($directory)) fail(500, '插件附件目录不可用');
         $storage = bin2hex(random_bytes(32));
         $storedPath = $directory.'/'.$storage;
@@ -200,7 +200,7 @@ function zip_attachment_delete_removed_files(array $postIds): void
 {
     $postIds = array_values(array_unique(array_filter(array_map('intval', $postIds), static fn(int $id): bool => $id > 0)));
     if (!$postIds) return;
-    $directory = dirname(__DIR__, 3).'/uploads/plugin-zip';
+    $directory = (string)realpath(__DIR__."/../../..").'/uploads/plugin-zip';
     foreach (array_chunk($postIds, 500) as $chunk) {
         $files = h('SELECT id,storage_name FROM plg_zip_remote_attachments_files WHERE status="removed" AND post_id IN ('.implode(',', array_fill(0, count($chunk), '?')).') FOR UPDATE', $chunk)->fetchAll();
         foreach ($files as $file) {
@@ -250,7 +250,7 @@ function zip_attachment_download(int $id): \LiteBBS\Framework\Response
             ob_end_clean();
         }
     }
-    $path = dirname(__DIR__, 3).'/uploads/plugin-zip/'.basename((string)$file['storage_name']);
+    $path = (string)realpath(__DIR__."/../../..").'/uploads/plugin-zip/'.basename((string)$file['storage_name']);
     if (!is_file($path)) fail(404, '附件文件不存在');
     $downloadName=rawurlencode((string)$file['original_name']);
     if (getenv('LITEBBS_X_ACCEL_REDIRECT') === '1') return (new \LiteBBS\Framework\Response(''))->header('Content-Type','application/zip')->header('Cache-Control','private, no-store')->header('Pragma','no-cache')->header('X-Content-Type-Options','nosniff')->header('Content-Disposition',"attachment; filename*=UTF-8''".$downloadName)->header('X-Accel-Redirect','/__litebbs-uploads/plugin-zip/'.rawurlencode(basename((string)$file['storage_name'])));

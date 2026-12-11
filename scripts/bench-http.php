@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 if (PHP_SAPI !== 'cli') { http_response_code(403); exit; }
 if (!extension_loaded('curl')) throw new RuntimeException('ext-curl is required.');
-$root = dirname(__DIR__);
+$root = (string)realpath(__DIR__."/..");
 $output = $root.'/cache/performance-audit/http';
 if (!is_dir($output) && !mkdir($output, 0700, true)) throw new RuntimeException('Cannot create result directory.');
 $port = (int)($argv[1] ?? 18987);

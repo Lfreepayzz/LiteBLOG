@@ -24,28 +24,26 @@ Require-Text 'app/kernel.php' "__DIR__.'/share.php'" 'Kernel must load the exten
 Require-Text 'app/share.php' 'final class ExtensionShareService' 'Extension sharing must use its dedicated service.'
 Require-Text 'app/share.php' "FORUM_ORIGIN = 'https://bolgk.eu.org'" 'Extension sharing must use its trusted forum origin.'
 Require-Text 'assets/js/admin-forum-share.js' 'await response.text()' 'Share creation failures must expose the server-safe diagnostic message.'
-Require-Text 'app/kernel.php' "dirname(__DIR__).'/404.php'" 'Kernel must load the root 404 response module.'
+Require-Text 'app/kernel.php' "__DIR__.'/../404.php'" 'Kernel must load the root 404 response module.'
 Require-Text '404.php' 'litebbs_not_found_response' 'Root 404 response module is missing.'
 Require-Text '404.php' 'LiteBBSNotFound' 'Root 404 message catalog is missing.'
 Require-Text '404.php' 'litebbs_error_response' 'Root error response factory is missing.'
 Require-Text 'app/admin.php' "__DIR__.'/update.php'" 'Admin dispatcher must lazy-load the update runtime.'
-Require-Text 'app/admin.php' "__DIR__.'/scanner.php'" 'Admin dispatcher must lazy-load the security scanner runtime.'
-Require-Text 'app/scanner.php' 'extension_security_scan_all' 'Extension security scanner is missing.'
-Require-Text 'assets/css/admin-scanner.css' '.security-console' 'Security scanner console styles are missing.'
-Require-Text 'assets/js/admin-scanner.js' 'data-security-scan-form' 'Security scanner submission progress is missing.'
-Require-Text 'app/scanner.php' "'extensions'=>['js']" 'JavaScript scanner rules must be limited to JavaScript files.'
-Require-Text 'app/scanner.php' 'www.virustotal.com/api/v3/files/' 'VirusTotal hash lookup is missing.'
-Require-Text 'app/scanner.php' "'malicious'" 'VirusTotal malware verdict handling is missing.'
-Require-Text 'app/admin.php' 'virustotal_api_key' 'VirusTotal API key configuration is missing.'
-Require-Text 'app/scanner.php' "'limit'=>4" 'VirusTotal request rate limit is missing.'
-Require-Text 'app/scanner.php' 'extension_security_virustotal_malicious_threshold' 'VirusTotal multi-engine confirmation threshold is missing.'
-Require-Text 'app/scanner.php' 'mb-api.abuse.ch/api/v1/' 'MalwareBazaar hash lookup is missing.'
-Require-Text 'app/admin.php' 'security_scanner_provider' 'Online scanner provider selection is missing.'
-Require-Text 'app/admin.php' 'malwarebazaar_api_key' 'MalwareBazaar API key configuration is missing.'
+Require-Text 'app/admin.php' "__DIR__.'/scanner.php'" 'Admin dispatcher must lazy-load the acceleration check runtime.'
+Require-Text 'app/scanner.php' 'final class AccelerationInspector' 'Runtime acceleration inspector is missing.'
+Require-Text 'app/scanner.php' 'handle_admin_acceleration_check' 'Acceleration check page handler is missing.'
+Require-Text 'app/scanner.php' 'opcache_get_status' 'OPcache status inspection is missing.'
+Require-Text 'app/scanner.php' 'apcu_cache_info' 'APCu inspection is missing.'
+Require-Text 'app/scanner.php' 'LITEBBS_DB_PERSISTENT' 'Persistent database connection advice is missing.'
+Require-Text 'assets/css/admin-acceleration.css' '.accel-console' 'Acceleration check styles are missing.'
+$scannerSource = [System.IO.File]::ReadAllText((Join-Path $root 'app/scanner.php'))
+if ($scannerSource -match '(?i)virustotal|malwarebazaar|extension_security_') { throw 'Virus scanning code must not remain in the acceleration runtime.' }
+$adminSource = [System.IO.File]::ReadAllText((Join-Path $root 'app/admin.php'))
+if ($adminSource -match '(?i)virustotal|malwarebazaar|security_scanner') { throw 'Virus scanner settings must not remain in the admin dispatcher.' }
+if (Test-Path -LiteralPath (Join-Path $root 'assets/js/admin-scanner.js')) { throw 'Obsolete scanner script must be removed.' }
+if (Test-Path -LiteralPath (Join-Path $root 'assets/css/admin-scanner.css')) { throw 'Obsolete scanner stylesheet must be removed.' }
 Require-Text 'app/admin.php' "`$actionForm(`$name, 'purge'" 'Disabled plugins must expose a permanent deletion action.'
-Require-Text 'app/scanner.php' 'security_scanner_enabled' 'Security scanner must require its site setting.'
-Require-Text 'app/admin.php' 'security_scanner_enabled' 'Site settings must control the security scanner.'
-Require-Text 'app/update.php' 'app/scanner.php' 'Program update manifest must include the security scanner runtime.'
+Require-Text 'app/update.php' 'app/scanner.php' 'Program update manifest must include the acceleration check runtime.'
 Require-Text 'app/core.php' 'final class TransactionManager' 'Core transaction manager is missing.'
 Require-Text 'app/plugin.php' 'interface TopicViewCounter' 'Replaceable topic view counter contract is missing.'
 Require-Text 'app/plugin.php' 'final class SynchronousTopicViewCounter' 'Synchronous topic view persistence is missing.'
@@ -143,9 +141,11 @@ foreach ($sourceFile in Get-ChildItem -LiteralPath $sourceRoots -Recurse -File -
     if ($sourceFile.DirectoryName -eq $PSScriptRoot -and $sourceFile.Name -like 'check-*.php') { continue }
     $source = [System.IO.File]::ReadAllText($sourceFile.FullName)
     if ($sourceFile.FullName -eq (Join-Path $app 'core.php')) {
+        # The compatibility cursor walks from either side of the listing; both
+        # bounded lookups are hard-capped at two rows.
         $source = [regex]::Replace($source, '(?s)final class NumericPageCursor\b.*?(?=\r?\nnamespace )', [System.Text.RegularExpressions.MatchEvaluator] {
             param($match)
-            $match.Value.Replace('LIMIT 2 OFFSET ''.$offset', 'LIMIT 2')
+            $match.Value.Replace('LIMIT 2 OFFSET ''.$offset', 'LIMIT 2').Replace('LIMIT 2 OFFSET ''.$tailStart', 'LIMIT 2')
         })
     }
     foreach ($pattern in $offsetPatterns) {

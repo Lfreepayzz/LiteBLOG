@@ -23,7 +23,7 @@ function business_options(array $specification, ?array $arguments = null): array
     return $options;
 }
 function audit_path(string $relative, bool $directory = false): string {
-    $root = (string)realpath(dirname(__DIR__));
+    $root = (string)realpath(__DIR__."/..");
     if (!preg_match('~^cache/performance-audit(?:/[A-Za-z0-9_.-]+)+$~D', $relative) || in_array('..', explode('/', $relative), true)) throw new RuntimeException('Only owned audit paths are allowed.');
     $path = $root;
     foreach (explode('/', $relative) as $part) {
@@ -125,7 +125,7 @@ function business_cases(array $options = []): array {
     return $cases;
 }
 function business_spawn(array $arguments, array $descriptors) {
-    $root = (string)realpath(dirname(__DIR__));
+    $root = (string)realpath(__DIR__."/..");
     if (strcasecmp((string)realpath((string)getcwd()), $root) !== 0) throw new RuntimeException('Run from the project root.');
     local_input('cache/performance-audit/runtime-web/processes.json');
     $temp = 'cache/performance-audit/runtime-web/temp';
@@ -312,7 +312,7 @@ function business_context(array $options): array {
     if (!in_array($mirror, ['any','on','off'], true)) throw new InvalidArgumentException('Invalid --expect-mirror.');
     $userAgent = (string)($fixture['user_agent'] ?? 'LiteBBS-Performance-Audit/1.0');
     if (preg_match('/[\x00-\x1f\x7f]/', $userAgent)) throw new RuntimeException('Invalid fixture User-Agent.');
-    return ['root'=>(string)realpath(dirname(__DIR__)), 'site'=>$site, 'base'=>$base, 'fixture'=>$fixture, 'registry'=>$registry, 'runtimeenv'=>$runtimeenv,
+    return ['root'=>(string)realpath(__DIR__."/.."), 'site'=>$site, 'base'=>$base, 'fixture'=>$fixture, 'registry'=>$registry, 'runtimeenv'=>$runtimeenv,
         'identities'=>business_process_check(), 'mirror'=>$mirror, 'user_agent'=>$userAgent, 'timeout'=>numeric_option($options, 'timeout-ms', 10000, 100, 120000)];
 }
 function business_hashes(): array {
@@ -321,14 +321,14 @@ function business_hashes(): array {
     foreach (['app','assets','templates','plugins'] as $directory) {
         $iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator(audit_path($prefix.$directory), FilesystemIterator::SKIP_DOTS));
         foreach ($iterator as $entry) {
-            $relative = str_replace('\\', '/', substr($entry->getPathname(), strlen((string)realpath(dirname(__DIR__))) + 1));
+            $relative = str_replace('\\', '/', substr($entry->getPathname(), strlen((string)realpath(__DIR__."/..")) + 1));
             // Source names may contain Unicode; realpath must still stay inside site.
             if ($entry->isLink() || !str_starts_with(strtolower((string)$entry->getRealPath()), strtolower(audit_path('cache/performance-audit/site').DIRECTORY_SEPARATOR))) throw new RuntimeException('Source tree escaped audit site.');
             if ($entry->isFile()) $hashes[$relative] = hash_file('sha256', $entry->getPathname());
         }
     }
     foreach (['site/index.php','site/404.php','site/database/config.php','site/database/schema.sql','runtime-web/processes.json','runtime-web/nginx.conf','runtime-web/php.ini','runtime-web/runtimeenv.json','runtime-db/fixture.json','runtime-db/process.json','runtime-db/my.ini'] as $file) $hashes['cache/performance-audit/'.$file] = hash_file('sha256', local_input('cache/performance-audit/'.$file));
-    foreach (['bench-business.php','monitor-performance.ps1','soak-performance.php'] as $file) if (is_file(dirname(__DIR__).'/scripts/'.$file)) $hashes['scripts/'.$file] = hash_file('sha256', dirname(__DIR__).'/scripts/'.$file);
+    foreach (['bench-business.php','monitor-performance.ps1','soak-performance.php'] as $file) if (is_file((string)realpath(__DIR__."/..").'/scripts/'.$file)) $hashes['scripts/'.$file] = hash_file('sha256', (string)realpath(__DIR__."/..").'/scripts/'.$file);
     ksort($hashes);
     return $hashes;
 }
