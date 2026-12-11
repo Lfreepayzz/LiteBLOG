@@ -3,8 +3,6 @@ LiteBLOG 是一个轻量 PHP + MySQL/ 博客/论坛程序，提供主题讨论�
 
 仓库合并公告，以后统一使用这个仓库  https://github.com/Lfreepayzz/LiteBBS
 
-重大改版：升级以后数据库配置文件夹private修改为database ，database必须包含最新数据库，后台升级数据库
-
 ## 演示
 
 [博客演示地址](https://forum.lxi.be/)
