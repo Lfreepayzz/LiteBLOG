@@ -97,20 +97,6 @@ body.default #post-info .post-title::after {
     linear-gradient(var(--default-main, #425aef), var(--default-main, #425aef)) right bottom / 2px 14px;
   background-repeat: no-repeat;
 }
-body.default #post-firstinfo { margin: 0 0 1.2rem; }
-body.default #post-firstinfo :is(.topic-category, .topic-state) {
-  padding: 0 .55rem;
-  border: 1px solid color-mix(in srgb, var(--default-main, #425aef) 18%, var(--default-card-border, #e3e8f7));
-  border-radius: 5px;
-  background: var(--default-card-bg, #fff);
-  color: var(--default-main, #425aef);
-  font-size: .72rem;
-  font-weight: 700;
-  letter-spacing: .03em;
-  line-height: 22px;
-}
-body.default #post-firstinfo .topic-state { color: var(--default-main, #425aef); }
-body.default #post-firstinfo .topic-category::before { content: "# "; }
 body.default #post-meta {
   display: flex;
   align-items: center;
