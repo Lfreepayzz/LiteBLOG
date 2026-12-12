@@ -4,6 +4,12 @@ declare(strict_types=1);
 const LITEBBS_VERSION = '1.2.6';
 /** Maximum characters accepted for a topic or reply body (markdown source). */
 const LITEBBS_BODY_MAX_CHARS = 50000;
+/**
+ * Login lifetime in seconds (30 days). The browser cookie, the PHP session
+ * store (gc_maxlifetime) and the `sessions` row written by login_user() all
+ * use this window, so closing the browser no longer ends a signed-in session.
+ */
+const LITEBBS_SESSION_LIFETIME = 2592000;
 
 /**
  * Freshness window for extension metadata that only changes on install/update.

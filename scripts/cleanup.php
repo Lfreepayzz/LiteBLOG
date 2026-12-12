@@ -162,7 +162,7 @@ if (strtolower((string)ini_get('session.save_handler')) === 'files') {
     $dir = $segments === [] ? '' : (string)end($segments);
     if ($dir === '') $dir = sys_get_temp_dir();
     if (is_dir($dir) && !is_link($dir)) {
-        $cutoff = time() - max(1440, (int)ini_get('session.gc_maxlifetime'));
+        $cutoff = time() - max(1440, LITEBBS_SESSION_LIFETIME);
         foreach (new DirectoryIterator($dir) as $item) {
             if (!$item->isFile() || $item->isLink() || $item->getMTime() >= $cutoff
                 || !preg_match('/^sess_[A-Za-z0-9,-]{1,256}$/D', $item->getFilename())) continue;
