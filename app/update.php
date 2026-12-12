@@ -107,7 +107,7 @@ function program_update_http(string $url): string {
 }
 function program_update_path_allowed(string $path): bool {
     if ($path === '' || strpos($path, '\\') !== false || preg_match('~(^/|^[A-Za-z]:|(^|/)\.\.?/|(^|/)\.\.?$)~', $path)) return false;
-    if (!preg_match('~^(?:index\.php|install\.php|\.htaccess|PLUGIN\.md|app/(?:admin|core|kernel|plugin|scanner|share|template|update|version)\.php|assets/(?:index\.svg|css/[A-Za-z0-9._-]+\.css|js/[A-Za-z0-9._-]+\.js)|database/schema(?:\.sqlite)?\.sql|scripts/[A-Za-z0-9._-]+\.(?:php|ps1))$~', $path)) return false;
+    if (!preg_match('~^(?:index\.php|install\.php|\.htaccess|PLUGIN\.md|app/(?:admin|core|kernel|mirror|plugin|scanner|share|template|update|version)\.php|assets/(?:index\.svg|css/[A-Za-z0-9._-]+\.css|js/[A-Za-z0-9._-]+\.js)|database/schema(?:\.sqlite)?\.sql|scripts/[A-Za-z0-9._-]+\.(?:php|ps1))$~', $path)) return false;
     return true;
 }
 function program_update_remote(): array {
@@ -150,7 +150,7 @@ function program_update_core_file_paths(): array
 {
     static $paths = [
         'index.php'=>true, 'install.php'=>true, '.htaccess'=>true, 'PLUGIN.md'=>true, 'assets/index.svg'=>true, 'database/schema.sql'=>true, 'database/schema.sqlite.sql'=>true,
-        'app/admin.php'=>true, 'app/core.php'=>true, 'app/kernel.php'=>true, 'app/plugin.php'=>true, 'app/scanner.php'=>true, 'app/share.php'=>true, 'app/template.php'=>true, 'app/update.php'=>true, 'app/version.php'=>true,
+        'app/admin.php'=>true, 'app/core.php'=>true, 'app/kernel.php'=>true, 'app/mirror.php'=>true, 'app/plugin.php'=>true, 'app/scanner.php'=>true, 'app/share.php'=>true, 'app/template.php'=>true, 'app/update.php'=>true, 'app/version.php'=>true,
     ];
     return $paths;
 }

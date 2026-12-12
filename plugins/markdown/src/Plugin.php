@@ -183,6 +183,15 @@ function markdown_plugin_blocks(array $lines, array $references, array $footnote
             continue;
         }
 
+        $tsv = markdown_plugin_tsv_table($lines, $index);
+        if ($tsv !== null) {
+            [$rows, $next] = $tsv;
+            $headers = array_shift($rows);
+            $html .= markdown_plugin_table($headers, array_fill(0, count($headers), ''), $rows, $references, $footnotes, $usedFootnotes);
+            $index = $next;
+            continue;
+        }
+
         $paragraph = [$line];
         $index++;
         while ($index < $count && trim($lines[$index]) !== '') {
@@ -206,6 +215,7 @@ function markdown_plugin_starts_block(array $lines, int $index): bool
     if (preg_match('/^\s{0,3}(?:#{1,6}(?:\s+|$)|>|`{3,}|~{3,}|(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,}))/', $line)) return true;
     if (markdown_plugin_list_marker($line) !== null || preg_match('/^(?: {4}|\t)/', $line)) return true;
     if ($index + 1 < count($lines) && preg_match('/^\s{0,3}(?:=+|-+)\s*$/', $lines[$index + 1])) return true;
+    if (str_contains($line, "\t") && markdown_plugin_tsv_table($lines, $index) !== null) return true;
     return $index + 1 < count($lines) && markdown_plugin_table_alignments($lines[$index + 1]) !== null && str_contains($line, '|');
 }
 
@@ -324,6 +334,43 @@ function markdown_plugin_table_alignments(string $line): ?array
         $alignments[] = !empty($match[1]) && !empty($match[2]) ? 'center' : (!empty($match[2]) ? 'right' : (!empty($match[1]) ? 'left' : ''));
     }
     return $alignments;
+}
+
+/**
+ * Tab-separated blocks pasted from spreadsheets or copied rendered tables.
+ * Requiring two or more rows with an identical column count keeps ordinary
+ * prose that merely contains a tab as a paragraph.
+ *
+ * @return array{0: list<list<string>>, 1: int}|null
+ */
+function markdown_plugin_tsv_table(array $lines, int $index): ?array
+{
+    $first = $lines[$index];
+    if (!str_contains($first, "\t") || preg_match('/^\s/', $first)) return null;
+    if (preg_match('/^\s{0,3}(?:#{1,6}(?:\s|$)|>|`{3,}|~{3,})/', $first)) return null;
+    if (markdown_plugin_list_marker($first) !== null) return null;
+    if (preg_match('/^\s{0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$/', $first)) return null;
+    $count = count($lines);
+    $rows = [];
+    $columns = 0;
+    for ($cursor = $index; $cursor < $count; $cursor++) {
+        $line = $lines[$cursor];
+        if (trim($line) === '' || !str_contains($line, "\t") || preg_match('/^\s/', $line)) break;
+        $cells = explode("\t", $line);
+        if ($columns === 0) $columns = count($cells);
+        if ($columns < 2 || count($cells) !== $columns) return null;
+        $rows[] = array_map('trim', $cells);
+    }
+    if (count($rows) < 2) return null;
+    $trailing = true;
+    foreach ($rows as $row) {
+        if (end($row) !== '') { $trailing = false; break; }
+    }
+    if ($trailing && $columns > 2) {
+        foreach ($rows as &$row) array_pop($row);
+        unset($row);
+    }
+    return [$rows, $index + count($rows)];
 }
 
 function markdown_plugin_table(array $headers, array $alignments, array $rows, array $references, array $footnotes, array &$usedFootnotes): string

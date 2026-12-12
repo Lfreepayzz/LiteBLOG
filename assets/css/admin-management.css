@@ -2,42 +2,58 @@
 .admin-list-toolbar p { margin: 0; }
 .admin-records { width: 100%; border: 1px solid var(--line); border-collapse: collapse; background: var(--card); text-align: start; }
 .admin-records :is(th, td) { padding: 12px 14px; text-align: start; vertical-align: middle; overflow-wrap: anywhere; }
-.admin-records thead th { border-bottom: 1px solid var(--line); font-weight: 600; }
+.admin-records thead th { border-bottom: 1px solid var(--line); background: var(--soft); color: var(--muted); font-size: 12.5px; font-weight: 600; }
 .admin-records tbody th { font-weight: 400; }
-.admin-records tbody tr:nth-child(odd) { background: var(--soft); }
-.admin-records tbody tr + tr { border-top: 1px solid #dcdcde; }
+.admin-records tbody tr + tr { border-top: 1px solid var(--line); }
+.admin-records tbody tr:hover { background: #fafbfd; }
 .admin-topic-list th:first-child { width: 65%; }
-.admin-user-list th:last-child { width: 39%; }
+.admin-table-scroll { overflow-x: auto; }
+.admin-user-list { table-layout: fixed; }
+.admin-user-list th:nth-child(1) { width: 230px; }
+.admin-user-list th:nth-child(2) { width: auto; }
+.admin-user-list th:nth-child(3) { width: 84px; }
+.admin-user-list th:nth-child(4) { width: 220px; }
+.admin-user-list th:last-child { width: 128px; }
+.admin-flash { margin: 0 0 14px; padding: 10px 14px; border: 1px solid #d9e1fb; border-radius: 10px; background: var(--accent-soft); color: var(--fg); font-size: 13px; }
+.admin-user-email { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.admin-user-actions { display: flex; align-items: center; flex-wrap: nowrap; gap: 6px; }
+.admin-user-actions form { margin: 0; }
+.admin-content .admin-user-actions .admin-secondary, .admin-content .admin-user-actions button { min-height: 28px; padding: 3px 10px; border-radius: 7px; text-decoration: none; }
+.admin-content .admin-user-actions .admin-secondary { display: inline-flex; align-items: center; border: 1px solid var(--line); background: var(--card); color: var(--link); font-size: 12px; }
+.admin-content .admin-user-actions .admin-secondary:hover { border-color: #a3b5ea; color: var(--link); }
+.admin-content .admin-user-actions button.is-danger { border-color: #e3b6b6; background: var(--card); color: var(--danger); }
+.admin-content .admin-user-actions button.is-danger:hover { border-color: var(--danger); color: var(--danger); }
 .admin-record-title { color: var(--link); font-weight: 650; }
 .admin-record-title:hover { text-decoration: underline; }
 .admin-record-meta, .admin-record-empty { color: var(--muted); font-size: 13px; }
 .admin-record-actions { display: flex; flex-wrap: wrap; gap: 2px 12px; }
-.admin-record-actions form, .admin-user-form { margin: 0; }
+.admin-record-actions form { margin: 0; }
 .admin-content .admin-record-actions button { padding: 2px 0; border: 0; background: transparent; color: var(--link); font-size: 13px; }
 .admin-content .admin-record-actions button:hover { text-decoration: underline; }
-.admin-content .admin-record-actions .is-danger { color: #b32d2e; }
-.admin-record-state { display: inline-block; margin: 2px 6px 2px 0; padding: 2px 7px; border: 1px solid var(--line); border-radius: 3px; background: var(--card); color: var(--muted); font-size: 12px; }
-.admin-record-state.is-blue { border-color: #c5d9ed; background: #e8f1f8; color: var(--link); }
-.admin-user-identity, .admin-user-form, .admin-user-form .admin-user-developer { display: flex; align-items: center; gap: 8px; }
+.admin-content .admin-record-actions .is-danger { color: var(--danger); }
+.admin-record-state { display: inline-block; margin: 2px 6px 2px 0; padding: 3px 9px; border-radius: 999px; background: var(--soft-2); color: #55627a; font-size: 12px; font-weight: 600; }
+.admin-record-state.is-blue { background: var(--accent-soft); color: var(--accent-dark); }
+.admin-record-state.is-off { background: #f2f4f7; color: var(--faint); }
+.admin-user-identity { display: flex; align-items: center; gap: 10px; }
+.admin-user-name { display: grid; min-width: 0; }
+.admin-user-name .admin-record-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .admin-user-identity .admin-record-meta { display: block; }
-.admin-user-avatar { display: grid; flex: 0 0 34px; place-items: center; height: 34px; border-radius: 50%; background: #e8f1f8; color: var(--link); font-weight: 650; }
-.admin-user-form { flex-wrap: wrap; align-items: end; }
-.admin-user-form label { display: grid; gap: 2px; color: var(--muted); font-size: 12px; }
-.admin-user-form .admin-control { min-height: 34px; padding: 4px 8px; }
-.admin-user-form .admin-user-developer { min-height: 34px; }
-.admin-user-developer input { margin: 0; accent-color: var(--accent); }
-.admin-content .admin-user-form .admin-secondary { min-height: 34px; border-color: var(--accent); background: var(--card); color: var(--link); }
-.admin-content .admin-user-form .admin-secondary:hover { background: #e8f1f8; }
+.admin-user-avatar { display: grid; flex: 0 0 34px; place-items: center; height: 34px; border-radius: 50%; background: var(--accent-soft); color: var(--accent-dark); font-weight: 650; }
 .admin-mobile-label { display: none; }
 
 @media (max-width: 760px) {
     .admin-records, .admin-records tbody { display: block; }
     .admin-records thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-    .admin-records tbody tr { display: flex; flex-wrap: wrap; gap: 0 12px; padding: 12px; }
-    .admin-records tbody th:first-child, .admin-record-empty, .admin-user-access { width: 100%; }
+    .admin-records tbody tr { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; padding: 12px; }
     .admin-records tbody :is(th, td) { padding: 3px 0; }
-    .admin-records tbody .admin-user-access { padding-top: 8px; }
+    .admin-records tbody th:first-child { flex: 1 0 100%; width: auto; min-width: 0; }
+    .admin-record-empty { width: 100%; }
+    .admin-user-email { order: 1; flex: 1 0 100%; min-width: 0; white-space: normal; }
+    .admin-user-points { order: 2; width: auto; padding-top: 8px; }
+    .admin-user-access { order: 3; flex: 1 1 auto; padding-top: 8px; }
+    .admin-user-actions { order: 3; flex: 0 0 auto; width: auto; padding-top: 8px; }
     .admin-mobile-label { display: inline; }
+    .admin-user-name .admin-record-title { white-space: normal; }
     .admin-content .admin-record-actions button { min-height: 36px; }
-    .admin-user-form .admin-control, .admin-user-form .admin-user-developer, .admin-content .admin-user-form .admin-secondary { min-height: 40px; }
+    .admin-content .admin-user-actions .admin-secondary, .admin-content .admin-user-actions button { min-height: 38px; }
 }

@@ -180,8 +180,9 @@ function extension_runtime_file_map(string $root, ?array $write = null): array {
     // Without APCu every request would repeat the realpath/is_link walk for each
     // theme view, asset and plugin entry. Keep one resolution map per root on
     // disk so a request costs a single cache read instead of N walks. The map
-    // holds only previously validated absolute paths and expires like the APCu
-    // layer, so replacements and fresh installs are picked up within 5 s.
+    // holds only previously validated absolute paths. Unknown relative names
+    // still fall through to the realpath walk, so new files are visible
+    // immediately; the TTL only bounds how long a deleted path stays mapped.
     static $maps = [];
     static $flushRegistered = false;
     if ($write !== null) {
@@ -192,7 +193,7 @@ function extension_runtime_file_map(string $root, ?array $write = null): array {
             $flushRegistered = true;
             register_shutdown_function(static function () use (&$maps): void {
                 foreach ($maps as $mapRoot => $map) {
-                    if ($map !== []) write_cache('runtime-file-map:v1:'.hash('sha256', (string)$mapRoot), $map, 5);
+                    if ($map !== []) write_cache('runtime-file-map:v1:'.hash('sha256', (string)$mapRoot), $map, extension_live_ttl());
                 }
             });
         }
@@ -201,7 +202,7 @@ function extension_runtime_file_map(string $root, ?array $write = null): array {
     if (isset($maps[$root])) return $maps[$root];
     $map = [];
     if (function_exists('read_cache')) {
-        $stored = read_cache('runtime-file-map:v1:'.hash('sha256', $root), 5);
+        $stored = read_cache('runtime-file-map:v1:'.hash('sha256', $root), extension_live_ttl());
         if (is_array($stored)) {
             foreach ($stored as $key => $value) if (is_string($key) && is_string($value)) $map[$key] = $value;
         }
@@ -221,12 +222,11 @@ function extension_secure_runtime_file(string $root, string $relative): ?string 
     $memoKey = $root."\0".$relative;
     if (isset($resolvedFiles[$memoKey])) return $resolvedFiles[$memoKey];
     // Walk costs ~0.2 ms on Windows and repeats for every theme view, asset and
-    // manifest on every request. Positive results are reusable for the same 5 s
-    // window as the theme/plugin caches; a replaced file keeps the same resolved
-    // path, while fresh installs use new keys and are never masked.
-    $cacheKey = 'runtime-file:v1:'.$memoKey;
-    $cachedFile = null;
-    if (\LiteBBS\Framework\RuntimeCache::get($cacheKey, $cachedFile) && is_string($cachedFile)) return $resolvedFiles[$memoKey] = $cachedFile;
+    // manifest on every request. The per-root map is one shared lookup and
+    // covers the files a page actually uses, so a warm request resolves every
+    // include through a single cache read. A replaced file keeps the same
+    // resolved path, while fresh installs use new relative names and fall
+    // through to the walk.
     $fileMap = extension_runtime_file_map($root);
     if (isset($fileMap[$relative])) return $resolvedFiles[$memoKey] = $fileMap[$relative];
     $rootReal = realpath($root);
@@ -246,7 +246,6 @@ function extension_secure_runtime_file(string $root, string $relative): ?string 
     } elseif (!str_starts_with($resolved, $prefix)) {
         return null;
     }
-    \LiteBBS\Framework\RuntimeCache::put($cacheKey, $resolved, 5);
     $fileMap[$relative] = $resolved;
     extension_runtime_file_map($root, $fileMap);
     return $resolvedFiles[$memoKey] = $resolved;
@@ -382,6 +381,7 @@ function extension_hook_registry(): array
             'report.reviewed'=>['version'=>1,'strict'=>true,'async'=>true,'fields'=>['report_id'=>'int','target_type'=>'string','target_id'=>'int','status'=>'string','actor_id'=>'int']],
             'user.registered'=>['version'=>1,'strict'=>true,'async'=>true,'fields'=>['user_id'=>'int']],
             'user.updated'=>['version'=>1,'strict'=>true,'async'=>true,'fields'=>['user_id'=>'int','actor_id'=>'int','role'=>'string','status'=>'string','is_developer'=>'int']],
+            'user.deleted'=>['version'=>1,'strict'=>true,'async'=>true,'fields'=>['user_id'=>'int','actor_id'=>'int','username'=>'string']],
             'user.profile.updated'=>['version'=>1,'strict'=>true,'async'=>true,'fields'=>['user_id'=>'int']],
             'user.avatar.updated'=>['version'=>1,'strict'=>true,'async'=>true,'fields'=>['user_id'=>'int']],
             'user.blocked'=>['version'=>1,'strict'=>true,'async'=>true,'fields'=>['actor_id'=>'int','user_id'=>'int']],
@@ -746,14 +746,14 @@ function extension_dynamic_read_page(string $surface): bool
     if (\LiteBBS\Framework\RuntimeCache::get($cacheKey, $runtime) && is_bool($runtime)) {
         return $memo[$memoKey] = $runtime;
     }
-    $shared = read_cache($cacheKey, 30);
+    $shared = read_cache($cacheKey, extension_live_ttl());
     if (isset($shared[0]) && is_bool($shared[0])) {
-        \LiteBBS\Framework\RuntimeCache::put($cacheKey, $shared[0], 30);
+        \LiteBBS\Framework\RuntimeCache::put($cacheKey, $shared[0], extension_live_ttl());
         return $memo[$memoKey] = $shared[0];
     }
     $dynamic = extension_dynamic_read_page_compute($surface);
-    write_cache($cacheKey, [$dynamic], 30);
-    \LiteBBS\Framework\RuntimeCache::put($cacheKey, $dynamic, 30);
+    write_cache($cacheKey, [$dynamic], extension_live_ttl());
+    \LiteBBS\Framework\RuntimeCache::put($cacheKey, $dynamic, extension_live_ttl());
     return $memo[$memoKey] = $dynamic;
 }
 
@@ -2281,14 +2281,14 @@ function extension_plugin_manifest(string $id): ?array
         $shared = read_cache('plugin-manifest:v1:'.$id.':'.hash('sha256', $signature), 3600);
         if (isset($shared[0]) && is_array($shared[0])) {
             $cache[$id] = ['generation'=>$generation, 'signature'=>$signature, 'manifest'=>$shared[0]];
-            \LiteBBS\Framework\RuntimeCache::put('plugin-manifest:'.$generation.':'.$id, $shared[0], 5);
+            \LiteBBS\Framework\RuntimeCache::put('plugin-manifest:'.$generation.':'.$id, $shared[0], extension_live_ttl());
             return $cache[$id]['manifest'];
         }
         $manifest = json_decode((string)file_get_contents($file), true, 32, JSON_THROW_ON_ERROR);
         $cache[$id] = ['generation'=>$generation, 'signature'=>$signature, 'manifest'=>is_array($manifest) ? $manifest : null];
         if (is_array($manifest)) {
             write_cache('plugin-manifest:v1:'.$id.':'.hash('sha256', $signature), [$manifest], 3600);
-            \LiteBBS\Framework\RuntimeCache::put('plugin-manifest:'.$generation.':'.$id, $manifest, 5);
+            \LiteBBS\Framework\RuntimeCache::put('plugin-manifest:'.$generation.':'.$id, $manifest, extension_live_ttl());
         }
         return $cache[$id]['manifest'];
     } catch (Throwable $error) {
@@ -2300,7 +2300,7 @@ function extension_plugin_manifest(string $id): ?array
 
 function extension_enabled_plugins(): array
 {
-    return cached('extensions:v1:'.cache_version('plugins'), 30, static function (): array {
+    return cached('extensions:v1:'.cache_version('plugins'), 60, static function (): array {
         return h('SELECT name,version,config_json FROM plugins WHERE enabled=1')->fetchAll();
     });
 }
@@ -2312,17 +2312,17 @@ function extension_runtime_plugins(): array
     if (isset($eligible[$generation])) return $eligible[$generation];
 
     // Eligibility depends only on the plugin generation and on-disk manifests.
-    // Manifests are themselves cached for a few seconds, so a matching short TTL
+    // Manifests are themselves cached for the same window, so a matching TTL
     // lets a busy worker skip re-resolving dependencies, core-version checks and
     // the per-request skip logging on every request. Admin enable/disable/upgrade
     // bumps the generation (immediate recompute); manual disk edits stay bounded
-    // by the same window as the manifest cache.
+    // by LITEBBS_EXT_DEV (5s) or the production extension TTL (300s).
     $runtimeKey = 'runtime-plugins:v1:'.$generation;
     // 共享缓存兜底：未启用 APCu 时，仅靠 RuntimeCache 会让每个请求都重新
-    // 读取全部插件清单并重跑依赖/版本校验。这里补一层按插件代际隔离、
-    // 5 秒过期的共享缓存，与清单缓存窗口一致；命中后单请求只付出一次
-    // 缓存读取，而不是与插件数量成正比的清单读取。
-    $shared = read_cache($runtimeKey, 5);
+    // 读取全部插件清单并重跑依赖/版本校验。这里补一层按插件代际隔离的
+    // 共享缓存；命中后单请求只付出一次缓存读取，而不是与插件数量成正比的
+    // 清单读取。
+    $shared = read_cache($runtimeKey, extension_live_ttl());
     if (is_array($shared) && is_array($shared[0] ?? null)) {
         return $eligible[$generation] = $shared[0];
     }
@@ -2360,7 +2360,7 @@ function extension_runtime_plugins(): array
             error_log('extension plugin '.$id.' skipped: a dependency is unavailable at runtime.');
         }
     } while ($changed);
-    write_cache($runtimeKey, [$plugins], 5);
+    write_cache($runtimeKey, [$plugins], extension_live_ttl());
     return $eligible[$generation] = $plugins;
 }
 

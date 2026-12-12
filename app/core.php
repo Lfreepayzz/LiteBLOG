@@ -15,6 +15,7 @@ declare(strict_types=1);
 
 namespace {
 require_once __DIR__.'/version.php';
+require_once __DIR__.'/mirror.php';
 function config_directory(): string
 {
     static $dir = null;
@@ -1496,7 +1497,7 @@ function confirmation_token(string $action,string $subject): string {
     } finally { release_session(); }
 }
 function require_confirmation(string $action,string $subject,string $token): void { start_session();$item=$_SESSION['confirmations'][$token]??null;unset($_SESSION['confirmations'][$token]);release_session();if(!is_array($item)||($item['expires']??0)<time()||!hash_equals((string)($item['action']??''),$action)||!hash_equals((string)($item['subject']??''),$subject))fail(403,'确认令牌无效或已过期'); }
-function setting(string $key, string $default=''): string { $state=&request_cache_state();$current=cache_version('settings');$memo=$state['@settings']??null;if(!is_array($memo)||($memo['version']??null)!==$current){$values=cached('settings:all:'.$current,30,static function(): array {$out=[];foreach(h('SELECT setting_key,setting_value FROM settings')->fetchAll() as $row)$out[$row['setting_key']]=$row['setting_value'];return $out;});$memo=['version'=>$current,'values'=>$values];$state['@settings']=$memo;}return (string)($memo['values'][$key]??$default); }
+function setting(string $key, string $default=''): string { $state=&request_cache_state();$current=cache_version('settings');$memo=$state['@settings']??null;if(!is_array($memo)||($memo['version']??null)!==$current){$values=cached('settings:all:'.$current,60,static function(): array {$out=[];foreach(h('SELECT setting_key,setting_value FROM settings')->fetchAll() as $row)$out[$row['setting_key']]=$row['setting_value'];return $out;});$memo=['version'=>$current,'values'=>$values];$state['@settings']=$memo;}return (string)($memo['values'][$key]??$default); }
 function install_token(): string { start_session();$token=time().'.'.bin2hex(random_bytes(16));$_SESSION['install_token']=$token;release_session();return $token; }
 function verify_install_token(string $token): bool { start_session();$valid=isset($_SESSION['install_token']) && hash_equals($_SESSION['install_token'],$token) && abs(time()-(int)explode('.',$token)[0])<3600;release_session();return $valid; }
 function request_url_parts(string $url): ?array { if($url===''||preg_match('/[\x00-\x20\\\\@]/',$url))return null;$parts=parse_url($url);if(!is_array($parts)||isset($parts['user'])||isset($parts['pass'])||strtolower((string)($parts['scheme']??''))!=='https'||!isset($parts['host']))return null;$host=strtolower((string)$parts['host']);if($host===''||strlen($host)>253)return null;$port=(int)($parts['port']??443);if($port<1||$port>65535)return null;return ['scheme'=>'https','host'=>$host,'port'=>$port]; }
@@ -1582,7 +1583,7 @@ function admin(): array { $u=current_user();if(!$u)redirect('/login');if($u['rol
 function enforce_post_interval(int $userId, bool $lockUser = false): void { $interval=(int)setting('post_interval','0');if($interval<=0)return;if($lockUser)h('SELECT id FROM users WHERE id=? FOR UPDATE',[$userId])->fetchColumn();$last=h('SELECT created_at FROM posts WHERE user_id=? ORDER BY created_at DESC,id DESC LIMIT 1',[$userId])->fetchColumn();if(!is_string($last)||$last==='')return;$remaining=$interval-(time()-(int)strtotime($last.' UTC'));if($remaining>0)fail(429,'发帖间隔尚未结束，请在 '.$remaining.' 秒后重试'); }
 function enforce_content_rate_limit(string $kind,int $userId): void { if(!in_array($kind,['topic','reply'],true))throw new InvalidArgumentException('Unknown content rate-limit kind.');$max=(int)setting($kind.'_rate_max','0');if($max<=0)return;$window=max(1,(int)setting($kind.'_rate_window','300'));$label=$kind==='topic'?'发布主题':'回复';limit_action($kind.'-create:configured:'.$max.':'.$window,$max,$window,'user:'.$userId,$label.'操作过于频繁，请稍后再试'); }
 function limit_action(string $action,int $max,int $seconds,string $identity,string $message='操作过于频繁，请稍后再试'): void { $max=max(1,min(1000000,$max));$seconds=max(1,min(86400,$seconds));$bucket=hash('sha256',$action.'|'.$identity);$redis=redis_cache_client();if($redis){try{$key=shared_cache_key('rate:'.$bucket);$count=(int)$redis->eval("local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('EXPIRE',KEYS[1],ARGV[1]); end; return n",[$key,(string)$seconds],1);if($count>$max)fail(429,$message);return;}catch(\LiteBBS\Framework\ResponseHalt $halt){throw $halt;}catch(Throwable $error){cache_error('Redis rate limit failed: '.$error->getMessage());if((getenv('LITEBBS_REDIS_HOST')?:'')!=='')throw new RuntimeException('Shared Redis rate limiting is unavailable',0,$error);}}elseif((getenv('LITEBBS_REDIS_HOST')?:'')!=='')throw new RuntimeException('Shared Redis rate limiting is unavailable');$pdo=db();$ownsTransaction=!$pdo->inTransaction();if($ownsTransaction)$pdo->beginTransaction();try{h('INSERT INTO rate_limits(bucket,counter,reset_at) VALUES(?,1,DATE_ADD(UTC_TIMESTAMP(6),INTERVAL '.$seconds.' SECOND)) ON DUPLICATE KEY UPDATE counter=IF(reset_at<=UTC_TIMESTAMP(6),1,counter+1),reset_at=IF(reset_at<=UTC_TIMESTAMP(6),DATE_ADD(UTC_TIMESTAMP(6),INTERVAL '.$seconds.' SECOND),reset_at)',[$bucket]);$count=(int)h('SELECT counter FROM rate_limits WHERE bucket=? FOR UPDATE',[$bucket])->fetchColumn();if($ownsTransaction)$pdo->commit();}catch(Throwable $error){if($ownsTransaction&&$pdo->inTransaction())$pdo->rollBack();throw $error;}if($count>$max)fail(429,$message); }
-function unread_counts(int $userId): array { return cached('unread:v1:'.$userId.':'.cache_version('unread-user:'.$userId),10,static function()use($userId):array{$counts=h('SELECT (SELECT COUNT(*) FROM notifications WHERE user_id=? AND read_at IS NULL) notifications,(SELECT COUNT(*) FROM private_messages WHERE recipient_id=? AND read_at IS NULL) messages',[$userId,$userId])->fetch()?:[];return [(int)($counts['notifications']??0),(int)($counts['messages']??0)];}); }
+function unread_counts(int $userId): array { return cached('unread:v1:'.$userId.':'.cache_version('unread-user:'.$userId),60,static function()use($userId):array{$counts=h('SELECT (SELECT COUNT(*) FROM notifications WHERE user_id=? AND read_at IS NULL) notifications,(SELECT COUNT(*) FROM private_messages WHERE recipient_id=? AND read_at IS NULL) messages',[$userId,$userId])->fetch()?:[];return [(int)($counts['notifications']??0),(int)($counts['messages']??0)];}); }
 function render_md(string $text): string { $lines=preg_split('/\R/u',$text)?:[];$html='';$quote=[];$flush=function()use(&$html,&$quote):void{if($quote){$html.='<blockquote>'.nl2br(e(implode("\n",$quote)),false).'</blockquote>';$quote=[];}};foreach($lines as $index=>$line){if(str_starts_with($line,'> ')){$quote[]=substr($line,2);continue;}$flush();$html.=e($line);if($index<count($lines)-1)$html.='<br>';} $flush();return $html; }
 function form(string $action,string $title,string $fields,string $submitLabel='保存'): string { $token=in_array($action,['/install','/install.php'],true)?'<input type="hidden" name="install_token" value="'.e(install_token()).'">':'<input type="hidden" name="csrf" value="'.e(csrf()).'">';return '<form class="form" method="post" action="'.e($action).'"><h1>'.e($title).'</h1>'.$token.$fields.'<button class="primary">'.e($submitLabel).'</button></form>'; }
 function input(string $name,string $label,string $type='text',string $attrs=''): string { return '<label>'.e($label).'<input name="'.e($name).'" type="'.e($type).'" '.$attrs.' required></label>'; }
@@ -1657,15 +1658,14 @@ function request_timing_headers(\LiteBBS\Framework\Response $response, float $st
     // backend and OPcache state are probed per request: persisting them in the
     // shared file cache let one process started with a different php.ini
     // misreport the whole node for five minutes.
-    $node = \LiteBBS\Framework\RuntimeCache::get('diagnostics:node', $cachedNode) && is_string($cachedNode) ? $cachedNode : '';
-    if ($node === '') {
-        $storedNode = read_cache('diagnostics:node', 300);
-        if (is_string($storedNode[0] ?? null) && preg_match('/^[a-f0-9]{8}$/D', $storedNode[0]) === 1) $node = $storedNode[0];
-    }
+    $node = '';
+    // read_cache() probes APCu first, so a separate RuntimeCache entry for the
+    // same value only added a second lookup and a guaranteed cold-start miss.
+    $storedNode = read_cache('diagnostics:node', 300);
+    if (is_string($storedNode[0] ?? null) && preg_match('/^[a-f0-9]{8}$/D', $storedNode[0]) === 1) $node = $storedNode[0];
     if ($node === '') {
         $node = substr(hash('sha256', (string)@gethostname().'|'.LITEBBS_ROOT), 0, 8);
         write_cache('diagnostics:node', [$node], 300);
-        \LiteBBS\Framework\RuntimeCache::put('diagnostics:node', $node, 300);
     }
     $cache = getenv('LITEBBS_REDIS_HOST') ? 'redis' : ((function_exists('apcu_enabled') && apcu_enabled()) ? 'apcu' : 'file');
     $opcache = function_exists('opcache_get_status') && @opcache_get_status(false) !== false ? 'on' : 'off';
@@ -1928,10 +1928,15 @@ function clean_old_cache_locks(): int {
         // Versioned cache keys are never reused after an invalidation, so their
         // stale data files would otherwise accumulate forever. Remove expired
         // data files together with old single-flight locks.
-        $isData=(bool)preg_match('/^(?:[a-f0-9]{64}\.cache(?:\.page)?|mirror-(?:v[23]-)?[a-f0-9]{64}\.html)$/',$name);
+        $isData=(bool)preg_match('/^(?:[a-f0-9]{64}\.cache(?:\.page)?|mirror-(?:v[234]-)?[a-f0-9]{64}\.html(?:\.g)?)$/',$name);
         if(!$isLock&&!$isData)continue;
         if($file->getMTime()>($isData?$dataCutoff:$lockCutoff))continue;
-        if($isData){if(@unlink($file->getPathname()))$removed++;continue;}
+        if($isData){
+            // Drop the guard sidecar with its mirror so neither half lingers.
+            if(str_ends_with($name,'.html'))@unlink($file->getPathname().'.g');
+            if(@unlink($file->getPathname()))$removed++;
+            continue;
+        }
         // Acquisition holds the matching guard until its lock handle is owned
         // or closed. Cleanup cannot unlink an inode another caller will lock.
         $guard=@fopen($cacheDir.'/refresh-guard-'.substr($lockMatch[1],0,2).'.lock','c');
@@ -1986,6 +1991,7 @@ function maybe_clean_cache_files(): void {
         if($last!==false&&$last>time()-3600)return;
         clean_old_cache_locks();
         clean_negative_404_cache();
+        user_mirror_prune(1800);
         @touch($marker);
     }finally{flock($handle,LOCK_UN);fclose($handle);}
 }
@@ -2036,6 +2042,29 @@ function page_cache_control_value(): string {
     return $swr > 0
         ? 'public, max-age='.$ttl.', stale-while-revalidate='.$swr.', s-maxage='.$ttl
         : 'public, max-age='.$ttl.', s-maxage='.$ttl;
+}
+/**
+ * Shared page-cache key component: everything that changes the HTML shell
+ * (site identity, theme assets, shell/settings/permalink generations). Routes
+ * append their own content versions to the full key.
+ */
+function page_shell_signature(array $config, string $theme, array $versions): string
+{
+    return hash('sha256', implode("\0", [
+        (string)($config['site'] ?? ''),
+        (string)($config['url'] ?? ''),
+        (string)($config['theme'] ?? 'default'),
+        (string)($config['locale'] ?? 'zh-CN'),
+        json_encode($config['seo'] ?? [], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '',
+        theme_asset_signature($theme),
+        (string)$versions['page-shell'], (string)$versions['settings'], (string)$versions['permalink'],
+    ]));
+}
+/** Mark a response as uncacheable, naming the surface that forced a live render. */
+function page_cache_bypass(string $reason): void
+{
+    header('Cache-Control: private, no-store');
+    header('X-LiteBBS-Page-Cache: BYPASS; reason='.$reason);
 }
 function page_cache_not_modified(string $etag): bool
 {
@@ -2188,17 +2217,19 @@ function page_cache_write(string $key, array $data, int $ttl, int $retainSeconds
 
 /**
  * Persist the anonymous HTML mirror that index.php serves before the framework
- * boots. The first line stores the page ETag, Cache-Control and the
- * cache-version stamp of this render; index.php only serves the mirror while
- * that stamp still matches the authoritative version files. Disabled when
- * LITEBBS_HTML_MIRROR_TTL=0; failures are silent because the framework page
- * cache remains the source of truth.
+ * boots. The first line stores the page ETag, Cache-Control, content type, an
+ * optional per-path TTL and the cache-version stamp of this render; index.php
+ * only serves the mirror while that stamp still matches the authoritative
+ * version files. Disabled when LITEBBS_HTML_MIRROR_TTL=0; failures are silent
+ * because the framework page cache remains the source of truth.
  */
-function html_mirror_store(string $path, string $etag, string $html, array $versions = []): void
+/**
+ * Atomic writer shared by both mirror scopes: same meta line shape, same
+ * tmp+rename handling (with the Windows replace retry), silent failures —
+ * the framework page cache remains the source of truth.
+ */
+function mirror_write_file(string $file, string $path, string $etag, string $html, array $versions, int $ttl, string $contentType, ?string $cacheControl, int $ttlCeil, bool $ownerOnly = false): void
 {
-    $ttl = getenv('LITEBBS_HTML_MIRROR_TTL');
-    if ((string)getenv('LITEBBS_REDIS_HOST') !== '' || ($ttl !== false && (int)$ttl <= 0)) return;
-    if ($_GET !== [] || $path === '' || $path[0] !== '/' || $etag === '' || $html === '') return;
     $versionStamp = [];
     foreach ($versions as $versionKey => $versionValue) {
         if (is_string($versionKey) && is_numeric($versionValue) && (int)$versionValue > 0) {
@@ -2206,22 +2237,154 @@ function html_mirror_store(string $path, string $etag, string $html, array $vers
         }
     }
     if (!$versionStamp) return;
-    $dir = LITEBBS_ROOT.'/cache';
-    if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) return;
-    $cacheControl = page_cache_control_value();
-    $file = $dir.'/mirror-v3-'.hash('sha256', public_host_scope()."\0".$path).'.html';
-    $meta = json_encode(['e'=>$etag, 'c'=>$cacheControl, 'v'=>$versionStamp], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    if (!HtmlMirror::validContentType($contentType)) $contentType = 'text/html; charset=UTF-8';
+    $meta = ['e'=>$etag, 'v'=>$versionStamp, 'h'=>public_host_scope()];
+    if ($cacheControl !== null) $meta['c'] = $cacheControl;
+    if ($ttl <= 0) $ttl = HtmlMirror::ttl($path);
+    if ($ttl > 0) $meta['t'] = min($ttlCeil, $ttl);
+    if ($contentType !== 'text/html; charset=UTF-8') $meta['ct'] = $contentType;
+    $meta = json_encode($meta, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     if (!is_string($meta)) return;
+    $dir = dirname($file);
+    if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) return;
     $tmp = $file.'.'.bin2hex(random_bytes(4)).'.tmp';
     if (@file_put_contents($tmp, $meta."\n".$html, LOCK_EX) === false) { @unlink($tmp); return; }
-    // Same Windows replace race as write_cache(): a reader can hold the mirror
-    // open, so retry briefly. The write must stay atomic; a torn mirror would be
-    // served as HTML, so there is no direct-write fallback here.
+    if ($ownerOnly) @chmod($tmp, 0600);
+    // A reader can hold the mirror open, so retry briefly. The write must stay
+    // atomic; a torn mirror would be served as HTML, so there is no direct-write
+    // fallback here.
     for ($attempt = 0; $attempt < 3; $attempt++) {
         if (@rename($tmp, $file)) return;
         usleep(1000);
     }
     @unlink($tmp);
+}
+function html_mirror_store(string $path, string $etag, string $html, array $versions = [], int $ttl = 0, string $contentType = 'text/html; charset=UTF-8', ?string $cacheControl = null): void
+{
+    $envTtl = getenv('LITEBBS_HTML_MIRROR_TTL');
+    if ((string)getenv('LITEBBS_REDIS_HOST') !== '' || ($envTtl !== false && (int)$envTtl <= 0)) return;
+    if ($path === '' || $path[0] !== '/' || $etag === '' || $html === '') return;
+    $canonicalQuery = HtmlMirror::canonicalQuery($path, $_GET);
+    if ($canonicalQuery === null) return;
+    // The key is host-neutral; meta 'h' carries the scope so the pre-boot
+    // reader can enforce it without loading database/config.php.
+    mirror_write_file(LITEBBS_ROOT.'/cache/mirror-v4-'.HtmlMirror::key('', $path, $canonicalQuery).'.html',
+        $path, $etag, $html, $versions, $ttl, $contentType, $cacheControl ?? page_cache_control_value(), 3600);
+}
+/**
+ * Per-user HTML mirror for signed-in readers on hosts without a bytecode cache.
+ * Anonymous requests are answered by html_mirror_store() before the framework
+ * boots, but any request carrying a session cookie rebuilt every include and
+ * still paid the compile floor. Opt in with LITEBBS_USER_MIRROR_TTL=<seconds>
+ * (0, the default, disables it). The page is stored under the hashed session
+ * cookie and stamped with the same cache versions index.php already validates
+ * for the anonymous mirror, so replies, settings, plugin and theme changes
+ * invalidate it; stale time-derived labels are bounded by the TTL, and logout
+ * deletes the session's entries. Writer failures are silent because the live
+ * render is always the source of truth.
+ */
+function user_mirror_store(string $path, string $etag, string $html, array $versions = [], int $ttl = 0, string $contentType = 'text/html; charset=UTF-8'): void
+{
+    static $enabledTtl = null;
+    if ($enabledTtl === null) {
+        // The entry point resolves env/auto-detection once per request.
+        $raw = getenv('LITEBBS_USER_MIRROR_TTL');
+        $enabledTtl = $raw !== false ? max(0, (int)$raw) : (defined('LITEBBS_USER_MIRROR_TTL') ? (int)LITEBBS_USER_MIRROR_TTL : 0);
+    }
+    if ($enabledTtl === 0 || (string)getenv('LITEBBS_REDIS_HOST') !== '') return;
+    if ($path === '' || $path[0] !== '/' || $etag === '' || $html === '') return;
+    $canonicalQuery = HtmlMirror::canonicalQuery($path, $_GET);
+    if ($canonicalQuery === null) return;
+    // Routes release the session before rendering, so read the cookie rather
+    // than session_status(); callers only invoke this for a resolved viewer.
+    $cookie = (string)($_COOKIE[session_name()] ?? '');
+    if ($cookie === '') return;
+    // A Set-Cookie response (new or rotated session) must reach the browser
+    // before its render can be replayed from disk.
+    foreach (headers_list() as $header) if (str_starts_with(strtolower($header), 'set-cookie:')) return;
+    mirror_write_file(LITEBBS_ROOT.'/cache/umirror-v1/'.hash('sha256', 'user-mirror:'.$cookie)
+        .'/'.HtmlMirror::key('', $path, $canonicalQuery).'.html',
+        $path, $etag, $html, $versions, $ttl, $contentType, null, 120, true);
+}
+/**
+ * Render a page and store it in the matching mirror: the per-session mirror for
+ * a signed-in viewer, or the anonymous public mirror otherwise. Only paths and
+ * queries HtmlMirror allows are mirrored (read-only tabs, searches, profiles);
+ * everything else renders live.
+ */
+function page_with_user_mirror(string $title, string $body, string $description = '轻量、开放的社区讨论', bool $indexable = false, array $versionKeys = [], string $surface = ''): void
+{
+    $path = request_raw_path();
+    if (HtmlMirror::canonicalQuery($path, $_GET) === null
+        || ($surface !== '' && extension_dynamic_read_page($surface))) {
+        page($title, $body, $description, $indexable);
+        return;
+    }
+    ob_start();
+    page($title, $body, $description, $indexable);
+    $html = (string)ob_get_clean();
+    $etag = page_cache_etag($html);
+    if (current_user() !== null) {
+        user_mirror_store($path, $etag, $html, user_mirror_versions($versionKeys));
+    } else {
+        // Anonymous renders carry no CSRF tokens or per-viewer controls, so the
+        // same bytes are safe to replay for every logged-out visitor.
+        html_mirror_store($path, $etag, $html, cache_versions($versionKeys));
+    }
+    echo $html;
+}
+/**
+ * Mirror a non-page document (robots.txt, sitemap XML) built by a route
+ * closure. The caller supplies the document's own Cache-Control and content
+ * type; $minAge throttles rewrites so a large sitemap is not re-hashed on
+ * every crawl while its mirror is still fresh.
+ */
+function mirror_public_document(string $path, string $body, array $versionKeys, string $contentType, string $cacheControl, int $minAge = 60, int $ttl = 0): void
+{
+    if ($body === '') return;
+    $canonicalQuery = HtmlMirror::canonicalQuery($path, $_GET);
+    if ($canonicalQuery === null) return;
+    // The key is host-neutral; meta 'h' carries the scope so the pre-boot
+    // reader can enforce it without loading database/config.php.
+    $file = LITEBBS_ROOT.'/cache/mirror-v4-'.HtmlMirror::key('', $path, $canonicalQuery).'.html';
+    // Skip the rewrite only while the file is young AND no cache version has
+    // moved since it was verified; otherwise a content write would keep this
+    // document live for the whole age window instead of refreshing its mirror.
+    $guard = HtmlMirror::guard();
+    $fresh = is_file($file) && (int)@filemtime($file) > time() - max(1, $minAge)
+        && $guard !== '' && $guard === HtmlMirror::guardHint($file);
+    if ($fresh) return;
+    html_mirror_store($path, page_cache_etag($body), $body, cache_versions($versionKeys), $ttl, $contentType, $cacheControl);
+}
+function user_mirror_versions(array $keys): array
+{
+    $viewer = current_user();
+    if ($viewer === null) return [];
+    $keys[] = 'unread-user:'.(int)$viewer['id'];
+    return cache_versions($keys);
+}
+function user_mirror_purge(string $cookie): void
+{
+    if ($cookie === '') return;
+    $dir = LITEBBS_ROOT.'/cache/umirror-v1/'.hash('sha256', 'user-mirror:'.$cookie);
+    if (!is_dir($dir)) return;
+    foreach (new \DirectoryIterator($dir) as $file) {
+        if ($file->isFile()) @unlink($file->getPathname());
+    }
+    @rmdir($dir);
+}
+function user_mirror_prune(int $maxAge = 1800): void
+{
+    $root = LITEBBS_ROOT.'/cache/umirror-v1';
+    if (!is_dir($root)) return;
+    $cutoff = time() - max(300, $maxAge);
+    foreach (new \DirectoryIterator($root) as $dir) {
+        if ($dir->isDot() || !$dir->isDir() || $dir->getMTime() > $cutoff) continue;
+        foreach (new \DirectoryIterator($dir->getPathname()) as $file) {
+            if ($file->isFile()) @unlink($file->getPathname());
+        }
+        @rmdir($dir->getPathname());
+    }
 }
 function cached_topic_count(string $scope, ?int $categoryId = null, ?int $maximum = null): int
 {
@@ -2851,6 +3014,11 @@ function advance_local_cache_version(string $key): int
             @unlink($temporary);
             throw new RuntimeException('Cache version write failed.');
         }
+        // Rotate the mirror guard only after the new version is visible: a
+        // reader that saw this guard during its version check must also have
+        // seen the new version, and any reader that missed it keeps failing
+        // the hint check until it re-validates.
+        HtmlMirror::bumpGuard();
         $state = &request_cache_state();
         $state['@version:'.$key] = ['expires'=>PHP_INT_MAX, 'value'=>$version];
         return $version;
@@ -3522,6 +3690,8 @@ $post = $request->post;
 if ($request->path === '/logout' && $request->method === 'POST') {
     require_post();
     if ($user = current_user()) h('DELETE FROM sessions WHERE id=? AND user_id=?', [$_SESSION['sid'], $user['id']]);
+    // Signed-in mirrors are keyed by this session's cookie; drop them with it.
+    user_mirror_purge((string)($_COOKIE[session_name()] ?? ''));
     start_session();
     $_SESSION = [];
     session_destroy();
@@ -3590,6 +3760,8 @@ if ($request->path === '/me' && in_array($request->method, ['GET', 'POST'], true
                 fail(409, '该邮箱已被使用');
             }
             extension_event_async('user.profile.updated', ['user_id'=>(int)$user['id']]);
+            invalidate_user_cache((int)$user['id']);
+            invalidate('profile-user:'.$user['id']);
             redirect('/me?tab=profile');
         }
         if ($action === 'notifications-read') {
@@ -3685,7 +3857,7 @@ if ($request->path === '/me' && in_array($request->method, ['GET', 'POST'], true
         $themeOverview = ['unread_notifications'=>$unreadNotifications ?? 0,'unread_messages'=>$unreadMessages ?? 0,'bookmark_count'=>$bookmarks ?? 0,'recent_posts'=>array_map(static fn(array $post): array => ['topic'=>['id'=>(int)$post['topic_id'],'title'=>(string)$post['title'],'href'=>topic_url(['topic_id'=>(int)$post['topic_id']])],'excerpt'=>text_slice((string)$post['body_markdown'], 0, 100),'created_at'=>(string)$post['created_at'],'edit_href'=>post_edit_url((int)$post['id'])], $posts ?? [])];
     }
     $body = theme_render_page('member', ['viewer'=>$themeViewer, 'tabs'=>$themeTabs, 'active_tab'=>['id'=>$tab,'label'=>(string)$tabs[$tab]], 'overview'=>$themeOverview, 'content'=>ThemeTrustedHtml::fromCore($coreBody)], static fn(array $view): string => $coreBody);
-    page('会员中心', $body);
+    page_with_user_mirror('会员中心', $body, '轻量、开放的社区讨论', false, [], 'member');
     return;
 }
 
@@ -3733,7 +3905,14 @@ if (preg_match('~^/u/([^/]+)(?:/tab-([a-z][a-z0-9_-]{0,63})-([2-9]|[1-9][0-9]+))
     $tabModels = [['id'=>'posts','label'=>'最近发布','active'=>$profileTab === 'posts']];
     foreach ($profileTabs as $entry) $tabModels[] = ['id'=>$entry['tab']->id,'label'=>$entry['tab']->label,'active'=>$profileTab === $entry['tab']->id];
     $body = theme_render_page('profile', ['profile'=>$profile, 'viewer'=>$viewer, 'tabs'=>$tabModels, 'active_tab'=>$activeProfileTab === null ? null : ['id'=>$activeProfileTab['tab']->id,'label'=>$activeProfileTab['tab']->label], 'posts'=>$posts, 'content'=>ThemeTrustedHtml::fromCore($coreBody)], static fn(array $view): string => $coreBody);
-    page($profile['username'], $body);
+    if ($activeProfileTab === null) {
+        $profileMirrorTheme = (string)(load_config()['theme'] ?? 'default');
+        page_with_user_mirror($profile['username'], $body, '轻量、开放的社区讨论', false, ['topics', 'categories', 'profile-user:'.$profile['id'], 'page-shell', 'settings', 'theme-settings:'.$profileMirrorTheme, 'plugins', 'extension-read-pages'], 'profile');
+    } else {
+        // Plugin-rendered profile tabs are never mirrored: their content can
+        // change without a core cache generation.
+        page($profile['username'], $body, '轻量、开放的社区讨论', false);
+    }
     return;
 }
 
@@ -3849,7 +4028,15 @@ if ($request->path === '/search' && $request->method === 'GET') {
     }
     $coreBody = $body;
     $body = theme_render_page('search', ['viewer'=>$viewer, 'search'=>['term'=>$term,'submitted'=>$term !== ''], 'results'=>$searchResults, 'content'=>ThemeTrustedHtml::fromCore($coreBody)], static fn(array $view): string => $coreBody);
-    page('搜索讨论', $body, $fuzzy ? '支持模糊搜索：错字容错、前缀与中文分词匹配；仅检索公开主题标题。' : '仅搜索公开主题标题；英文标题支持共享前缀的 1 个字符容错，MySQL 下另含分词检索。');
+    $searchDescription = $fuzzy ? '支持模糊搜索：错字容错、前缀与中文分词匹配；仅检索公开主题标题。' : '仅搜索公开主题标题；英文标题支持共享前缀的 1 个字符容错，MySQL 下另含分词检索。';
+    if (extension_candidate_plugins('search', 'search') === [] && !extension_dynamic_read_page('search')) {
+        $searchMirrorTheme = (string)(load_config()['theme'] ?? 'default');
+        page_with_user_mirror('搜索讨论', $body, $searchDescription, false, ['topics', 'categories', 'plugins', 'page-shell', 'settings', 'theme-settings:'.$searchMirrorTheme, 'extension-read-pages'], 'search');
+    } else {
+        // A plugin search provider or view transform can change without a core
+        // generation bump, so leave its results live.
+        page('搜索讨论', $body, $searchDescription);
+    }
 }
 }
 
@@ -3902,12 +4089,13 @@ if ($path === '/avatar/upload' && $method === 'POST') {
         if (!$commitAttempted || $rolledBack) @unlink($target);
         throw $error;
     }
-    if ($old !== '' && $old !== $name.'.png') @unlink($dir.'/'.basename($old)); extension_event_async('user.avatar.updated',['user_id'=>(int)$user['id']]); redirect('/me?tab=profile');
+    if ($old !== '' && $old !== $name.'.png') @unlink($dir.'/'.basename($old)); extension_event_async('user.avatar.updated',['user_id'=>(int)$user['id']]); invalidate_user_cache((int)$user['id']); invalidate('profile-user:'.(int)$user['id']); redirect('/me?tab=profile');
 }
 if (preg_match('~^/topic/(\d+)/(bookmark|subscribe)$~', $path, $match) && $method === 'POST') {
     require_post(); $user = current_user(); if (!$user) redirect('/login'); $topicId = (int)$match[1];
     if (!h('SELECT t.id FROM topics t JOIN categories c ON c.id=t.category_id WHERE t.id=? AND t.status="normal" AND c.is_visible=1', [$topicId])->fetch()) fail(404, '主题不存在');
     $exists = (new \LiteBBS\Application\RelationshipToggleService())->toggle($match[2], (int)$user['id'], $topicId);
+    invalidate_user_cache((int)$user['id']);
     extension_event_async($match[2] === 'bookmark' ? ($exists ? 'bookmark.deleted' : 'bookmark.created') : ($exists ? 'subscription.deleted' : 'subscription.created'), ['topic_id'=>$topicId,'actor_id'=>(int)$user['id']]);
     redirect('/t/'.$topicId);
 }
@@ -3916,6 +4104,7 @@ if (preg_match('~^/post/(\d+)/like$~', $path, $match) && $method === 'POST') {
     $post = h('SELECT p.id,p.topic_id FROM posts p JOIN topics t ON t.id=p.topic_id JOIN categories c ON c.id=t.category_id WHERE p.id=? AND p.status="normal" AND t.status="normal" AND c.is_visible=1', [$postId])->fetch();
     if (!$post) fail(404, '回复不存在');
     $exists = (new \LiteBBS\Application\RelationshipToggleService())->toggle('like', (int)$user['id'], $postId);
+    invalidate_user_cache((int)$user['id']);
     extension_event_async($exists ? 'reaction.deleted' : 'reaction.created', ['post_id'=>$postId,'topic_id'=>(int)$post['topic_id'],'actor_id'=>(int)$user['id'],'reaction'=>'like']);
     redirect('/t/'.(int)$post['topic_id'].'#p'.$postId);
 }
@@ -3971,6 +4160,7 @@ if (preg_match('~^/user/(\d+)/(block|unblock)$~', $path, $match) && $method === 
             : h('DELETE FROM user_blocks WHERE user_id=? AND blocked_user_id=?', [$user['id'], $blocked])->rowCount() === 1;
     });
     if ($changed) extension_event_async($match[2] === 'block' ? 'user.blocked' : 'user.unblocked', ['actor_id'=>(int)$user['id'],'user_id'=>$blocked]);
+    if ($changed) invalidate_user_cache((int)$user['id']);
     redirect('/me?tab=blocks');
 }
 }
@@ -4008,7 +4198,8 @@ if ($path === '/market' && $method === 'GET') {
         $body .= '<article class="market-card"><div class="market-card-top"><span class="market-kind">'.e($kind).'</span><span class="market-version">v'.e($item['version']).'</span></div><h2>'.e($item['title']).'</h2><p class="market-package">'.e($item['package_name']).'</p><p>'.e($item['summary']).'</p><a class="market-download" href="/market/package/'.(int)$item['id'].'">下载作品 <span aria-hidden="true">↓</span></a></article>';
     }
     $body .= '</section>';
-    page('开发者',$body,'社区开发者作品',false);
+    $marketMirrorTheme = (string)(load_config()['theme'] ?? 'default');
+    page_with_user_mirror('开发者', $body, '社区开发者作品', false, ['market', 'page-shell', 'settings', 'theme-settings:'.$marketMirrorTheme], 'market');
     return;
 }
 if ($path === '/market/submit' && in_array($method,['GET','POST'],true)) {
@@ -4149,7 +4340,7 @@ if ($recipientName !== '') {
     $coreBody = $body;
     $themeMessages = array_map(static fn(array $message): array => ['id'=>(int)$message['message_id'],'sender'=>['username'=>(string)$message['sender_name'],'profile_href'=>'/u/'.rawurlencode((string)$message['sender_name'])],'body'=>(string)$message['body'],'created_at'=>(string)$message['created_at'],'sent_by_viewer'=>(int)$message['sender_id'] === $viewerId], $messages);
     $body = theme_render_page('messages', ['viewer'=>['id'=>$viewerId,'username'=>(string)$user['username']], 'mode'=>'thread', 'conversation'=>['participant'=>['username'=>(string)$recipient['username'],'profile_href'=>'/u/'.rawurlencode((string)$recipient['username'])],'href'=>'/messages?to='.rawurlencode((string)$recipient['username'])], 'conversations'=>[], 'messages'=>$themeMessages, 'content'=>ThemeTrustedHtml::fromCore($coreBody)], static fn(array $view): string => $coreBody);
-    page('私信', $body);
+    page_with_user_mirror('私信', $body, '轻量、开放的社区讨论', false, [], 'messages');
     return;
 }
 
@@ -4180,7 +4371,7 @@ $body .= '</div></div></section>';
 $coreBody = $body;
 $themeConversations = array_map(static fn(array $conversation): array => ['participant'=>['username'=>(string)$conversation['name'],'profile_href'=>'/u/'.rawurlencode((string)$conversation['name'])],'href'=>'/messages?to='.rawurlencode((string)$conversation['name']),'preview'=>text_slice((string)$conversation['body'], 0, 100),'updated_at'=>(string)$conversation['created_at'],'unread'=>(bool)$conversation['unread']], array_values($conversations));
 $body = theme_render_page('messages', ['viewer'=>['id'=>$viewerId,'username'=>(string)$user['username']], 'mode'=>'inbox', 'conversation'=>null, 'conversations'=>$themeConversations, 'messages'=>[], 'content'=>ThemeTrustedHtml::fromCore($coreBody)], static fn(array $view): string => $coreBody);
-page('私信', $body);
+page_with_user_mirror('私信', $body, '轻量、开放的社区讨论', false, [], 'messages');
 }
 
 }
@@ -4516,25 +4707,17 @@ if (preg_match('~^/(?:t/(\d+)|topic-(\d+)(?:-(\d+))?)$~', $path, $match)) {
     }
     $topicViewer = empty($cookies[session_name()]) ? null : current_user();
     $anonymous = $topicViewer === null;
-    $cachePage = $anonymous && empty($cookies[session_name()]) && $afterId === 0 && theme_effective_package($theme) !== null && !extension_dynamic_read_page('topic');
+    // Numbered topic paths (/topic-N-M) are canonical URLs, so they cache like
+    // page 1; only cursor views (?after=) and sessions bypass the shared cache.
+    $cachePage = $anonymous && empty($cookies[session_name()]) && ($afterId === 0 || $numericTopicId !== '') && theme_effective_package($theme) !== null && !extension_dynamic_read_page('topic');
     // Signed-in readers cannot use the shared page cache, so skip the version
     // reads and asset-signature hashing that only the cache key needs.
     $pageCacheKey = '';
     if ($cachePage) {
         $versions = cache_versions(['topic:'.$id,'extension-read-pages','categories','plugins','theme-settings:'.$theme,'page-shell','settings','permalink']);
-        $shellVersion = hash('sha256', implode("\0", [
-        (string)($config['site'] ?? ''),
-        (string)($config['url'] ?? ''),
-        (string)($config['theme'] ?? 'default'),
-        (string)($config['locale'] ?? 'zh-CN'),
-        json_encode($config['seo'] ?? [], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '',
-        theme_asset_signature($theme),
-        (string)$versions['page-shell'], (string)$versions['settings'], (string)$versions['permalink'],
-        ]));
-        $pageCacheKey = 'topic-page:v9:'.$pageSize.':'.$id.':'.$afterId.':'.hash('sha256', public_host_scope()."\0".request_raw_path()).':'.$shellVersion.':'.(int)$versions['topic:'.$id].':'.(int)$versions['categories'].':'.(int)$versions['extension-read-pages'].':'.(int)$versions['plugins'].':'.(int)$versions['theme-settings:'.$theme];
+        $pageCacheKey = 'topic-page:v9:'.$pageSize.':'.$id.':'.$afterId.':'.hash('sha256', public_host_scope()."\0".request_raw_path()).':'.page_shell_signature($config, $theme, $versions).':'.(int)$versions['topic:'.$id].':'.(int)$versions['categories'].':'.(int)$versions['extension-read-pages'].':'.(int)$versions['plugins'].':'.(int)$versions['theme-settings:'.$theme];
     } else {
-        header('Cache-Control: private, no-store');
-        header('X-LiteBBS-Page-Cache: BYPASS; reason='.($anonymous && empty($cookies[session_name()]) ? 'request' : 'session'));
+        page_cache_bypass($anonymous && empty($cookies[session_name()]) ? 'request' : 'session');
     }
     if ($cachePage && ($cachedPage = page_cache_read($pageCacheKey, 120, true, page_cache_stale_seconds())) !== null) {
         $html = (string)($cachedPage[0] ?? '');
@@ -4686,7 +4869,13 @@ if (preg_match('~^/(?:t/(\d+)|topic-(\d+)(?:-(\d+))?)$~', $path, $match)) {
         page_cache_write($pageCacheKey, [$html, $etag], 120, page_cache_stale_seconds());
         if (page_cache_respond($html, $versions, 'MISS', $etag)) echo $html;
     } else {
+        ob_start();
         page($topicPageTitle, $body, '讨论主题：'.$topic['title'], true);
+        $html = (string)ob_get_clean();
+        if ($user !== null && !extension_dynamic_read_page('topic')) {
+            user_mirror_store(request_raw_path(), page_cache_etag($html), $html, user_mirror_versions(['topic:'.$id, 'categories']));
+        }
+        echo $html;
     }
     return;
 }
@@ -4751,19 +4940,9 @@ if (preg_match('~^/(?:c/(\d+)|category-(\d+)(?:-(\d+))?)$~', $path, $match)) {
         : ['categories','category-feed:'.$id,'extension-read-pages']);
     $pageCacheKey = '';
     if ($cachePage) {
-    $shellVersion = hash('sha256', implode("\0", [
-        (string)($config['site'] ?? ''),
-        (string)($config['url'] ?? ''),
-        (string)($config['theme'] ?? 'default'),
-        (string)($config['locale'] ?? 'zh-CN'),
-        json_encode($config['seo'] ?? [], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '',
-        theme_asset_signature($theme),
-        (string)$versions['page-shell'], (string)$versions['settings'], (string)$versions['permalink'],
-    ]));
-    $pageCacheKey = 'category-page:v10:'.$pageSize.':'.$id.':'.hash('sha256',public_host_scope()."\0".$categoryCursor."\0".request_raw_path()).':'.$shellVersion.':'.(int)$versions['categories'].':'.(int)$versions['category-feed:'.$id].':'.(int)$versions['extension-read-pages'].':'.(int)$versions['plugins'].':'.(int)$versions['theme-settings:'.$theme];
+        $pageCacheKey = 'category-page:v10:'.$pageSize.':'.$id.':'.hash('sha256',public_host_scope()."\0".$categoryCursor."\0".request_raw_path()).':'.page_shell_signature($config, $theme, $versions).':'.(int)$versions['categories'].':'.(int)$versions['category-feed:'.$id].':'.(int)$versions['extension-read-pages'].':'.(int)$versions['plugins'].':'.(int)$versions['theme-settings:'.$theme];
     } else {
-        header('Cache-Control: private, no-store');
-        header('X-LiteBBS-Page-Cache: BYPASS; reason='.($anonymous && empty($cookies[session_name()]) ? 'request' : 'session'));
+        page_cache_bypass($anonymous && empty($cookies[session_name()]) ? 'request' : 'session');
     }
     if ($cachePage && ($cachedPage = page_cache_read($pageCacheKey, 120, true, page_cache_stale_seconds())) !== null) {
         $html = (string)($cachedPage[0] ?? '');
@@ -4800,13 +4979,18 @@ if (preg_match('~^/(?:c/(\d+)|category-(\d+)(?:-(\d+))?)$~', $path, $match)) {
         foreach ($rows as $topic) $body .= topic_feed_item_html($topic, $viewer, 'category', false);
         return $body.extension_slot('category.feed.after', $categoryView).$paginationHtml;
     });
-    if ($cachePage) ob_start();
+    ob_start();
     page($category['title'].($displayPage > 1 ? ' · 第 '.$displayPage.' 页' : ''), $body, $category['description'], true);
+    $html = (string)ob_get_clean();
     if ($cachePage) {
-        $html = (string)ob_get_clean();
         $etag = page_cache_etag($html);
         page_cache_write($pageCacheKey, [$html, $etag], 120, page_cache_stale_seconds());
         if (page_cache_respond($html, $versions, 'MISS', $etag)) echo $html;
+    } else {
+        if ($viewer !== null && !extension_dynamic_read_page('category')) {
+            user_mirror_store(request_raw_path(), page_cache_etag($html), $html, user_mirror_versions(['category-feed:'.$id, 'categories']));
+        }
+        echo $html;
     }
     return;
 }
@@ -4909,7 +5093,7 @@ function register_application_routes(\LiteBBS\Framework\Router $router): void
     });
     $router->add(['GET', 'POST'], '~^/admin/(?:themes|plugins)$~', $backend);
     $router->add(['GET', 'POST'], '~^/admin/scanner$~', $backend);
-    $router->add(['GET', 'POST'], '~^/admin/(?:users|settings|content)$~', $backend);
+    $router->add(['GET', 'POST'], '~^/admin/(?:users|users/edit|settings|content)$~', $backend);
     $router->add(['GET', 'POST'], '~^/admin/reports$~', $backend);
     $router->add(['GET', 'POST'], '~^/admin/audit$~', $backend);
     $router->add(['GET', 'POST'], '~^/messages$~', $handler('messages.php', 'handle_messages'));
@@ -5494,6 +5678,7 @@ final class PrivateMessageService
             return $id;
         });
         \invalidate_user_cache($recipientId);
+        \invalidate_user_cache($senderId);
         return $messageId;
     }
 }

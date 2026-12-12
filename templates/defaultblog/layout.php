@@ -18,13 +18,16 @@ $shortcuts = [
     ['/search', '发现', '✦'],
     [$user ? '/new' : '/register', $user ? '发帖' : '加入', '➤'],
 ];
-$categoryBarHtml = '';
 // Total unread notifications + private messages for the ☰ menu badge. Uses the
 // framework's cached unread_counts (10s cache); anonymous users skip it entirely.
 $unreadTotal = 0;
 if ($user && function_exists('unread_counts')) {
     try { $uc = unread_counts((int)$user['id']); $unreadTotal = (int)($uc[0] ?? 0) + (int)($uc[1] ?? 0); } catch (\Throwable $e) { $unreadTotal = 0; }
 }
+// Navigation categories feed the home shortcuts, the category bar and the
+// mobile 分区 sheet, so resolve them on every page (the sheet opens anywhere).
+$categories = [];
+preg_match_all('~<a class="nav-item(?: active)?" href="(/c/[0-9]+)"><span>([^<]*)</span></a>~', $left, $categories, PREG_SET_ORDER);
 if ($isFeedPage) {
     // The core category feed (app/core.php) emits topic cards as a bare stream
     // with no <section class="topic-feed"> wrapper, unlike the home feed in
@@ -34,9 +37,6 @@ if ($isFeedPage) {
         $body = preg_replace('~(?=<article class="topic topic-feed-item)~', '<section class="topic-feed topic-grid" aria-label="主题列表">', $body, 1);
         $body = preg_replace('~(</article>)(?!.*</article>)~s', '$1</section>', $body);
     }
-
-    // Category navigation is shared: home shortcut overrides + the category bar.
-    preg_match_all('~<a class="nav-item(?: active)?" href="(/c/[0-9]+)"><span>([^<]*)</span></a>~', $left, $categories, PREG_SET_ORDER);
 
     if ($isHomeFeed) {
         $startDate = trim($settings['site_start_date'] ?? '');
@@ -53,22 +53,6 @@ if ($isFeedPage) {
         $body = str_replace('<section class="topic-feed" aria-label="主题列表">', '<section class="topic-feed topic-grid" aria-label="主题列表">', $body);
     }
 
-    // Horizontal category bar (Anzhiyu #categoryBar): home only. Category pages
-    // already identify their category via the heading, so the bar is hidden there.
-    if ($isHomeFeed) {
-        $categoryItems = '<div class="catalog-list-item"><a href="/" aria-current="page">首页</a></div>';
-        foreach ($categories as $category) {
-            $catName = html_entity_decode($category[2], ENT_QUOTES, 'UTF-8');
-            $categoryItems .= '<div class="catalog-list-item"><a href="'.e($category[1]).'">'.e($catName).'</a></div>';
-        }
-        $categoryItems .= '<div class="catalog-list-item category-bar-more"><a href="#forum-categories">更多</a></div>';
-        $publishHref = $user ? '/new' : '/login';
-        $categoryBarHtml = '<div id="categoryBar"><div id="category-bar" class="category-bar"><div id="catalog-bar">'
-            .'<div id="catalog-list">'.$categoryItems.'</div>'
-            .'<a class="category-bar-publish" href="'.$publishHref.'">发布</a>'
-            .'</div></div></div>';
-    }
-
     // One batched, index-backed query: fetch the first-post body_html for every
     // topic in the feed and derive a per-post cover + excerpt. Runs only on a
     // page-cache miss (anonymous) or for signed-in viewers; never N+1. Any
@@ -81,7 +65,8 @@ if ($isFeedPage) {
         if ($feedIds) {
             $inList = implode(',', $feedIds);
             try {
-                $mediaRows = h('SELECT p.topic_id, p.body_html FROM posts p WHERE p.status="normal" AND p.id IN ('
+                // Only the first 1200 bytes are needed for cover + excerpt.
+                $mediaRows = h('SELECT p.topic_id, SUBSTR(p.body_html,1,1200) AS body_html FROM posts p WHERE p.status="normal" AND p.id IN ('
                     .'SELECT MIN(p2.id) FROM posts p2 WHERE p2.status="normal" AND p2.topic_id IN ('.$inList.') GROUP BY p2.topic_id)')->fetchAll();
                 foreach ($mediaRows as $mediaRow) {
                     $tid = (int)$mediaRow['topic_id'];
@@ -91,6 +76,13 @@ if ($isFeedPage) {
                         || preg_match('~<img\b[^>]*\bsrc\s*=\s*["\']([^"\']+)["\']~i', $html, $imgMatch)) {
                         $cover = $imgMatch[1];
                     }
+                    // Hidden-tag bodies are only visible after login/reply/purchase;
+                    // drop them before excerpting, including tags cut by the 1200-byte limit.
+                    $html = preg_replace(
+                        ['~\[(rihide|wm_login|wm_reply)\b[^\]]*\].*?(?:\[/\1\]|$)~is', '~\[/?(?:rihide|wm_login|wm_reply)\b[^\]]*\]~i'],
+                        '',
+                        $html
+                    );
                     $text = trim(preg_replace('~\s+~u', ' ', html_entity_decode(strip_tags($html), ENT_QUOTES | ENT_HTML5, 'UTF-8')));
                     $excerpt = '';
                     if ($text !== '') {
@@ -106,13 +98,12 @@ if ($isFeedPage) {
         }
     }
 
-    // Decorate the core feed card into an Anzhiyu-style cover card. Shared by
-    // home and category feeds so both surfaces render identical cards. The core
+    // Decorate the core feed card into a cover card (same shape as maxpro's
+    // "封面图文卡片"): first post image on the left, title + excerpt + meta on the
+    // right, whole card clickable. Shared by home and category feeds. The core
     // emits `<article class="topic topic-feed-item" data-topic-id="N">` and may
-    // append a title suffix, so match tolerantly: an extra attribute or suffix
-    // must never disable the cover. The topic id is read from data-topic-id;
-    // the title href is passed through verbatim (any permalink shape, already
-    // HTML-escaped by the core, so it never contains a raw double quote).
+    // append a title suffix, so match tolerantly. The title href is passed
+    // through verbatim (any permalink shape, already HTML-escaped by the core).
     $coverIndex = 0;
     $body = preg_replace_callback(
         '~<article class="topic topic-feed-item( is-pinned)?"[^>]*\bdata-topic-id="([0-9]+)"[^>]*>'
@@ -136,8 +127,11 @@ if ($isFeedPage) {
                 $coverClass .= ' cover-hue-'.($topicId % 12);
             }
             $excerptHtml = ($media !== null && $media['excerpt'] !== '') ? '<div class="content">'.$media['excerpt'].'</div>' : '';
-            return '<article class="topic topic-feed-item recent-post-item'.$pinned.'" data-topic-id="'.$topicId.'">'
-                .'<a class="post_cover left" href="'.e($topicUrl).'" tabindex="-1" aria-hidden="true">'
+            $plainTitle = trim(preg_replace('~\s+~u', ' ', html_entity_decode(strip_tags($titleLink), ENT_QUOTES, 'UTF-8')));
+            $hitLabel = e($plainTitle !== '' ? $plainTitle : '查看帖子');
+            return '<article class="topic topic-feed-item recent-post-item feed-cover'.$pinned.'" data-topic-id="'.$topicId.'">'
+                .'<a class="feed-card-hit" href="'.e($topicUrl).'" tabindex="-1" aria-label="'.$hitLabel.'"></a>'
+                .'<a class="post_cover left" href="'.e($topicUrl).'" tabindex="-1" aria-label="'.$hitLabel.'">'
                 .'<img class="'.$coverClass.'" '.$coverAttr.' alt="" loading="'.$loading.'"></a>'
                 .$avatar.'<div class="topic-feed-main recent-post-info"><h2 class="article-title">'.$titleLink.$titleSuffix.'</h2>'
                 .$excerptHtml
@@ -145,6 +139,8 @@ if ($isFeedPage) {
         },
         $body
     ) ?? $body;
+    $body = str_replace('<section class="topic-feed topic-grid"', '<section class="topic-feed topic-grid feed-cover-grid"', $body);
+    $body = str_replace('<section class="topic-feed"', '<section class="topic-feed feed-cover-grid"', $body);
 }
 
 // Extension output from topic.thread.before may precede the core heading; preserve it.
@@ -250,9 +246,6 @@ if ($hasPostHero) {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <link rel="icon" href="<?= e($assets.'512.png') ?>" type="image/png">
-  <?php if ($isHomeFeed && $isFeedPage): ?>
-    <link rel="preload" as="image" href="<?= e($assets.'banner.webp') ?>" fetchpriority="high">
-  <?php endif; ?>
   <?php if ($isFeedPage && $coverIndex > 0): ?>
     <link rel="preload" as="image" href="<?= e($assets.'default_cover.jpg') ?>">
   <?php endif; ?>
@@ -312,14 +305,9 @@ if ($hasPostHero) {
               <path id="gentle-wave" d="M -160 44 c 30 0 58 -18 88 -18 s 58 18 88 18 s 58 -18 88 -18 s 58 18 88 18 v 44 h -352 Z"/>
             </defs>
             <g class="parallax">
-              <use href="#gentle-wave" x="48" y="0">
-                <animateTransform attributeName="transform" type="translate" values="-30 0;30 0;-30 0" keyTimes="0;0.5;1" calcMode="spline" keySplines="0.42 0 0.58 1;0.42 0 0.58 1" dur="24s" begin="-2s" repeatCount="indefinite"/>
-              </use>
-              <use href="#gentle-wave" x="48" y="4">
-                <animateTransform attributeName="transform" type="translate" values="-30 0;30 0;-30 0" keyTimes="0;0.5;1" calcMode="spline" keySplines="0.42 0 0.58 1;0.42 0 0.58 1" dur="30s" begin="-3s" repeatCount="indefinite"/>
-              </use>
+              <use href="#gentle-wave" x="48" y="0"/>
+              <use href="#gentle-wave" x="48" y="4"/>
               <use href="#gentle-wave" x="48" y="8"/>
-              <use href="#gentle-wave" x="48" y="12"/>
             </g>
           </svg>
         </div>
@@ -330,54 +318,21 @@ if ($hasPostHero) {
 
   <?php if ($isHomeFeed && $isFeedPage): ?>
     <div id="home_top">
-      <?php if (($settings['announcement'] ?? '') !== ''): ?>
-        <div id="bbTimeList"><strong>公告</strong><div id="bbtalk"><a href="#forum-announcement"><?= e($settings['announcement']) ?></a></div><a href="#recent-posts" aria-label="查看主题">⟶</a></div>
-      <?php endif; ?>
-      <div id="home_top_content">
-        <div id="home_top_left">
-          <div id="random-banner">
-            <div class="banners-title"><div class="banners-title-big"><?= e($settings['banner_title'] ?? '生活明朗') ?></div><div class="banners-title-big"><?= e($settings['banner_subtitle'] ?? '万物可爱。') ?></div><p class="banners-title-small"><?= e($site) ?></p></div>
-            <div id="skills-tags-group-all" aria-hidden="true">
-              <div class="tags-group-track"><div class="tags-group-wrapper">
-                <?php $iconPairs = [
-                    ['java.jpg', 'docker.png'], ['photoshop.png', 'node.svg'],
-                    ['webpack.png', 'pinia.svg'], ['python.png', 'vite.svg'],
-                    ['flutter.png', 'vue.png'], ['react.svg', 'css3.png'],
-                    ['js.png', 'html.png'], ['git.webp', 'apifox.png'],
-                ]; ?>
-                <?php for ($copy = 0; $copy < 2; $copy++): ?>
-                  <div class="tags-group-sequence">
-                    <?php foreach ($iconPairs as $pair): ?>
-                      <div class="tags-group-icon-pair">
-                        <?php foreach ($pair as $icon): ?>
-                          <span class="tags-group-icon skill-<?= e(pathinfo($icon, PATHINFO_FILENAME)) ?>"><img src="<?= e($assets.'skill-'.$icon) ?>" width="60" height="60" alt=""></span>
-                        <?php endforeach; ?>
-                      </div>
-                    <?php endforeach; ?>
-                  </div>
-                <?php endfor; ?>
-              </div></div>
-            </div>
-            <a id="random-hover" href="#recent-posts">
-              <svg class="banner-plane" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M22 2 2 10l8 3 3 8 9-19Zm-4.4 5.2-5.4 9.5-1.5-3.8 6.9-5.7Z"/></svg>
-              <span class="bannerText">随便逛逛 <svg class="banner-arrow" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
-            </a>
-          </div>
-          <div class="categoryGroup" aria-label="快捷导航">
-            <?php foreach ($shortcuts as [$shortcutUrl, $shortcutText, $shortcutIcon]): ?>
-              <a href="<?= e($shortcutUrl) ?>"><?= e($shortcutText) ?> <i aria-hidden="true"><?= e($shortcutIcon) ?></i></a>
-            <?php endforeach; ?>
-          </div>
+      <div class="cmx-marquee" aria-label="站点头部">
+        <span class="cmx-marquee-sheen" aria-hidden="true"></span>
+        <span class="cmx-orbit-mini" aria-hidden="true">
+          <span class="cmx-orbit-mini-core">BBS</span>
+          <span class="cmx-orbit-mini-ring"><i></i><i></i><i></i><i></i></span>
+        </span>
+        <div class="cmx-marquee-head">
+          <span class="cmx-marquee-kicker"><i aria-hidden="true"></i><?= e($settings['banner_title'] ?? '生活明朗') ?></span>
+          <strong class="cmx-marquee-title"><?= e($settings['banner_subtitle'] ?? '万物可爱。') ?></strong>
         </div>
-        <div id="home_top_right">
-          <div class="topGroup">
-            <a id="todayCard" class="todayCard" href="#recent-posts">
-              <div class="todayCard-info"><div class="todayCard-tips">社区推荐</div><div class="todayCard-title">浏览社区讨论</div></div>
-              <img class="todayCard-cover" src="<?= e($assets.'banner.webp') ?>" width="800" height="450" fetchpriority="high" alt="">
-              <div class="banner-button-group"><span class="banner-button">查看讨论 →</span></div>
-            </a>
-          </div>
-        </div>
+        <ul class="cmx-service-list">
+          <?php foreach ($shortcuts as [$shortcutUrl, $shortcutText, $shortcutIcon]): ?>
+            <li><a href="<?= e($shortcutUrl) ?>"><span class="cmx-service-icon" aria-hidden="true"><?= e($shortcutIcon) ?></span><span class="cmx-service-name"><?= e($shortcutText) ?></span></a></li>
+          <?php endforeach; ?>
+        </ul>
       </div>
     </div>
   <?php endif; ?>
@@ -385,7 +340,7 @@ if ($hasPostHero) {
   <main id="content-inner" class="layout" tabindex="-1">
     <div class="default-main">
       <?= $theme_slots['content_before'] ?? '' ?>
-      <?php if ($isFeedPage): ?><div id="recent-posts" class="recent-posts"><?= $categoryBarHtml ?><?php endif; ?>
+      <?php if ($isFeedPage): ?><div id="recent-posts" class="recent-posts<?= $isHomeFeed ? ' is-home-feed' : '' ?>"><?php endif; ?>
       <?= $body ?>
       <?php if ($isFeedPage): ?></div><?php endif; ?>
       <?= $theme_slots['content_after'] ?? '' ?>
@@ -394,14 +349,11 @@ if ($hasPostHero) {
       <section class="card-widget card-info">
         <div class="card-content">
           <a id="author-info__sayhi" class="author-info__sayhi" href="<?= $user ? '/me' : '/login' ?>"><?= $user ? '欢迎回来' : '你好，很高兴见到你' ?></a>
-          <a class="author-info-avatar" href="/"><img class="avatar-img" src="<?= e($assets.'512.png') ?>" width="118" height="118" alt="<?= e($site) ?>"></a>
-          <p class="author-info__description"><?= e($site) ?><br>分享经验，参与社区讨论。</p>
-          <div class="author-info__bottom-group">
-            <a class="author-info__bottom-group-left" href="/"><strong class="author-info__name"><?= e($site) ?></strong><span class="author-info__desc">社区论坛</span></a>
-            <div class="card-info-social-icons">
-              <a href="/search" aria-label="搜索" title="搜索">⌕</a>
-              <a href="<?= $user ? '/me' : '/register' ?>" aria-label="<?= $user ? '个人中心' : '注册' ?>" title="<?= $user ? '个人中心' : '注册' ?>"><?= $user ? '我' : '＋' ?></a>
-            </div>
+          <span class="author-info__mark" aria-hidden="true"><?= e(function_exists('mb_substr') ? mb_substr(trim((string)$site), 0, 1) : substr(trim((string)$site), 0, 1)) ?></span>
+          <a class="author-info__identity" href="/"><span class="author-info__kicker">社区论坛</span><strong class="author-info__name"><?= e($site) ?></strong><span class="author-info__desc">分享经验，参与社区讨论。</span></a>
+          <div class="card-info-social-icons">
+            <a href="/search" aria-label="搜索" title="搜索"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></svg></a>
+            <a href="<?= $user ? '/me' : '/register' ?>" aria-label="<?= $user ? '个人中心' : '注册' ?>" title="<?= $user ? '个人中心' : '注册' ?>"><?php if ($user): ?><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="3.6"/><path d="M5 20c.9-3.6 3.6-5.4 7-5.4s6.1 1.8 7 5.4"/></svg><?php else: ?><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg><?php endif; ?></a>
           </div>
         </div>
       </section>
@@ -426,6 +378,56 @@ if ($hasPostHero) {
         <section class="card-widget card-tags" id="forum-categories">
           <nav class="card-tag-cloud" aria-label="讨论分区"><a href="/">全部讨论</a><?= $left ?></nav>
         </section>
+        <?php
+        $archiveMonths = [];
+        if (function_exists('cached')) {
+            try {
+                $archiveLabels = ['', '一月', '二月', '三月', '四月', '五月', '六月', '七月', '八月', '九月', '十月', '十一月', '十二月'];
+                // 归档是全表 GROUP BY（substr 无法走索引）。若挂到 topics 版本键，
+                // 每发一帖都会让下一个页面重算全表；侧栏允许 5 分钟延迟，改用纯 TTL 键。
+                // 过期后先返回旧值，由八分之一的请求在单飞锁内重建，避免整页卡在全表扫描上。
+                $archiveRows = cached('maxpro:sidebar:archive:v2', 300, static fn(): array => [h('SELECT substr(created_at,1,7) AS ym, COUNT(*) AS total FROM topics WHERE status="normal" GROUP BY ym ORDER BY ym DESC LIMIT 8')->fetchAll()], 3600)[0] ?? [];
+                foreach ($archiveRows as $archiveRow) {
+                    $archiveYm = (string)($archiveRow['ym'] ?? '');
+                    $archiveMonth = (int)substr($archiveYm, 5, 2);
+                    if ($archiveMonth < 1 || $archiveMonth > 12) continue;
+                    $archiveMonths[] = [$archiveLabels[$archiveMonth].' '.substr($archiveYm, 0, 4), (int)($archiveRow['total'] ?? 0)];
+                }
+            } catch (Throwable $error) {
+                $archiveMonths = [];
+            }
+        }
+        ?>
+        <?php if ($archiveMonths): ?>
+          <section class="card-widget card-archives" id="aside-archives" aria-labelledby="aside-archives-title">
+            <h2 class="item-headline" id="aside-archives-title">文章归档</h2>
+            <div class="archive-grid">
+              <?php foreach ($archiveMonths as [$archiveLabel, $archiveTotal]): ?>
+                <div class="archive-cell"><span class="archive-label"><?= e($archiveLabel) ?></span><strong class="archive-count"><?= (int)$archiveTotal ?> 篇</strong></div>
+              <?php endforeach; ?>
+            </div>
+          </section>
+        <?php endif; ?>
+        <?php
+        $sidebarTags = [];
+        if (function_exists('cmx_topic_tags_cloud')) {
+            try {
+                $sidebarTags = cmx_topic_tags_cloud(20);
+            } catch (Throwable $error) {
+                $sidebarTags = [];
+            }
+        }
+        ?>
+        <?php if ($sidebarTags): ?>
+          <section class="card-widget card-keywords" id="aside-keywords" aria-labelledby="aside-keywords-title">
+            <h2 class="item-headline" id="aside-keywords-title">热门标签</h2>
+            <div class="tag-cloud">
+              <?php foreach ($sidebarTags as $tag): ?>
+                <span class="tag-chip" title="<?= (int)$tag['count'] ?> 个主题"><?= e($tag['label']) ?></span>
+              <?php endforeach; ?>
+            </div>
+          </section>
+        <?php endif; ?>
         <?php if ($siteDays !== null): ?>
           <section class="card-widget card-webinfo" id="aside-site-info" aria-labelledby="aside-site-info-title">
             <h2 class="item-headline" id="aside-site-info-title">站点统计</h2>
@@ -454,6 +456,41 @@ if ($hasPostHero) {
     </div>
   </footer>
   <div id="rightside"><button type="button" id="theme-mode" aria-label="切换深色模式" title="切换深色模式" hidden>◐</button><a href="#top" aria-label="返回顶部" title="返回顶部">↑</a></div>
+  <?php $cmxDockIsMessages = preg_match('~^/messages\b~', $requestPath) === 1; ?>
+  <?php $cmxDockIsMe = preg_match('~^/(?:me\b|u/)~', $requestPath) === 1; ?>
+  <?php $cmxDockUnreadLabel = $unreadTotal > 99 ? '99+' : (string)$unreadTotal; ?>
+  <nav id="cmx-mobile-dock" class="cmx-mobile-dock" aria-label="手机底部导航">
+    <a class="cmx-dock-item" href="/"<?= $isHomeFeed ? ' aria-current="page"' : '' ?>>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M11.3 3.2a1.1 1.1 0 0 1 1.4 0l7.9 6.9c.2.2.3.5.3.8v8.4c0 1.1-.9 2-2 2h-4.2v-5.2a2.9 2.9 0 0 0-5.8 0v5.2H5.1c-1.1 0-2-.9-2-2v-8.4c0-.3.1-.6.3-.8l7.9-6.9Z"/></svg>
+      <span>首页</span>
+    </a>
+    <a class="cmx-dock-item" href="/" data-cmx-sheet-open aria-haspopup="dialog">
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><rect x="3.6" y="3.6" width="7.4" height="7.4" rx="2.3"/><rect x="13" y="3.6" width="7.4" height="7.4" rx="2.3"/><rect x="3.6" y="13" width="7.4" height="7.4" rx="2.3"/><rect x="13" y="13" width="7.4" height="7.4" rx="2.3"/></svg>
+      <span>分区</span>
+    </a>
+    <a class="cmx-dock-center" href="<?= $user ? '/new' : '/login' ?>" aria-label="发布" title="发布"<?= str_starts_with($requestPath, '/new') ? ' aria-current="page"' : '' ?>>
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><path d="M2.6 20.4 21.5 12 2.6 3.6v6.6l13.2 1.8-13.2 1.8v6.6Z"/></svg>
+    </a>
+    <a class="cmx-dock-item" href="<?= $user ? '/messages' : '/login' ?>"<?= $cmxDockIsMessages ? ' aria-current="page"' : '' ?><?= $unreadTotal > 0 ? ' aria-label="消息，'.$cmxDockUnreadLabel.' 条未读"' : '' ?>>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" clip-rule="evenodd" d="M12 3.3c-5.1 0-9.2 3.5-9.2 7.9 0 2.3 1.2 4.5 3.2 5.9l-.7 3.3a.7.7 0 0 0 1 .8l3.9-2.1c.6.1 1.2.2 1.8.2 5.1 0 9.2-3.6 9.2-8S17.1 3.3 12 3.3Zm-3.2 8.9a1.2 1.2 0 1 1 0-2.4 1.2 1.2 0 0 1 0 2.4Zm6.4 0a1.2 1.2 0 1 1 0-2.4 1.2 1.2 0 0 1 0 2.4Z"/></svg>
+      <span>消息</span>
+      <?php if ($unreadTotal > 0): ?><span class="cmx-dock-badge" aria-hidden="true"><?= $cmxDockUnreadLabel ?></span><?php endif; ?>
+    </a>
+    <a class="cmx-dock-item" href="<?= $user ? '/me' : '/login' ?>"<?= $cmxDockIsMe ? ' aria-current="page"' : '' ?>>
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><circle cx="12" cy="7.6" r="3.8"/><path d="M12 13.2c-4.1 0-7.2 2.2-7.8 5.6-.1.7.4 1.2 1.1 1.2h13.4c.7 0 1.2-.5 1.1-1.2-.6-3.4-3.7-5.6-7.8-5.6Z"/></svg>
+      <span>我的</span>
+    </a>
+  </nav>
+  <dialog class="cmx-category-sheet" id="cmx-category-sheet" aria-labelledby="cmx-category-sheet-title">
+    <div class="cmx-sheet-head">
+      <strong id="cmx-category-sheet-title">讨论分区</strong>
+      <a href="/">全部</a>
+      <button type="button" class="cmx-sheet-close" data-cmx-sheet-close>完成</button>
+    </div>
+    <nav class="cmx-sheet-list" aria-label="讨论分区">
+      <?php if ($categories): ?><?php foreach ($categories as $category): ?><a href="<?= e($category[1]) ?>"<?= $requestPath === $category[1] ? ' aria-current="page"' : '' ?>><span class="cmx-sheet-cat"><?= e(html_entity_decode($category[2], ENT_QUOTES, 'UTF-8')) ?></span></a><?php endforeach; ?><?php else: ?><p class="cmx-sheet-empty">暂无分区</p><?php endif; ?>
+    </nav>
+  </dialog>
   <?= $theme_slots['body_end'] ?? '' ?>
   <?= $plugin_javascripts ?>
 </body>

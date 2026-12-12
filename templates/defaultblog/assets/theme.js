@@ -86,3 +86,22 @@
 
   });
 })();
+
+// Mobile dock 分区 tab: open the category sheet instead of navigating home;
+// without dialog support the anchor keeps working.
+(() => {
+  const ready = (fn) => document.readyState !== 'loading' ? fn() : document.addEventListener('DOMContentLoaded', fn);
+  ready(() => {
+    const sheet = document.getElementById('cmx-category-sheet');
+    const opener = document.querySelector('[data-cmx-sheet-open]');
+    if (!sheet || !opener || typeof sheet.showModal !== 'function') return;
+    opener.addEventListener('click', (event) => {
+      event.preventDefault();
+      sheet.showModal();
+    });
+    sheet.querySelector('[data-cmx-sheet-close]')?.addEventListener('click', () => sheet.close());
+    sheet.addEventListener('click', (event) => {
+      if (event.target === sheet) sheet.close();
+    });
+  });
+})();

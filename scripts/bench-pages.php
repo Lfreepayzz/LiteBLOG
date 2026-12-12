@@ -74,7 +74,7 @@ if (is_array($routing)) {
     $routes['文章页'] = '/t/'.(int)$routing['id'];
     $routes['分区首页'] = '/c/'.(int)$routing['category_id'];
 }
-$routes['主页第2页'] = '/?page=2';
+$routes['主页第2页'] = '/forum-2';
 $routes['搜索页'] = '/search';
 $routes['登录页'] = '/login';
 $routes['静态资源'] = '/assets/index.svg';

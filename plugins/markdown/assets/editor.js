@@ -36,6 +36,135 @@
     if (!copied) throw new Error('copy unavailable');
   };
 
+  const cellText = (cell) => {
+    let value;
+    if (typeof cell === 'string') {
+      value = cell;
+    } else {
+      const clone = cell.cloneNode(true);
+      clone.querySelectorAll('br').forEach((br) => br.replaceWith(' '));
+      value = clone.textContent || '';
+    }
+    return value.replace(/\s+/g, ' ').trim().replace(/\|/g, '\\|');
+  };
+
+  const cellAlign = (cell) => {
+    const align = String(cell.getAttribute('align') || cell.style?.textAlign || '').toLowerCase();
+    return align === 'center' || align === 'right' || align === 'left' ? align : '';
+  };
+
+  const rowsToMarkdown = (rows, aligns = []) => {
+    const columns = Math.max(...rows.map((row) => row.length));
+    if (rows.length < 2 || columns < 2) return null;
+    const normalized = rows.map((row) => {
+      const cells = row.map(cellText);
+      while (cells.length < columns) cells.push('');
+      return cells;
+    });
+    const line = (cells) => '| '.concat(cells.join(' | '), ' |');
+    const separators = Array.from({ length: columns }, (_, index) => {
+      const align = aligns[index] || '';
+      return align === 'center' ? ':---:' : align === 'right' ? '---:' : align === 'left' ? ':---' : '---';
+    });
+    return [line(normalized[0]), '| '.concat(separators.join(' | '), ' |'), ...normalized.slice(1).map(line)].join('\n');
+  };
+
+  const tableFromHtml = (table) => {
+    const all = [...table.rows];
+    if (all.length < 2) return null;
+    const head = table.tHead?.rows[0] || all[0];
+    const expand = (row) => {
+      const cells = [];
+      const aligns = [];
+      for (const cell of row.cells) {
+        const span = Math.min(8, Math.max(1, cell.colSpan || 1));
+        for (let index = 0; index < span; index++) {
+          cells.push(index === 0 ? cell : '');
+          aligns.push(cellAlign(cell));
+        }
+      }
+      return { cells, aligns };
+    };
+    const header = expand(head);
+    const rows = [header.cells];
+    all.forEach((row) => {
+      if (row !== head) rows.push(expand(row).cells);
+    });
+    return rowsToMarkdown(rows, header.aligns);
+  };
+
+  const tableFromClipboardHtml = (html) => {
+    let body;
+    try {
+      body = new DOMParser().parseFromString(html, 'text/html').body;
+    } catch {
+      return null;
+    }
+    const tables = [...body.querySelectorAll('table')].filter((table) => !table.parentElement?.closest('table'));
+    if (!tables.length) return null;
+    const rest = body.cloneNode(true);
+    rest.querySelectorAll('table').forEach((table) => table.remove());
+    if ((rest.textContent || '').replace(/\s+/g, '') !== '') return null;
+    const blocks = [];
+    for (const table of tables) {
+      const markdown = tableFromHtml(table);
+      if (markdown === null) return null;
+      blocks.push(markdown);
+    }
+    return blocks.join('\n\n');
+  };
+
+  const tableFromText = (text) => {
+    const lines = text.replace(/\r\n?/g, '\n').split('\n');
+    const output = [];
+    let changed = false;
+    for (let index = 0; index < lines.length;) {
+      const run = [];
+      let columns = 0;
+      let cursor = index;
+      while (cursor < lines.length) {
+        const line = lines[cursor];
+        if (line.trim() === '' || /^\s/.test(line) || !line.includes('\t')) break;
+        if (/^[|`>#]/.test(line) || /^[-*+]\s/.test(line) || /^\d{1,9}[.)]\s/.test(line)) break;
+        const cells = line.split('\t');
+        if (columns === 0) columns = cells.length;
+        if (cells.length !== columns || columns < 2) break;
+        run.push(cells);
+        cursor++;
+      }
+      if (run.length >= 2) {
+        let rows = run.map((cells) => cells.map((cell) => cell.trim()));
+        if (rows[0].length > 2 && rows.every((cells) => cells[cells.length - 1] === '')) {
+          rows = rows.map((cells) => cells.slice(0, -1));
+        }
+        const markdown = rowsToMarkdown(rows);
+        if (markdown !== null) {
+          if (output.length && output[output.length - 1].trim() !== '') output.push('');
+          output.push(markdown);
+          if (cursor < lines.length && lines[cursor].trim() !== '') output.push('');
+          changed = true;
+          index = cursor;
+          continue;
+        }
+      }
+      output.push(lines[index]);
+      index++;
+    }
+    return changed ? output.join('\n') : null;
+  };
+
+  const pasteMarkdown = (textarea, markdown) => {
+    const start = textarea.selectionStart;
+    const end = textarea.selectionEnd;
+    const before = textarea.value.slice(0, start);
+    const after = textarea.value.slice(end);
+    const lead = before === '' || before.endsWith('\n\n') ? '' : before.endsWith('\n') ? '\n' : '\n\n';
+    const trail = after === '' || after.startsWith('\n\n') ? '' : after.startsWith('\n') ? '\n' : '\n\n';
+    textarea.setRangeText(lead + markdown + trail, start, end, 'end');
+    textarea.focus();
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+
   const enhanceCodeBlocks = (root = document) => {
     root.querySelectorAll('.markdown-body pre').forEach((pre) => {
       if (pre.parentElement?.classList.contains('markdown-code-block')) return;
@@ -151,7 +280,7 @@
 
     const help = document.createElement('div');
     help.className = 'markdown-editor-help';
-    help.textContent = '支持 Markdown：Ctrl+B 粗体，Ctrl+I 斜体，Ctrl+K 链接。';
+    help.textContent = '支持 Markdown：Ctrl+B 粗体，Ctrl+I 斜体，Ctrl+K 链接；网页或表格软件的表格可直接粘贴。';
     editor.append(toolbar, help, preview);
     mount.replaceWith(editor);
     textarea.addEventListener('input', () => {
@@ -164,6 +293,25 @@
       if (event.key.toLowerCase() === 'b') { event.preventDefault(); insert(textarea, '**', '**', '粗体文本'); }
       if (event.key.toLowerCase() === 'i') { event.preventDefault(); insert(textarea, '*', '*', '斜体文本'); }
       if (event.key.toLowerCase() === 'k') { event.preventDefault(); insert(textarea, '[', '](https://example.com)', '链接文字'); }
+    });
+    textarea.addEventListener('paste', (event) => {
+      const data = event.clipboardData;
+      if (!data) return;
+      const html = data.getData('text/html');
+      if (html) {
+        const markdown = tableFromClipboardHtml(html);
+        if (markdown !== null) {
+          event.preventDefault();
+          pasteMarkdown(textarea, markdown);
+          return;
+        }
+      }
+      const text = data.getData('text/plain');
+      const markdown = text ? tableFromText(text) : null;
+      if (markdown !== null) {
+        event.preventDefault();
+        pasteMarkdown(textarea, markdown);
+      }
     });
   };
 

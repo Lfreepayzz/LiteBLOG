@@ -13,9 +13,7 @@ declare(strict_types=1);
  * final indexing task is awaited so "indexed" means "queryable".
  */
 if (PHP_SAPI !== 'cli') { http_response_code(403); exit("CLI only\n"); }
-if (version_compare(PHP_VERSION, '8.1.0', '<')) exit("PHP 8.1+ is required.\n");
-require (string)realpath(__DIR__."/..").'/app/kernel.php';
-if (!is_file(config_file())) exit("Database configuration is missing.\n");
+require __DIR__.'/worker-bootstrap.php';
 
 $fresh = in_array('--fresh', $argv, true);
 $batch = 500;
