@@ -165,7 +165,7 @@ if ($hasPostHero) {
     if (preg_match('~\bdata-topic-id="([0-9]+)"~', $postHeading[1], $postTopicIdMatch)) {
         $postTopicId = $postTopicIdMatch[1];
     }
-    [, , $postCategory, $postState, $postTitle, $postEdit, $postMeta] = $postHeading;
+    [, , , $postState, $postTitle, $postEdit, $postMeta] = $postHeading;
     $postTimes = [];
     $postStats = preg_replace_callback('~<time\b[^>]*>[^<]*</time>~', static function (array $date) use (&$postTimes): string {
         $postTimes[] = $date[0];
@@ -292,7 +292,6 @@ if ($hasPostHero) {
     <?php if ($hasPostHero): ?>
       <div id="post-hero"<?= $postTopicId !== '' ? ' data-topic-id="'.e($postTopicId).'"' : '' ?>>
         <div id="post-info">
-          <div id="post-firstinfo" class="topic-heading-topline"><?= $postState ?><?= $postCategory ?></div>
           <h1 class="post-title"><?= $postTitle ?></h1>
           <?php if ($postEdit !== '' || $postActions !== ''): ?>
             <div class="topic-actions" role="group" aria-label="主题操作"><?= $postEdit ?><?= $postActions ?></div>
