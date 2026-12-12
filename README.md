@@ -21,7 +21,7 @@ LiteBLOG 是一个轻量 PHP + MySQL/ 博客/论坛程序，提供主题讨论�
 - 扩展市场清单签名需要 `openssl`。在线更新通过 PHP 的 HTTPS 流读取 GitHub，需启用 `allow_url_fopen` 和 OpenSSL 支持。
 - HTTP 或 HTTPS Web 站点（生产环境建议使用 HTTPS）
 
-登录状态（300 次/页，单位 ms）
+## 登录状态（300 次/页，单位 ms）
 
 | 页面 | SQLite p50 / p95 / p99 | MySQL p50 / p95 / p99 |
 | --- | --- | --- |
