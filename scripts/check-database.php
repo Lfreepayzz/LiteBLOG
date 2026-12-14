@@ -199,7 +199,7 @@ try {
         return ['page_size'=>$pageSize, 'homepage_rows'=>count($home), 'category_rows'=>count($category), 'page_25_rows'=>count($page25), 'page_25_reference_matches'=>true, 'topic_first_diagnostic_matches'=>true];
     });
     $check('notification_plans', static function () use ($pdo, $site, $assert, $explain): array {
-        $core = (string)file_get_contents($site.'/app/core.php');
+        $core = file_get_contents($site.'/app/core.php')."\n".file_get_contents($site.'/scripts/runtime-account.php');
         $sql = 'SELECT n.id,n.actor_id,n.topic_id,n.post_id,n.kind,n.read_at,n.created_at,u.username,t.title FROM notifications n JOIN users u ON u.id=n.actor_id LEFT JOIN topics t ON t.id=n.topic_id LEFT JOIN categories c ON c.id=t.category_id WHERE n.user_id=? AND (n.kind="message" OR (n.kind LIKE "plugin.%" AND (n.topic_id IS NULL OR (t.status="normal" AND c.is_visible=1))) OR (t.status="normal" AND c.is_visible=1)) ORDER BY n.created_at DESC,n.id DESC LIMIT 30';
         $assert(str_contains($core, $sql), 'Notification SQL changed; update the audit query from production.');
         $start = hrtime(true);

@@ -4,7 +4,7 @@ declare(strict_types=1);
 require_once __DIR__.'/version.php';
 
 /**
- * Versioned, single-file trusted plugin runtime.
+ * Versioned trusted plugin runtime.
  * This is the only supported plugin entry point for web, admin, install, and CLI.
  */
 
@@ -278,68 +278,38 @@ const LITEBBS_HOOK_REGISTRY_VERSION = 5;
 
 function extension_hook_registry(): array
 {
-    static $hooks = [
+    static $surfaces;
+    if ($surfaces !== null) return $surfaces;
+    $html = ['version'=>1,'strict'=>false,'return'=>'html'];
+    $htmlV2 = ['version'=>2,'strict'=>false,'return'=>'html'];
+    $read = array_fill_keys(ReadSelection::SURFACES, ['version'=>1,'strict'=>true,'return'=>'id_list_or_null']);
+    $surfaces = [
         'boot'=>[
             'request.start'=>['version'=>1,'strict'=>true,'return'=>'void'],
         ],
         'slot'=>[
-            'head.assets'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'navigation.primary'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'page.content.before'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'page.content.after'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'login.form.fields.after'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'login.form.after'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'register.form.fields.after'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'register.form.after'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'member.profile.form.after'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'page.main.before'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'page.main.after'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'page.header.after'=>['version'=>2,'strict'=>false,'return'=>'html'],
-            'page.footer.before'=>['version'=>2,'strict'=>false,'return'=>'html'],
-            'sidebar.sections'=>['version'=>2,'strict'=>false,'return'=>'html'],
-            'footer.before'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'body.end'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'home.feed.before'=>['version'=>2,'strict'=>false,'return'=>'html'],
-            'home.feed.after'=>['version'=>2,'strict'=>false,'return'=>'html'],
-            'category.header.after'=>['version'=>2,'strict'=>false,'return'=>'html'],
-            'category.feed.before'=>['version'=>2,'strict'=>false,'return'=>'html'],
-            'category.feed.after'=>['version'=>2,'strict'=>false,'return'=>'html'],
-            'topic.create.fields'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'topic.create.sidebar'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'topic.edit.fields'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'topic.edit.sidebar'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'topic.header.after'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'topic.actions.after'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'topic.thread.before'=>['version'=>2,'strict'=>false,'return'=>'html'],
-            'topic.thread.after'=>['version'=>2,'strict'=>false,'return'=>'html'],
-            'post.before'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'reply.create.fields'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'reply.create.sidebar'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'reply.edit.fields'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'reply.edit.sidebar'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'reply.form.after'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'post.edit.fields'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'post.edit.form.after'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'profile.header.after'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'profile.content.after'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'post.after-body'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'post.after'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'admin.head'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'admin.navigation'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'admin.content.before'=>['version'=>1,'strict'=>false,'return'=>'html'],
-            'admin.content.after'=>['version'=>1,'strict'=>false,'return'=>'html'],
+            ...array_fill_keys([
+                'head.assets','navigation.primary','page.content.before','page.content.after',
+                'login.form.fields.after','login.form.after','register.form.fields.after','register.form.after',
+                'member.profile.form.after','page.main.before','page.main.after',
+            ], $html),
+            ...array_fill_keys(['page.header.after','page.footer.before','sidebar.sections'], $htmlV2),
+            'footer.before'=>$html,
+            'body.end'=>$html,
+            ...array_fill_keys(['home.feed.before','home.feed.after','category.header.after','category.feed.before','category.feed.after'], $htmlV2),
+            ...array_fill_keys(['topic.create.fields','topic.create.sidebar','topic.edit.fields','topic.edit.sidebar','topic.header.after','topic.actions.after'], $html),
+            ...array_fill_keys(['topic.thread.before','topic.thread.after'], $htmlV2),
+            ...array_fill_keys([
+                'post.before','reply.create.fields','reply.create.sidebar','reply.edit.fields','reply.edit.sidebar',
+                'reply.form.after','post.edit.fields','post.edit.form.after','profile.header.after','profile.content.after',
+                'post.after-body','post.after','admin.head','admin.navigation','admin.content.before','admin.content.after',
+            ], $html),
         ],
         'middleware'=>[
             'request.before'=>['version'=>1,'strict'=>true,'return'=>'response_or_null'],
         ],
-        'preload'=>[
-            'home.feed.items'=>['version'=>1,'strict'=>false,'return'=>'void'],
-            'category.feed.items'=>['version'=>1,'strict'=>false,'return'=>'void'],
-            'topic.replies'=>['version'=>1,'strict'=>false,'return'=>'void'],
-            'notification.list'=>['version'=>1,'strict'=>false,'return'=>'void'],
-            'post.after-body'=>['version'=>1,'strict'=>false,'return'=>'void'],
-            'post.after'=>['version'=>1,'strict'=>false,'return'=>'void'],
-        ],
+        'preload'=>array_fill_keys(['home.feed.items','category.feed.items','topic.replies','notification.list','post.after-body','post.after'],
+            ['version'=>1,'strict'=>false,'return'=>'void']),
         'renderer'=>[
             'post.markdown'=>['version'=>1,'strict'=>false,'return'=>'html'],
         ],
@@ -350,11 +320,8 @@ function extension_hook_registry(): array
             'view.document'=>['version'=>1,'strict'=>true,'return'=>'html_or_null'],
         ],
         'event'=>[
-            'topic.create.preflight'=>['version'=>1,'strict'=>false,'sync'=>true,'sensitive'=>true,'deprecated_since'=>'1.1'],
-            'topic.created'=>['version'=>1,'strict'=>false,'sync'=>true,'sensitive'=>true,'deprecated_since'=>'1.1'],
-            'post.created'=>['version'=>1,'strict'=>false,'sync'=>true,'sensitive'=>true,'deprecated_since'=>'1.1'],
-            'post.updated'=>['version'=>1,'strict'=>false,'sync'=>true,'sensitive'=>true,'deprecated_since'=>'1.1'],
-            'topic.deleting'=>['version'=>1,'strict'=>false,'sync'=>true,'sensitive'=>true,'deprecated_since'=>'1.1'],
+            ...array_fill_keys(['topic.create.preflight','topic.created','post.created','post.updated','topic.deleting'],
+                ['version'=>1,'strict'=>false,'sync'=>true,'sensitive'=>true,'deprecated_since'=>'1.1']),
             'topic.create.preflight.v2'=>['version'=>2,'strict'=>true,'sync'=>true,'fields'=>['actor_id'=>'int','title'=>'string','body'=>'string','category_id'=>'int','uploads'=>'uploads']],
             'topic.deleting.v2'=>['version'=>2,'strict'=>true,'sync'=>true,'fields'=>['topic_id'=>'int','category_id'=>'int','actor_id'=>'int','post_ids'=>'int_list']],
             'topic.created.v2'=>['version'=>2,'strict'=>true,'sync'=>true,'fields'=>['topic_id'=>'int','post_id'=>'int','actor_id'=>'int','title'=>'string','body'=>'string','category_id'=>'int','uploads'=>'uploads']],
@@ -387,16 +354,10 @@ function extension_hook_registry(): array
             'user.blocked'=>['version'=>1,'strict'=>true,'async'=>true,'fields'=>['actor_id'=>'int','user_id'=>'int']],
             'user.unblocked'=>['version'=>1,'strict'=>true,'async'=>true,'fields'=>['actor_id'=>'int','user_id'=>'int']],
         ],
+        'selection'=>$read,
+        'read_transform'=>$read,
+        'view'=>array_fill_keys(['layout', ...array_keys(theme_view_contracts())], ['version'=>1,'strict'=>true,'return'=>'html_or_null']),
     ];
-    static $surfaces;
-    if ($surfaces === null) {
-        $read = array_fill_keys(ReadSelection::SURFACES, ['version'=>1,'strict'=>true,'return'=>'id_list_or_null']);
-        $surfaces = $hooks + [
-            'selection'=>$read,
-            'read_transform'=>$read,
-            'view'=>array_fill_keys(['layout', ...array_keys(theme_view_contracts())], ['version'=>1,'strict'=>true,'return'=>'html_or_null']),
-        ];
-    }
     return $surfaces;
 }
 
@@ -540,10 +501,19 @@ final class TopicViewController
     }
 }
 
-final class PluginBootRegistrar
+trait PluginRegistryBinding
 {
     private array $registry;
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+
+    public function __construct(private string $id, array &$registry)
+    {
+        $this->registry =& $registry;
+    }
+}
+
+final class PluginBootRegistrar
+{
+    use PluginRegistryBinding;
     public function onRequest(callable $handler, int $priority = 0): void { extension_validate_priority($priority); $this->registry['boot']['request.start'][] = ['plugin'=>$this->id, 'priority'=>$priority, 'handler'=>$handler]; }
 }
 
@@ -607,8 +577,7 @@ final class PluginContext
 
 final class PluginServiceRegistrar
 {
-    private array $registry;
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
     public function replace(string $service, callable $factory, int $priority = 0): void { $this->add($service, 'replace', $factory, $priority); }
     public function decorate(string $service, callable $decorator, int $priority = 0): void { $this->add($service, 'decorate', $decorator, $priority); }
     private function add(string $service, string $mode, callable $factory, int $priority): void
@@ -888,8 +857,7 @@ final class PolicyContext implements ArrayAccess
 
 final class PluginCommandRegistrar
 {
-    private array $registry;
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
     public function filter(string $command, callable $handler, int $priority = 0): void
     {
         if (!in_array($command, PluginApiCapabilities::COMMANDS, true)) throw new InvalidArgumentException('Unknown plugin command.');
@@ -900,8 +868,7 @@ final class PluginCommandRegistrar
 
 final class PluginPolicyRegistrar
 {
-    private array $registry;
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
     public function allow(string $ability, callable $handler, int $priority = 0): void
     {
         if (!in_array($ability, PluginApiCapabilities::POLICIES, true)) throw new InvalidArgumentException('Unknown plugin policy.');
@@ -929,8 +896,7 @@ final class NavigationLink
 
 final class PluginNavigationRegistrar
 {
-    private array $registry;
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
 
     public function add(NavigationLink $link): void
     {
@@ -997,8 +963,7 @@ final class PostActionProvider
 
 final class PluginPostViewRegistrar
 {
-    private array $registry;
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
     public function decorate(callable $handler, int $priority = 0): void
     {
         if ($priority < -1000 || $priority > 1000) throw new InvalidArgumentException('Invalid post view priority.');
@@ -1008,8 +973,7 @@ final class PluginPostViewRegistrar
 
 final class PluginPostActionRegistrar
 {
-    private array $registry;
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
     public function add(PostAction $action): void
     {
         extension_validate_post_action($action);
@@ -1040,8 +1004,7 @@ final class TopicListColumn
 
 final class PluginTopicListRegistrar
 {
-    private array $registry;
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
     public function titleSuffix(callable $renderer, int $priority = 0): void
     {
         if ($priority < -1000 || $priority > 1000) throw new InvalidArgumentException('Invalid topic list priority.');
@@ -1081,8 +1044,7 @@ final class PublicProfilePage
 
 final class PluginPublicProfileRegistrar
 {
-    private array $registry;
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
     public function tab(PublicProfileTab $tab): void
     {
         if (!str_starts_with($tab->id, $this->id.'-') || !preg_match('/^[a-z][a-z0-9_-]{0,63}$/', $tab->id) || $tab->label === '' || text_length($tab->label) > 80 || $tab->priority < -1000 || $tab->priority > 1000 || isset($this->registry['public_profile_tabs'][$tab->id])) throw new InvalidArgumentException('Invalid public profile tab.');
@@ -1098,8 +1060,7 @@ final class ProfileTab
 
 final class PluginProfileRegistrar
 {
-    private array $registry;
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
     public function tab(ProfileTab $tab): void
     {
         if (!str_starts_with($tab->id, $this->id.'-') || !preg_match('/^[a-z][a-z0-9_-]{0,63}$/', $tab->id) || $tab->label === '' || text_length($tab->label) > 80 || $tab->priority < -1000 || $tab->priority > 1000 || isset($this->registry['profile_tabs'][$tab->id])) throw new InvalidArgumentException('Invalid profile tab.');
@@ -1125,8 +1086,7 @@ final class NotificationTab
 
 final class PluginNotificationTabRegistrar
 {
-    private array $registry;
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
     public function tab(NotificationTab $tab): void
     {
         if (!str_starts_with($tab->id, $this->id.'-') || !preg_match('/^[a-z][a-z0-9_-]{0,63}$/', $tab->id) || $tab->label === '' || text_length($tab->label) > 80 || $tab->priority < -1000 || $tab->priority > 1000 || isset($this->registry['notification_tabs'][$tab->id])) throw new InvalidArgumentException('Invalid notification tab.');
@@ -1155,8 +1115,7 @@ final class NotificationPresenter
 
 final class PluginNotificationPresenterRegistrar
 {
-    private array $registry;
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
     public function add(NotificationPresenter $presenter): void
     {
         $prefix = 'plugin.'.$this->id.'.';
@@ -1173,8 +1132,7 @@ final class AvatarProvider
 
 final class PluginAvatarRegistrar
 {
-    private array $registry;
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
     public function provide(AvatarProvider $provider): void
     {
         if ($provider->priority < -1000 || $provider->priority > 1000 || isset($this->registry['avatar_providers'][$this->id])) throw new InvalidArgumentException('Invalid avatar provider.');
@@ -1228,8 +1186,7 @@ function extension_seo_canonical_valid(string $url): bool
 
 final class PluginSeoRegistrar
 {
-    private array $registry;
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
     public function contribute(callable $provider, int $priority = 0): void
     {
         if ($priority < -1000 || $priority > 1000 || isset($this->registry['seo_providers'][$this->id])) throw new InvalidArgumentException('Invalid SEO provider.');
@@ -1270,8 +1227,7 @@ final class AuthenticationDecision
 
 final class PluginAuthenticationRegistrar
 {
-    private array $registry;
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
     public function afterPassword(callable $provider, int $priority = 0): void
     {
         if ($priority < -1000 || $priority > 1000 || isset($this->registry['authentication_providers'][$this->id])) throw new InvalidArgumentException('Invalid authentication provider.');
@@ -1516,53 +1472,48 @@ function extension_public_profile_page(array $entry, PublicProfilePageRequest $r
     }
 }
 
+final class PluginCommandPipeline
+{
+    public static function apply(string $command, ContentDraft|UserProfileDraft|PostUpdateDraft|DeleteRequest $draft, array $context): object
+    {
+        extension_runtime_load(null, 'commands', $command);
+        $type = $draft::class;
+        foreach (extension_registry()['commands'][$command] ?? [] as $entry) {
+            if (extension_plugin_degraded($entry['plugin'])) continue;
+            $next = extension_critical_callback($entry['plugin'], 'command.'.$command, $entry['handler'], [$draft, $context], 1);
+            if ($next === null) continue;
+            if ($next === false && $draft instanceof DeleteRequest) fail(403, '插件拒绝此删除操作');
+            if (!$next instanceof $type) throw new RuntimeException(match ($type) {
+                ContentDraft::class => 'Plugin command filter must return ContentDraft or null.',
+                UserProfileDraft::class => 'Plugin profile command filter must return UserProfileDraft or null.',
+                PostUpdateDraft::class => 'Plugin update command filter must return PostUpdateDraft or null.',
+                DeleteRequest::class => 'Plugin delete command filter must return DeleteRequest, false, or null.',
+            });
+            $draft = $next;
+        }
+        return $draft;
+    }
+}
+
 function extension_apply_command(string $command, ContentDraft $draft, array $context): ContentDraft
 {
-    extension_runtime_load(null, 'commands', $command);
-    foreach (extension_registry()['commands'][$command] ?? [] as $entry) {
-        if (extension_plugin_degraded($entry['plugin'])) continue;
-        $next = extension_critical_callback($entry['plugin'], 'command.'.$command, $entry['handler'], [$draft, $context], 1);
-        if ($next !== null && !$next instanceof ContentDraft) throw new RuntimeException('Plugin command filter must return ContentDraft or null.');
-        if ($next instanceof ContentDraft) $draft = $next;
-    }
-    return $draft;
+    return PluginCommandPipeline::apply($command, $draft, $context);
 }
 
 function extension_apply_profile_command(UserProfileDraft $draft, array $context): UserProfileDraft
 {
-    extension_runtime_load(null, 'commands', 'user.profile.update');
-    foreach (extension_registry()['commands']['user.profile.update'] ?? [] as $entry) {
-        if (extension_plugin_degraded($entry['plugin'])) continue;
-        $next = extension_critical_callback($entry['plugin'], 'command.user.profile.update', $entry['handler'], [$draft, $context], 1);
-        if ($next !== null && !$next instanceof UserProfileDraft) throw new RuntimeException('Plugin profile command filter must return UserProfileDraft or null.');
-        if ($next instanceof UserProfileDraft) $draft = $next;
-    }
-    return $draft;
+    return PluginCommandPipeline::apply('user.profile.update', $draft, $context);
 }
 
 function extension_apply_update_command(string $command, PostUpdateDraft $draft, array $context): PostUpdateDraft
 {
     if (!in_array($command, PluginApiCapabilities::UPDATE_COMMANDS, true)) throw new InvalidArgumentException('Unknown update command.');
-    extension_runtime_load(null, 'commands', $command);
-    foreach (extension_registry()['commands'][$command] ?? [] as $entry) {
-        if (extension_plugin_degraded($entry['plugin'])) continue;
-        $next = extension_critical_callback($entry['plugin'], 'command.'.$command, $entry['handler'], [$draft, $context], 1);
-        if ($next !== null && !$next instanceof PostUpdateDraft) throw new RuntimeException('Plugin update command filter must return PostUpdateDraft or null.');
-        if ($next instanceof PostUpdateDraft) $draft = $next;
-    }
-    return $draft;
+    return PluginCommandPipeline::apply($command, $draft, $context);
 }
 
 function extension_apply_delete_command(DeleteRequest $request, array $context): DeleteRequest
 {
-    extension_runtime_load(null, 'commands', 'post.delete');
-    foreach (extension_registry()['commands']['post.delete'] ?? [] as $entry) {
-        if (extension_plugin_degraded($entry['plugin'])) continue;
-        $next = extension_critical_callback($entry['plugin'], 'command.post.delete', $entry['handler'], [$request, $context], 1);
-        if ($next === false) fail(403, '插件拒绝此删除操作');
-        if ($next !== null && !$next instanceof DeleteRequest) throw new RuntimeException('Plugin delete command filter must return DeleteRequest, false, or null.');
-        if ($next instanceof DeleteRequest) $request = $next;
-    }
+    $request = PluginCommandPipeline::apply('post.delete', $request, $context);
     if ($request->targetType !== (string)($context['target_type'] ?? '') || $request->targetId !== (int)($context['target_id'] ?? 0) || !in_array($request->mode, ['soft', 'permanent'], true) || text_length($request->reason) > 255) throw new RuntimeException('Plugin delete command returned an invalid request.');
     return $request;
 }
@@ -1815,9 +1766,7 @@ function extension_render_links(string $surface, ?array $viewer = null, array $v
 
 final class PluginRouteRegistrar
 {
-    private array $registry;
-
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
 
     public function add(string|array $methods, string $pattern, callable $handler, array $options = []): void
     {
@@ -1840,9 +1789,7 @@ final class PluginRouteRegistrar
 
 final class PluginRequestRegistrar
 {
-    private array $registry;
-
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
 
     public function before(callable $handler, int $priority = 0): void
     {
@@ -1853,9 +1800,7 @@ final class PluginRequestRegistrar
 
 final class PluginSlotRegistrar
 {
-    private array $registry;
-
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
 
     public function add(string $slot, callable $renderer, int $priority = 0): void
     {
@@ -1868,9 +1813,7 @@ final class PluginSlotRegistrar
 
 final class PluginEventRegistrar
 {
-    private array $registry;
-
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
 
     public function listen(string $event, callable $listener): void
     {
@@ -1883,9 +1826,7 @@ final class PluginEventRegistrar
 /** Namespaced, manifest-declared plugin-to-plugin events. */
 final class PluginSignalRegistrar
 {
-    private array $registry;
-
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
 
     public function emit(string $signal, array $payload = []): void
     {
@@ -1904,9 +1845,7 @@ final class PluginSignalRegistrar
 
 final class PluginPreloadRegistrar
 {
-    private array $registry;
-
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
 
     public function add(string $slot, callable $loader): void
     {
@@ -1918,9 +1857,7 @@ final class PluginPreloadRegistrar
 
 final class PluginAssetRegistrar
 {
-    private array $registry;
-
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
 
     public function css(string $path, array $pages = ['all']): void
     {
@@ -1950,9 +1887,7 @@ final class PluginAssetRegistrar
 
 final class PluginContentRegistrar
 {
-    private array $registry;
-
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
 
     public function markdown(callable $renderer, int $priority = 0): void
     {
@@ -1963,9 +1898,7 @@ final class PluginContentRegistrar
 
 final class PluginFilterRegistrar
 {
-    private array $registry;
-
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
 
     public function add(string $filter, callable $handler, int $priority = 0): void
     {
@@ -1978,9 +1911,7 @@ final class PluginFilterRegistrar
 
 final class PluginSettings
 {
-    private array $registry;
-
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
 
     public function get(): array { return $this->registry['plugins'][$this->id]['config'] ?? []; }
 
@@ -2552,8 +2483,10 @@ function extension_runtime_load(?string $onlyPlugin = null, ?string $hookKind = 
     static $loaded = [];
     $registry =& extension_registry();
     $runtimePlugins = extension_runtime_plugins();
-    $enabled = $hookKind === null ? $runtimePlugins : extension_candidate_plugins($hookKind, $hook);
-    
+    if (!$runtimePlugins || ($onlyPlugin !== null && isset($loaded[$onlyPlugin]))) return $registry['plugins'];
+    $enabled = $hookKind === null || $hook === null ? $runtimePlugins : extension_candidate_plugins($hookKind, $hook);
+    if (!$enabled) return $registry['plugins'];
+
     $root = LITEBBS_ROOT.'/plugins/';
     $registryChanged = false;
     foreach ($enabled as $record) {
@@ -2577,10 +2510,10 @@ function extension_runtime_load(?string $onlyPlugin = null, ?string $hookKind = 
             $manifestAssets = extension_manifest_assets($manifest) ?? [];
             extension_manifest_admin_path($manifest, $id);
             extension_manifest_public_route_prefix($manifest);
-            $declaredSignals = extension_manifest_signals($manifest, $id);
-            $declaredCommands = extension_manifest_named_capabilities($manifest, 'commands', PluginApiCapabilities::COMMANDS);
-            $declaredPolicies = extension_manifest_named_capabilities($manifest, 'policies', PluginApiCapabilities::POLICIES);
-            $declaredServices = extension_manifest_services($manifest);
+            $declaredHooks['signals'] = extension_manifest_signals($manifest, $id)['subscribes'];
+            $declaredHooks['commands'] = extension_manifest_named_capabilities($manifest, 'commands', PluginApiCapabilities::COMMANDS);
+            $declaredHooks['policies'] = extension_manifest_named_capabilities($manifest, 'policies', PluginApiCapabilities::POLICIES);
+            $declaredHooks['services'] = extension_manifest_services($manifest);
             $declaredExtensions = extension_manifest_extension_flags($manifest);
             require_once $entryFile;
             $plugin = new $class();
@@ -2596,13 +2529,12 @@ function extension_runtime_load(?string $onlyPlugin = null, ?string $hookKind = 
             if ($bootOutput !== '') throw new RuntimeException('Plugin boot must not produce output.');
             foreach ($declaredHooks as $key => $declared) {
                 $registered = array_keys($temporary[$key]);
-                if (array_diff($registered, $declared) || array_diff($declared, $registered)) throw new RuntimeException('Plugin '.$key.' registrations must exactly match its manifest declaration.');
+                if ($registered === $declared) continue;
+                if (array_diff($registered, $declared) || array_diff($declared, $registered)) {
+                    $label = ['signals'=>'signal','commands'=>'command','policies'=>'policy','services'=>'service'][$key] ?? $key;
+                    throw new RuntimeException('Plugin '.$label.' registrations must exactly match its manifest declaration.');
+                }
             }
-            $registeredSignals = array_keys($temporary['signals']);
-            if (array_diff($registeredSignals, $declaredSignals['subscribes']) || array_diff($declaredSignals['subscribes'], $registeredSignals)) throw new RuntimeException('Plugin signal registrations must exactly match its manifest declaration.');
-            if (array_diff(array_keys($temporary['commands']), $declaredCommands) || array_diff($declaredCommands, array_keys($temporary['commands']))) throw new RuntimeException('Plugin command registrations must exactly match its manifest declaration.');
-            if (array_diff(array_keys($temporary['policies']), $declaredPolicies) || array_diff($declaredPolicies, array_keys($temporary['policies']))) throw new RuntimeException('Plugin policy registrations must exactly match its manifest declaration.');
-            if (array_diff(array_keys($temporary['services']), $declaredServices) || array_diff($declaredServices, array_keys($temporary['services']))) throw new RuntimeException('Plugin service registrations must exactly match its manifest declaration.');
             foreach (PluginApiCapabilities::EXTENSION_FLAGS as $extension) {
                 $registered = $extension === 'post_actions' ? !empty($temporary['post_actions']) || !empty($temporary['post_action_providers']) : ($extension === 'topic_lists' ? !empty($temporary['topic_title_suffixes']) || !empty($temporary['topic_list_columns']) : !empty($temporary[$extension]));
                 if ((bool)$declaredExtensions[$extension] !== $registered) throw new RuntimeException('Plugin '.$extension.' registrations must match its manifest declaration.');
@@ -2615,9 +2547,11 @@ function extension_runtime_load(?string $onlyPlugin = null, ?string $hookKind = 
             }
             foreach ($temporary as $key => $registrations) {
                 if ($key === 'plugins' || !$registrations) continue;
-                if (isset($declaredHooks[$key]) || in_array($key, ['signals','commands','policies','services'], true)) foreach ($registrations as $slot => $entries) $registry[$key][$slot] = array_merge($registry[$key][$slot] ?? [], $entries);
-                elseif ($key === 'navigation_links') foreach ($temporary[$key] as $surface => $entries) $registry[$key][$surface] = array_merge($registry[$key][$surface] ?? [], $entries);
-                else $registry[$key] = array_merge($registry[$key], $registrations);
+                if (isset($declaredHooks[$key]) || $key === 'navigation_links') {
+                    foreach ($registrations as $slot => $entries) $registry[$key][$slot] = array_merge($registry[$key][$slot] ?? [], $entries);
+                } else {
+                    $registry[$key] = array_merge($registry[$key], $registrations);
+                }
             }
             $registry['plugins'][$id] = ['manifest'=>$manifest, 'plugin'=>$plugin, 'config'=>$config];
             $registryChanged = true;
@@ -3231,124 +3165,14 @@ const LITEBBS_PLUGIN_LIFECYCLE_LOCK = 'litebbs:plugin-lifecycle';
 
 function plugin_apply_migrations(PDO $pdo,string $id,string $pluginDirectory,array $manifest,?callable $logger=null,?bool $enabledAfter=null,bool $allowPending=false,bool $approvedByAdmin=false): array
 {
-    if (!$approvedByAdmin) plugin_require_trusted_execution();
-    if(!preg_match('/\A[a-z][a-z0-9_-]{1,31}\z/',$id)||($manifest['id']??'')!==$id||!preg_match('/\A\d+\.\d+\.\d+\z/',(string)($manifest['version']??'')))throw new RuntimeException('Plugin manifest is invalid.');
-    if (is_link($pluginDirectory) || is_link($pluginDirectory.'/migrations')) throw new RuntimeException('Plugin migration directories cannot be symbolic links.');
-    extension_validate_directory($pluginDirectory,'plugin',$id);
-    $migrationDirectory=$pluginDirectory.'/migrations';
-    $files=is_dir($migrationDirectory)?glob($migrationDirectory.'/*.php'):[];
-    if ($files === false) throw new RuntimeException('Cannot list plugin migrations.');
-    sort($files,SORT_STRING);
-    $lockName=LITEBBS_PLUGIN_LIFECYCLE_LOCK;
-    $lock=$pdo->prepare('SELECT GET_LOCK(?,30)');$lock->execute([$lockName]);
-    if(!(bool)$lock->fetchColumn())throw new RuntimeException('Could not acquire plugin migration lock.');
-    $applied=[];
-    try{
-        $existing = $pdo->prepare('SELECT name,version,enabled FROM plugins WHERE name=?');
-        $existing->execute([$id]);
-        $registration = $existing->fetch(PDO::FETCH_ASSOC);
-        if ($registration && $registration['name'] !== $id) throw new RuntimeException('Plugin ID does not match its database registration.');
-        if ($registration && version_compare($manifest['version'], $registration['version'], '<')) throw new RuntimeException('Plugin downgrades are not supported.');
-        $prefix = 'plg_'.str_replace('-', '_', $id).'_';
-        $tables = $manifest['database_tables'] ?? [];
-        if (!is_array($tables)) throw new RuntimeException('Plugin database table declaration is invalid.');
-        foreach ($tables as $table) {
-            if (!is_string($table) || strlen($table) > 64 || !preg_match('/\A'.preg_quote($prefix, '/').'[a-z][a-z0-9_]*\z/', $table)) throw new RuntimeException('Plugin database table declaration is invalid.');
-        }
-
-        $recorded = $pdo->prepare('SELECT migration_id,checksum FROM plugin_migrations WHERE plugin_name=?');
-        $recorded->execute([$id]);
-        $checksums = $recorded->fetchAll(PDO::FETCH_KEY_PAIR);
-        // An explicit admin upgrade is the trust boundary for a changed migration
-        // file: the migration is already applied and will not run again, so refresh
-        // its ledger checksum instead of blocking the upgrade forever.
-        $rebased = [];
-        $allowChecksumRebase = $approvedByAdmin && $registration && version_compare((string)$manifest['version'], (string)$registration['version'], '>');
-        $pending = [];
-        foreach ($files as $file) {
-            $migrationId = basename($file, '.php');
-            if (strlen($migrationId) > 128 || !preg_match('/\A\d{8}_\d{4}_[a-z0-9_]+\z/', $migrationId)) throw new RuntimeException('Invalid migration file: '.basename($file));
-            $relative = 'migrations/'.basename($file);
-            $resolved = extension_secure_runtime_file($pluginDirectory, $relative);
-            $source = $resolved === null ? false : file_get_contents($resolved);
-            if (!is_string($source)) throw new RuntimeException('Cannot read migration: '.$migrationId);
-            $checksum = hash('sha256', $source);
-            if (isset($checksums[$migrationId])) {
-                if (!hash_equals($checksums[$migrationId], $checksum)) {
-                    if (!$allowChecksumRebase) throw new RuntimeException('Applied migration checksum changed: '.$migrationId);
-                    error_log('plugin migration checksum re-baselined: '.$id.'/'.$migrationId);
-                    $rebased[$migrationId] = $checksum;
-                }
-                continue;
-            }
-            extension_validate_migration_source($source, $relative, $prefix);
-            $pending[$migrationId] = [$resolved, $checksum];
-        }
-        if ($pending && !$approvedByAdmin) throw new RuntimeException('Pending migrations require administrator approval.');
-
-        $targetEnabled = $enabledAfter ?? (bool)($registration['enabled'] ?? false);
-        // Do not disable an existing plugin until its pending migrations have
-        // completed. A failed upgrade must leave the previously working state intact.
-        $register=$pdo->prepare('INSERT INTO plugins(name,version,enabled,config_json,installed_at) VALUES(?,?,0,JSON_OBJECT(),UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE name=VALUES(name)');
-        $register->execute([$id,(string)$manifest['version']]);
-        foreach($pending as $migrationId => [$file, $checksum]){
-            // Migrations execute as trusted PHP code before their returned SQL is checked.
-            $currentChecksum = hash_file('sha256', $file);
-            if (!is_string($currentChecksum) || !hash_equals($checksum, $currentChecksum)) throw new RuntimeException('Migration changed before execution: '.$migrationId);
-            $statements=require $file;
-            $executedChecksum=hash_file('sha256',$file);if(!is_string($executedChecksum)||!hash_equals($checksum,$executedChecksum))throw new RuntimeException('Migration changed while being executed: '.$migrationId);
-            if(!is_array($statements)||!$statements||array_filter($statements,static fn(mixed $sql):bool=>!is_string($sql)||trim($sql)===''))throw new RuntimeException('Migration must return non-empty SQL statement array: '.$migrationId);
-            $executableStatements = [];
-            foreach($statements as $sql){
-                $normalized=preg_replace('/\s+/',' ',trim($sql));
-                if(!is_string($normalized)||str_contains($normalized,';')||preg_match('~/\*|--|#~',$normalized)||preg_match('/\b(?:DROP|RENAME|TRUNCATE|GRANT|REVOKE|LOAD DATA|INTO OUTFILE|INTO DUMPFILE)\b/i',$normalized))throw new RuntimeException('Plugin migration contains an unsafe SQL statement: '.$migrationId);
-                $ownedTable = '(?:'.preg_quote($prefix,'/').'[a-z][a-z0-9_]*)';
-                $isCreateTable = preg_match('/^CREATE TABLE\s+(?:IF NOT EXISTS\s+)?`?('.$ownedTable.')`?\s*\(/i',$normalized,$targetCreate) === 1;
-                $isAddColumn = preg_match('/^ALTER TABLE\s+`?('.$ownedTable.')`?\s+ADD(?: COLUMN)?\s+`?(?!INDEX\b|KEY\b|PRIMARY\b|UNIQUE\b|FULLTEXT\b|CONSTRAINT\b|FOREIGN\b|CHECK\b)[a-z][a-z0-9_]{0,63}`?\s+/i',$normalized,$targetColumn) === 1;
-                $isCreateIndex = preg_match('/^CREATE (?:UNIQUE )?INDEX\s+`?[a-z][a-z0-9_]{0,63}`?\s+ON\s+`?('.$ownedTable.')`?\s*\(/i',$normalized,$targetIndex) === 1;
-                if (!$isCreateTable && !$isAddColumn && !$isCreateIndex) throw new RuntimeException('Plugin migration may only create a table, add a column, or create an index on a plugin-owned table: '.$migrationId);
-                $migrationTable = $isCreateTable ? ($targetCreate[1] ?? '') : ($isAddColumn ? ($targetColumn[1] ?? '') : ($targetIndex[1] ?? ''));
-                if (!in_array($migrationTable, $tables, true)) throw new RuntimeException('Migration changes an undeclared table: '.$migrationId);
-                preg_match_all('/\bREFERENCES\s+`?([a-zA-Z0-9_]+)`?/i',$normalized,$references);
-                foreach($references[1]??[] as $identifier)if(!str_starts_with(strtolower($identifier),$prefix))throw new RuntimeException('Migration references an out-of-scope table: '.$migrationId);
-                $executable = $isCreateTable ? preg_replace('/^\s*CREATE\s+TABLE\s+(?!IF\s+NOT\s+EXISTS\b)/i','CREATE TABLE IF NOT EXISTS ',$sql,1) : $sql;
-                $object = null;
-                if ($isAddColumn && preg_match('/^ALTER TABLE\s+`?'.$ownedTable.'`?\s+ADD(?: COLUMN)?\s+`?((?!INDEX\b|KEY\b|PRIMARY\b|UNIQUE\b|FULLTEXT\b|CONSTRAINT\b|FOREIGN\b|CHECK\b)[a-z][a-z0-9_]{0,63})`?\s+/i', $normalized, $objectMatch)) $object = $objectMatch[1];
-                if ($isCreateIndex && preg_match('/^CREATE (?:UNIQUE )?INDEX\s+`?([a-z][a-z0-9_]{0,63})`?\s+ON\s+/i', $normalized, $objectMatch)) $object = $objectMatch[1];
-                $executableStatements[] = ['sql'=>is_string($executable) ? $executable : $sql, 'table'=>$migrationTable, 'object'=>$object, 'type'=>$isAddColumn ? 'column' : ($isCreateIndex ? 'index' : 'table')];
-            }
-            $objectExists = $pdo->prepare('SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name=? AND column_name=? UNION ALL SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name=? AND index_name=? LIMIT 1');
-            foreach ($executableStatements as $statement) {
-                if ($statement['type'] !== 'table') {
-                    $column = $statement['type'] === 'column' ? $statement['object'] : '__none__';
-                    $index = $statement['type'] === 'index' ? $statement['object'] : '__none__';
-                    $objectExists->execute([$statement['table'],$column,$statement['table'],$index]);
-                    if ($objectExists->fetchColumn()) continue;
-                }
-                $pdo->exec($statement['sql']);
-            }
-            $insert=$pdo->prepare('INSERT INTO plugin_migrations(plugin_name,migration_id,checksum,applied_at) VALUES(?,?,?,UTC_TIMESTAMP(6))');$insert->execute([$id,$migrationId,$checksum]);
-            $applied[]=$migrationId;if($logger)$logger($migrationId);
-        }
-        $tableExists=$pdo->prepare('SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=?');
-        foreach($tables as $table){$tableExists->execute([$table]);if(!$tableExists->fetchColumn())throw new RuntimeException('Plugin migration did not create declared table: '.$table);}
-        if ($rebased) {
-            $updateChecksum=$pdo->prepare('UPDATE plugin_migrations SET checksum=? WHERE plugin_name=? AND migration_id=?');
-            foreach ($rebased as $migrationId=>$sum) $updateChecksum->execute([$sum,$id,$migrationId]);
-        }
-        $finish=$pdo->prepare('UPDATE plugins SET version=?,enabled=? WHERE name=?');$finish->execute([(string)$manifest['version'],$targetEnabled?1:0,$id]);
-    }finally{$release=$pdo->prepare('SELECT RELEASE_LOCK(?)');$release->execute([$lockName]);}
-    if ($allowPending) {
-        invalidate('plugin-config:'.$id);
-        extension_invalidate('plugins');
-    }
-    return $applied;
+    require_once __DIR__.'/../scripts/runtime-plugins.php';
+    return LiteBBSPluginLifecycle::migrate($pdo, $id, $pluginDirectory, $manifest, $logger, $enabledAfter, $allowPending, $approvedByAdmin);
 }
 
 function plugin_set_enabled_state(PDO $pdo,string $id,bool $enabled): void
 {
-    $lockName=LITEBBS_PLUGIN_LIFECYCLE_LOCK;$lock=$pdo->prepare('SELECT GET_LOCK(?,30)');$lock->execute([$lockName]);if(!(bool)$lock->fetchColumn())throw new RuntimeException('Could not acquire plugin state lock.');
-    try{$statement=$pdo->prepare('UPDATE plugins SET enabled=? WHERE name=?');$statement->execute([$enabled?1:0,$id]);}finally{$release=$pdo->prepare('SELECT RELEASE_LOCK(?)');$release->execute([$lockName]);}
+    require_once __DIR__.'/../scripts/runtime-plugins.php';
+    LiteBBSPluginLifecycle::setEnabled($pdo, $id, $enabled);
 }
 
 
@@ -3462,110 +3286,32 @@ function extension_dependency_report(string $id, array $manifest, bool $requireE
 
 function extension_plugin_lifecycle(string $id, string $action, bool $preserveData = true, bool $approvedByAdmin = false): void
 {
-    if (!preg_match('/\A[a-z][a-z0-9_-]{1,31}\z/', $id) || !in_array($action, ['install','upgrade','enable','disable','uninstall'], true)) throw new InvalidArgumentException('Invalid plugin lifecycle operation.');
-    if (!h('SELECT GET_LOCK(?,30)', [LITEBBS_PLUGIN_LIFECYCLE_LOCK])->fetchColumn()) throw new RuntimeException('Could not acquire plugin lifecycle lock.');
-    try {
-        extension_apply_plugin_lifecycle($id, $action, $preserveData, $approvedByAdmin);
-    } finally {
-        h('SELECT RELEASE_LOCK(?)', [LITEBBS_PLUGIN_LIFECYCLE_LOCK]);
-    }
+    require_once __DIR__.'/../scripts/runtime-plugins.php';
+    LiteBBSPluginLifecycle::run($id, $action, $preserveData, $approvedByAdmin);
 }
 
 function extension_apply_plugin_lifecycle(string $id, string $action, bool $preserveData, bool $approvedByAdmin): void
 {
-    $directory = LITEBBS_ROOT.'/plugins/'.$id;
-    $manifest = extension_plugin_manifest($id);
-    if (in_array($action, ['install','upgrade','enable'], true)) {
-        if (!is_array($manifest)) throw new RuntimeException('Plugin manifest is unavailable.');
-        extension_validate_directory($directory, 'plugin', $id);
-    }
-    $record = h('SELECT name,version,enabled FROM plugins WHERE name=?', [$id])->fetch() ?: null;
-    if ($record && $record['name'] !== $id) throw new RuntimeException('Plugin ID does not match its database registration.');
-    if ($action === 'install' && $record && (bool)$record['enabled']) throw new RuntimeException('Plugin is already installed.');
-    if (in_array($action, ['upgrade','enable','disable','uninstall'], true) && !$record) throw new RuntimeException('Plugin is not installed.');
-    if ($action === 'install') {
-        $report = extension_dependency_report($id, $manifest, false);
-        if (!$report['ok']) throw new RuntimeException(implode('；', $report['errors']));
-        plugin_apply_migrations(db(), $id, $directory, $manifest, enabledAfter: false, approvedByAdmin: $approvedByAdmin);
-    } elseif ($action === 'upgrade') {
-        if (!version_compare((string)$manifest['version'], (string)$record['version'], '>')) throw new RuntimeException('Upgrade version must be newer than the installed version.');
-        $report = extension_dependency_report($id, $manifest, false);
-        if (!$report['ok']) throw new RuntimeException(implode('；', $report['errors']));
-        plugin_apply_migrations(db(), $id, $directory, $manifest, approvedByAdmin: $approvedByAdmin);
-    } elseif ($action === 'enable') {
-        if ($manifest['version'] !== $record['version']) throw new RuntimeException('Register the deployed version before enabling it.');
-        $report = extension_dependency_report($id, $manifest, true);
-        if (!$report['ok']) throw new RuntimeException(implode('；', $report['errors']));
-        plugin_apply_migrations(db(), $id, $directory, $manifest, enabledAfter: true, approvedByAdmin: $approvedByAdmin);
-    } elseif ($action === 'disable') {
-        extension_disable_plugin($id);
-    } else {
-        if (!$preserveData) {
-            extension_purge_plugin($id, deleteDirectory: false, requireDisabled: is_dir($directory));
-        } else {
-            if ((bool)$record['enabled']) throw new RuntimeException('Uninstall requires the plugin to be disabled first.');
-            h('DELETE FROM extension_jobs WHERE plugin_name=?', [$id]);
-            h('DELETE FROM extension_job_failures WHERE plugin_name=?', [$id]);
-            // Keep the migration ledger so retained tables are not migrated twice.
-            plugin_set_enabled_state(db(), $id, false);
-        }
-    }
-    invalidate('plugin-config:'.$id);
-    extension_invalidate('plugins');
-    audit('plugin.'.$action, 'plugin', null, ['name'=>$id, 'preserve_data'=>$preserveData]);
+    require_once __DIR__.'/../scripts/runtime-plugins.php';
+    LiteBBSPluginLifecycle::apply($id, $action, $preserveData, $approvedByAdmin);
 }
 
 function extension_disable_plugin(string $id): void
 {
-    $dependents = [];
-    foreach (extension_installed_plugin_versions() as $other => $record) {
-        if (!$record['enabled'] || $other === $id) continue;
-        $dependencies = extension_plugin_manifest($other)['dependencies'] ?? null;
-        if (is_array($dependencies) && (array_key_exists($id, $dependencies) || in_array($id, $dependencies, true))) $dependents[] = $other;
-    }
-    if ($dependents) throw new RuntimeException('以下插件仍依赖它：'.implode('、', $dependents));
-    plugin_set_enabled_state(db(), $id, false);
+    require_once __DIR__.'/../scripts/runtime-plugins.php';
+    LiteBBSPluginLifecycle::disable($id);
 }
 
 function extension_plugin_tables_for_purge(string $id, ?string $installedVersion): array
 {
-    $prefix = 'plg_'.str_replace('-', '_', $id).'_';
-    $candidates = h('SELECT table_name AS name, table_type AS type FROM information_schema.tables WHERE table_schema=DATABASE() AND LOWER(LEFT(table_name, ?))=?', [strlen($prefix), $prefix])->fetchAll();
-    if (!$candidates) return [];
-
-    $manifest = extension_plugin_manifest($id);
-    if ($installedVersion === null || ($manifest['schema'] ?? null) !== 1 || ($manifest['id'] ?? null) !== $id || ($manifest['version'] ?? null) !== $installedVersion || !is_array($manifest['database_tables'] ?? null)) {
-        throw new RuntimeException('Cannot verify table ownership without a manifest matching the installed plugin.');
-    }
-
-    $otherPrefixes = [];
-    $known = array_keys(extension_installed_plugin_versions());
-    foreach (new DirectoryIterator(LITEBBS_ROOT.'/plugins') as $directory) {
-        if ($directory->isDir() && !$directory->isDot()) $known[] = $directory->getFilename();
-    }
-    foreach ($known as $other) {
-        if ($other !== $id && preg_match('/\A[a-z][a-z0-9_-]{1,31}\z/', strtolower($other))) $otherPrefixes[] = 'plg_'.str_replace('-', '_', strtolower($other)).'_';
-    }
-    $tables = [];
-    foreach ($candidates as $candidate) {
-        $table = $candidate['name'];
-        foreach ($otherPrefixes as $otherPrefix) {
-            if (str_starts_with(strtolower($table), $otherPrefix)) throw new RuntimeException('Plugin table ownership is ambiguous: '.$table);
-        }
-        if ($candidate['type'] !== 'BASE TABLE' || strlen($table) > 64 || !preg_match('/\A'.preg_quote($prefix, '/').'[a-z][a-z0-9_]*\z/', $table) || !in_array($table, $manifest['database_tables'], true)) {
-            throw new RuntimeException('Cannot verify ownership of plugin database object: '.$table);
-        }
-        $tables[] = $table;
-    }
-    return $tables;
+    require_once __DIR__.'/../scripts/runtime-plugins.php';
+    return LiteBBSPluginLifecycle::tablesForPurge($id, $installedVersion);
 }
 
 function extension_remove_plugin_storage(string $id): void
 {
-    if (!preg_match('/^[a-z][a-z0-9_-]{1,31}$/', $id)) throw new InvalidArgumentException('Invalid plugin ID.');
-    $directory = LITEBBS_ROOT.'/uploads/plugin/'.$id;
-    if (is_dir($directory) || is_link($directory)) remove_tree($directory);
-    if (file_exists($directory) || is_link($directory)) throw new RuntimeException('Plugin storage could not be fully removed.');
+    require_once __DIR__.'/../scripts/runtime-plugins.php';
+    LiteBBSPluginLifecycle::removeStorage($id);
 }
 
 function extension_preprocess_post_markdown(string $markdown, array $context = []): string
@@ -3618,46 +3364,13 @@ function extension_item_callback(string $plugin, string $name, callable $callbac
 
 function extension_purge_plugin(string $id, bool $deleteDirectory = true, bool $requireDisabled = false): void
 {
-    if (!preg_match('/\A[a-z][a-z0-9_-]{1,31}\z/', $id)) throw new InvalidArgumentException('Invalid plugin ID.');
-    if (!h('SELECT GET_LOCK(?,30)', [LITEBBS_PLUGIN_LIFECYCLE_LOCK])->fetchColumn()) throw new RuntimeException('Could not acquire plugin purge lock.');
-    try {
-        $record = h('SELECT name,version,enabled FROM plugins WHERE name=?', [$id])->fetch();
-        if ($record && $record['name'] !== $id) throw new RuntimeException('Plugin ID does not match its database registration.');
-        if ($requireDisabled && !empty($record['enabled'])) throw new RuntimeException('Uninstall requires the plugin to be disabled first.');
-        $tables = extension_plugin_tables_for_purge($id, $record['version'] ?? null);
-        if (!empty($record['enabled'])) extension_disable_plugin($id);
-        if ($tables) h('DROP TABLE '.implode(', ', array_map(static fn(string $table): string => '`'.$table.'`', $tables)));
-        extension_remove_plugin_storage($id);
-        if ($deleteDirectory) {
-            $directory = LITEBBS_ROOT.'/plugins/'.$id;
-            remove_tree($directory);
-            if (file_exists($directory) || is_link($directory)) throw new RuntimeException('Plugin directory could not be fully removed.');
-        }
-        $pdo = db();
-        $pdo->beginTransaction();
-        try {
-            h('DELETE FROM extension_jobs WHERE plugin_name=?', [$id]);
-            h('DELETE FROM extension_job_failures WHERE plugin_name=?', [$id]);
-            h('DELETE FROM plugin_user_field_values WHERE plugin_name=?', [$id]);
-            h('DELETE FROM plugin_search_documents WHERE plugin_name=?', [$id]);
-            h('DELETE FROM plugins WHERE name=?', [$id]);
-            $pdo->commit();
-        } catch (Throwable $error) {
-            if ($pdo->inTransaction()) $pdo->rollBack();
-            throw $error;
-        }
-    } finally {
-        h('SELECT RELEASE_LOCK(?)', [LITEBBS_PLUGIN_LIFECYCLE_LOCK]);
-    }
-    invalidate('plugin-config:'.$id);
-    extension_invalidate('plugins');
-    if ($deleteDirectory) audit('plugin.purged', 'plugin', null, ['name'=>$id]);
+    require_once __DIR__.'/../scripts/runtime-plugins.php';
+    LiteBBSPluginLifecycle::purge($id, $deleteDirectory, $requireDisabled);
 }
 
 final class PluginAdminRegistrar
 {
-    private array $registry;
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
     public function page(string $path, string $title, callable $handler, array $options = []): void
     {
         $pluginPage = preg_match('/^[a-z][a-z0-9_-]{0,63}$/', $path) === 1;
@@ -3719,8 +3432,7 @@ final class PluginForms { public function create(): PluginForm { return new Plug
 
 final class PluginTaskRegistrar
 {
-    private array $registry;
-    public function __construct(private string $id, array &$registry) { $this->registry =& $registry; }
+    use PluginRegistryBinding;
     public function register(string $name, callable $handler, array $options = []): void
     {
         if(!preg_match('/^[a-z][a-z0-9._-]{1,63}$/',$name))throw new InvalidArgumentException('Invalid plugin task name.');
@@ -3750,84 +3462,20 @@ final class PluginTaskContext
 
 function extension_schedule_tasks(?int $timestamp=null): int
 {
-    extension_runtime_load(null, 'tasks', 'registered');$timestamp=$timestamp??time();$scheduled=0;
-    foreach(extension_registry()['tasks'] as $task){$every=(int)($task['every']??0);if($every<60)continue;$bucket=intdiv($timestamp,$every);$key=hash('sha256',$task['plugin'].'|'.$task['name'].'|schedule|'.$bucket);$json=json_encode($task['payload'],JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR);$scheduled+=h('INSERT IGNORE INTO extension_jobs(plugin_name,task_name,idempotency_key,payload_json,available_at,created_at) VALUES(?,?,?,?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))',[$task['plugin'],$task['name'],$key,$json])->rowCount();}
-    return $scheduled;
+    require_once __DIR__.'/../scripts/runtime-jobs.php';
+    return LiteBBSQueueWorker::schedule($timestamp);
 }
 
 function extension_process_jobs(int $limit=100): int
 {
-    extension_schedule_tasks();
-    $done = 0;
-    $db = db();
-    for ($i = 0; $i < max(1, min(1000, $limit)); $i++) {
-        $lockAcquired = false;
-        $db->beginTransaction();
-        try {
-            // Reserve recovery turns even while new work keeps arriving.
-            $ready = 'SELECT id,plugin_name,task_name,idempotency_key,payload_json,attempts FROM extension_jobs WHERE completed_at IS NULL AND lease_until IS NULL AND available_at<=UTC_TIMESTAMP(6) ORDER BY available_at,id LIMIT 1 FOR UPDATE SKIP LOCKED';
-            $expired = 'SELECT id,plugin_name,task_name,idempotency_key,payload_json,attempts FROM extension_jobs WHERE completed_at IS NULL AND lease_until IS NOT NULL AND lease_until<=UTC_TIMESTAMP(6) AND available_at<=UTC_TIMESTAMP(6) ORDER BY lease_until,id LIMIT 1 FOR UPDATE SKIP LOCKED';
-            $recoverFirst = $i % 2 === 0;
-            $job = h($recoverFirst ? $expired : $ready)->fetch();
-            if (!$job) $job = h($recoverFirst ? $ready : $expired)->fetch();
-            if (!$job) { $db->commit(); break; }
-
-            $id = (string)$job['id'];
-            $key = (string)$job['idempotency_key'];
-            // Namespace the lock within MySQL's 64-character limit. Acquire it
-            // before replacing an expired lease that may still be in use.
-            $prefix = 'litebbs:plugin-job:';
-            $lockName = $prefix.substr(hash('sha256', $key), 0, 64 - strlen($prefix));
-            $lockResult = (string)h('SELECT GET_LOCK(?, 0)', [$lockName])->fetchColumn();
-            if ($lockResult === '0') {
-                h('UPDATE extension_jobs SET available_at=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 5 SECOND) WHERE id=?', [$id]);
-                $db->commit();
-                continue;
-            }
-            if ($lockResult !== '1') throw new RuntimeException('Could not acquire plugin job advisory lock.');
-            $lockAcquired = true;
-
-            $task = extension_registry()['tasks'][$job['plugin_name'].'.'.$job['task_name']] ?? null;
-            if (!$task || !h('SELECT 1 FROM plugins WHERE name=? AND enabled=1', [$job['plugin_name']])->fetchColumn()) {
-                h('UPDATE extension_jobs SET completed_at=UTC_TIMESTAMP(6),lease_token=NULL,lease_until=NULL,last_error=? WHERE id=?', ['Task is not registered.', $id]);
-                $db->commit();
-                continue;
-            }
-            $token = bin2hex(random_bytes(32));
-            h('UPDATE extension_jobs SET attempts=attempts+1,lease_token=?,lease_until=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL ? SECOND) WHERE id=?', [$token, $task['lease'], $id]);
-            $attempt = (int)$job['attempts'] + 1;
-            $db->commit();
-
-            try {
-                $payload = json_decode((string)$job['payload_json'], true, 32, JSON_THROW_ON_ERROR);
-                ($task['handler'])($payload, $key, new PluginTaskContext((int)$id, $token, (int)$task['lease']));
-                if (h("UPDATE extension_jobs SET completed_at=UTC_TIMESTAMP(6),lease_token=NULL,lease_until=NULL,last_error='' WHERE id=? AND lease_token=?", [$id, $token])->rowCount() === 1) $done++;
-            } catch (Throwable $error) {
-                $message = text_slice($error->getMessage(), 0, 500);
-                if ($attempt >= $task['retries']) {
-                    $db->beginTransaction();
-                    if (h('UPDATE extension_jobs SET completed_at=UTC_TIMESTAMP(6),lease_token=NULL,lease_until=NULL,last_error=? WHERE id=? AND lease_token=?', [$message, $id, $token])->rowCount() === 1) {
-                        h('INSERT IGNORE INTO extension_job_failures(job_id,plugin_name,task_name,payload_json,attempts,last_error,failed_at) VALUES(?,?,?,?,?,?,UTC_TIMESTAMP(6))', [$id, $job['plugin_name'], $job['task_name'], $job['payload_json'], $attempt, $message]);
-                    }
-                    $db->commit();
-                } else {
-                    h('UPDATE extension_jobs SET available_at=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL LEAST(900,POW(2,attempts)) SECOND),lease_token=NULL,lease_until=NULL,last_error=? WHERE id=? AND lease_token=?', [$message, $id, $token]);
-                }
-            }
-        } catch (Throwable $error) {
-            if ($db->inTransaction()) $db->rollBack();
-            throw $error;
-        } finally {
-            if ($lockAcquired) h('SELECT RELEASE_LOCK(?)', [$lockName]);
-        }
-    }
-    return $done;
+    require_once __DIR__.'/../scripts/runtime-jobs.php';
+    return LiteBBSQueueWorker::process($limit);
 }
 
 function extension_replay_failed_job(int $failureId): void
 {
-    $failure=h('SELECT * FROM extension_job_failures WHERE id=?',[$failureId])->fetch();if(!$failure)throw new RuntimeException('Failed job not found.');
-    $key=hash('sha256','replay|'.$failure['job_id'].'|'.bin2hex(random_bytes(8)));h('INSERT INTO extension_jobs(plugin_name,task_name,idempotency_key,payload_json,available_at,created_at) VALUES(?,?,?,?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))',[$failure['plugin_name'],$failure['task_name'],$key,$failure['payload_json']]);h('UPDATE extension_job_failures SET replayed_at=UTC_TIMESTAMP(6) WHERE id=?',[$failureId]);
+    require_once __DIR__.'/../scripts/runtime-jobs.php';
+    LiteBBSQueueWorker::replay($failureId);
 }
 
 final class PluginMetrics

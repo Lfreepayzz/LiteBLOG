@@ -33,8 +33,13 @@ foreach ([$fixture.'/app', $fixture.'/cache'] as $directory) {
 }
 $coreSource = $mode === 'baseline' ? $root.'/cache/performance-audit/cache-baseline/app/core.php' : $root.'/app/core.php';
 if (!is_file($coreSource)) throw new RuntimeException('Baseline core snapshot is missing; refusing to label current code as baseline.');
-if (!is_file($fixture.'/app/core.php') && !copy($coreSource, $fixture.'/app/core.php')) throw new RuntimeException('Cannot snapshot core.');
+foreach (['core.php', 'version.php', 'mirror.php'] as $file) {
+    $target = $fixture.'/app/'.$file;
+    if (!is_file($target) && !copy(dirname($coreSource).'/'.$file, $target)) throw new RuntimeException('Cannot snapshot '.$file);
+}
 require $fixture.'/app/core.php';
+require $root.'/404.php';
+define('LITEBBS_FRAMEWORK_DISPATCH', true);
 putenv('LITEBBS_REDIS_HOST');
 putenv('LITEBBS_PAGE_CACHE_WAIT_MS=15');
 
@@ -118,9 +123,10 @@ $result = ['php'=>PHP_VERSION, 'backend'=>'file', 'opcache'=>false,
     'contended_503_count'=>$timeouts, 'owner_delay_and_publish'=>cache_benchmark_summary($publishes),
     'warm_16k_read'=>cache_benchmark_summary($warm), 'peak_bytes'=>memory_get_peak_usage(true)];
 
-require $root.'/app/version.php';
-require $root.'/app/plugin.php';
-require $root.'/app/template.php';
+foreach (['plugin.php', 'template.php'] as $file) {
+    if (!copy($root.'/app/'.$file, $fixture.'/app/'.$file)) throw new RuntimeException('Cannot snapshot '.$file);
+    require $fixture.'/app/'.$file;
+}
 $directory = $root.'/templates/defaultbbs';
 $expected = hash_file('sha256', $directory.'/layout.php');
 $legacyVerify = static function (array $package, string $relative): ?string {

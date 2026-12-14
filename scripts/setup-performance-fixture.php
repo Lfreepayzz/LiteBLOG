@@ -81,7 +81,9 @@ foreach (['app', 'assets', 'templates', 'plugins'] as $directory) {
         }
     }
 }
-foreach (['index.php', '404.php', 'database/schema.sql'] as $relative) {
+$modules = glob($root.'/scripts/runtime-*.php');
+fixture_path('cache/performance-audit/site/scripts', true);
+foreach (['index.php', '404.php', 'database/schema.sql', ...array_map(static fn(string $file): string => 'scripts/'.basename($file), $modules)] as $relative) {
     $source = $root.'/'.$relative;
     if (is_link($source) || !is_file($source)) throw new RuntimeException('Missing application input.');
     $destination = fixture_path('cache/performance-audit/site/'.$relative);

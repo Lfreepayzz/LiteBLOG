@@ -91,21 +91,20 @@ final class HtmlMirror
         return $value;
     }
 
-    /**
-     * Serve a stored mirror when it is still valid, then exit; return when it
-     * is not, so the caller falls through to a live render. Both scopes (public
-     * pages and signed-in pages) only differ in label, cache-control source and
-     * TTL bounds, so one reader keeps the guard/version/304 rules identical.
-     *
-     * @param list<string> $securityHeaders
-     */
+    public static function publicTtl(): int
+    {
+        $ttl = getenv('LITEBBS_HTML_MIRROR_TTL');
+        if ($ttl !== false) return max(0, min(120, (int)$ttl));
+        $age = (int)getenv('LITEBBS_PAGE_MAX_AGE');
+        return $age > 0 ? min(120, $age) : 120;
+    }
+
     public static function serve(
         string $file,
         string $label,
         bool $cacheControlFromMeta,
         int $defaultTtl,
-        int $ttlCeil,
-        array $securityHeaders
+        int $ttlCeil
     ): void {
         $stream = @fopen($file, 'rb');
         if ($stream === false) return;
@@ -139,7 +138,6 @@ final class HtmlMirror
         header('Vary: Cookie');
         header('ETag: '.$etag);
         header('X-LiteBBS-Page-Cache: '.$label);
-        foreach ($securityHeaders as $header) header($header);
         $inm = trim((string)($_SERVER['HTTP_IF_NONE_MATCH'] ?? ''));
         if ($inm !== '') {
             foreach (explode(',', $inm) as $candidate) {

@@ -173,13 +173,21 @@ final class ThemePartials
     }
 }
 
+function theme_view_context(?array $package, ?string $theme = null): array
+{
+    $theme ??= $package['name'] ?? 'default';
+    return [
+        'theme_api_version'=>LITEBBS_THEME_VIEW_API_VERSION, 'theme'=>$theme, 'safe'=>$theme,
+        'settings'=>$package === null ? [] : theme_settings($theme), 'partials'=>new ThemePartials($package),
+    ];
+}
+
 function theme_view_variables(string $view, array $variables, ?array $package): array
 {
     $contract=theme_view_contracts()[$view]??null;
     if(!is_array($contract))throw new InvalidArgumentException('Unknown standard theme view.');
     if(array_diff(array_keys($variables),array_keys($contract))||array_diff(array_keys($contract),array_keys($variables)))throw new InvalidArgumentException('Invalid theme variables for '.$view.'.');
-    $theme = $package['name'] ?? 'default';
-    $safe=['theme_api_version'=>LITEBBS_THEME_VIEW_API_VERSION, 'theme'=>$theme, 'safe'=>$theme, 'settings'=>$package === null ? [] : theme_settings($theme), 'partials'=>new ThemePartials($package)];
+    $safe = theme_view_context($package);
     foreach($contract as $name=>$type){$value=$variables[$name];$valid=match($type){'array'=>is_array($value),'nullable_array'=>$value===null||is_array($value),'string'=>is_string($value),'html'=>$value instanceof ThemeTrustedHtml,default=>false};if(!$valid)throw new InvalidArgumentException('Invalid theme variable '.$view.'.'.$name.'.');$safe[$name]=$value;}
     return $safe;
 }
@@ -193,10 +201,7 @@ function theme_render_standard(string $view,array $variables,string|callable $fa
         // settings and partials instead of re-reading configuration.
         $data = $variables;
         if (isset($data['viewer'])) $data['viewer'] = plugin_viewer_summary($data['viewer']);
-        $data['theme_api_version'] = LITEBBS_THEME_VIEW_API_VERSION;
-        $data['theme'] = $data['safe'] = $package['name'] ?? 'default';
-        $data['settings'] = $package === null ? [] : theme_settings($package['name']);
-        $data['partials'] = new ThemePartials($package);
+        $data = array_replace($data, theme_view_context($package));
         $html = extension_view_html($view, $data);
         if ($html !== null) return $html;
     }
@@ -653,13 +658,7 @@ function theme_asset_response(string $theme, string $asset): \LiteBBS\Framework\
     foreach ($package['assets'] as $declared) if ($declared['path'] === $asset) { $entry = $declared; break; }
     $file = $entry === null ? null : extension_secure_runtime_file($package['directory'], 'assets/'.$asset);
     if ($file === null) return new \LiteBBS\Framework\Response('Not Found', 404);
-    $etag = '"'.asset_version($file).'"';
-    $versioned = isset($_GET['v']) && is_string($_GET['v']) && hash_equals(trim($etag, '"'), $_GET['v']);
-    $cacheControl = $versioned ? 'public, max-age=31536000, immutable' : 'public, max-age=0, must-revalidate';
-    if (hash_equals($etag, (string)($_SERVER['HTTP_IF_NONE_MATCH'] ?? ''))) return (new \LiteBBS\Framework\Response('', 304))->header('ETag', $etag)->header('Cache-Control', $cacheControl);
-    $body = file_get_contents($file);
-    if (!is_string($body)) return new \LiteBBS\Framework\Response('Not Found', 404);
-    return (new \LiteBBS\Framework\Response($body))->header('Content-Type', $entry['type'] === 'css' ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8')->header('ETag', $etag)->header('Cache-Control', $cacheControl)->header('X-Content-Type-Options', 'nosniff');
+    return extension_asset_http_response($entry['type'], asset_version($file), static fn() => file_get_contents($file), 'public, max-age=0, must-revalidate');
 }
 
 function template_pagination_fallback(array $pagination): string
@@ -964,12 +963,7 @@ function theme_extension_render_view(string $view, array $variables): string
     if ($package === null) throw new RuntimeException('Theme package unavailable.');
     $file = theme_package_view($package, $view);
     if ($file === null) throw new RuntimeException('Theme view unavailable.');
-    $variables['theme_api_version'] = LITEBBS_THEME_VIEW_API_VERSION;
-    $variables['theme'] = $theme;
-    $variables['safe'] = $theme;
-    $variables['settings'] = theme_settings($theme);
-    $variables['partials'] = new ThemePartials($package);
-    return theme_include_view($file, $variables);
+    return theme_include_view($file, array_replace($variables, theme_view_context($package, $theme)));
 }
 
 function theme_extension_activate(string $theme): void

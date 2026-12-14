@@ -70,6 +70,14 @@ try {
     } finally {
         $state['@page-lock:'.$key] = $owner;
     }
+    unset($state['@page-lock:'.$key]);
+    $state[$key] = ['written'=>time()-16, 'expires'=>time()-1, 'value'=>['stale']];
+    $waitBefore = $state['@cache-wait-ms'] ?? 0;
+    for ($i = 0; $i < 256; $i++) {
+        check_performance(page_cache_read($key, 15, true, 60) === ['stale'], 'A stale contender missed the retained value.');
+    }
+    check_performance(page_cache_was_stale($key) && ($state['@cache-wait-ms'] ?? 0) === $waitBefore, 'A stale contender waited for the owner.');
+    $state['@page-lock:'.$key] = $owner;
     page_cache_write($key, [''], 15);
     reset_request_scoped_cache();
     check_performance(page_cache_read($key, 120) === [''], 'A negative cache entry was lost.');
@@ -176,6 +184,14 @@ $regressions['Cache version order and duplicates'] = static function (): void {
         cache_version($b);
         check_performance(cache_versions([$a, $b, $a, '', null, 7, $b]) === [$a=>17, $b=>17], 'Duplicate version keys were not deduplicated in first-occurrence order.');
         check_performance(cache_versions([]) === [], 'An empty version batch returned entries.');
+        check_performance(cache_version('') === 1, 'An empty version key must return the default generation.');
+        $state =& request_cache_state();
+        $state['123'] = ['value'=>['numeric']];
+        forget_request_cache_entries(['unrelated']);
+        check_performance(isset($state['123']), 'Unrelated invalidation removed a numeric cache key.');
+        forget_request_cache_entries(['123']);
+        check_performance(!isset($state['123']), 'Numeric cache key was not invalidated.');
+        $state['456'] = ['value'=>['numeric']];
     } finally {
         reset_request_scoped_cache();
         foreach ($paths as $path) if (is_file($path)) unlink($path);

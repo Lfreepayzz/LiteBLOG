@@ -1,11 +1,11 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $app = Join-Path $root 'app'
-$expected = @('admin.php', 'core.php', 'kernel.php', 'plugin.php', 'scanner.php', 'share.php', 'template.php', 'update.php', 'version.php')
+$expected = @('admin.php', 'core.php', 'kernel.php', 'mirror.php', 'plugin.php', 'scanner.php', 'share.php', 'template.php', 'update.php', 'version.php')
 $actual = @(Get-ChildItem -LiteralPath $app -File -Filter '*.php' | ForEach-Object Name | Sort-Object)
 
 if ($actual.Count -ne $expected.Count -or (Compare-Object $actual $expected)) {
-    throw 'app must contain exactly admin.php, core.php, kernel.php, plugin.php, scanner.php, share.php, template.php, update.php, and version.php.'
+    throw "Unexpected app file list. Expected: $($expected -join ', ')"
 }
 
 function Require-Text([string]$RelativePath, [string]$Text, [string]$Message) {
@@ -75,7 +75,7 @@ Require-Text 'app/plugin.php' 'function extension_resolve_service' 'Lazy plugin 
 Require-Text 'app/plugin.php' 'final class PluginApiCapabilities' 'Plugin API capability declaration is missing.'
 Require-Text 'app/plugin.php' 'function extension_create_notification' 'Plugin notification creation API is missing.'
 Require-Text 'app/plugin.php' "'topic-view-counter'" 'Topic view counter service contract is missing.'
-Require-Text 'app/plugin.php' 'Pending migrations require administrator approval.' 'Plugin migrations must be approved by an administrator, not a CLI script.'
+Require-Text 'scripts/runtime-plugins.php' 'Pending migrations require administrator approval.' 'Plugin migrations must be approved by an administrator, not a CLI script.'
 Require-Text 'app/plugin.php' 'extension_apply_profile_command' 'Plugin profile command runtime is missing.'
 Require-Text 'app/plugin.php' 'PostUpdateDraft' 'Plugin post update command draft is missing.'
 Require-Text 'app/plugin.php' 'DeleteRequest' 'Plugin delete request contract is missing.'
@@ -115,10 +115,12 @@ Require-Text 'app/plugin.php' 'register.form.fields.after' 'Registration form ex
 Require-Text 'app/plugin.php' 'member.profile.form.after' 'Member profile extension slot is missing.'
 Require-Text 'app/plugin.php' 'CoreReadRepository' 'Plugin core read repository is missing.'
 Require-Text 'app/plugin.php' 'PluginUrlGenerator' 'Plugin URL generator is missing.'
-Require-Text 'app/core.php' "extension_authorize('profile.view'" 'Public profile policy integration is missing.'
-Require-Text 'app/core.php' 'extension_apply_update_command' 'Post update command integration is missing.'
+Require-Text 'scripts/runtime-account.php' "extension_authorize('profile.view'" 'Public profile policy integration is missing.'
+Require-Text 'scripts/runtime-publishing.php' 'extension_apply_update_command' 'Post update command integration is missing.'
 Require-Text 'app/core.php' 'extension_apply_delete_command' 'Delete command integration is missing.'
-Require-Text 'app/core.php' "extension_slot('topic.thread.before'" 'Topic thread-before extension slot is not rendered.'
+Require-Text 'scripts/runtime-discussion.php' "extension_slot('topic.thread.before'" 'Topic thread-before extension slot is not rendered.'
+Require-Text 'scripts/runtime-jobs.php' 'final class LiteBBSQueueWorker' 'Queue implementation is missing.'
+Require-Text 'scripts/runtime-sqlite.php' 'final class DatabaseConnection' 'SQLite implementation is missing.'
 Require-Text 'app/template.php' 'theme_render_standard' 'Template render runtime is missing.'
 Require-Text 'app/template.php' 'theme_render_page' 'Theme page fallback runtime is missing.'
 Require-Text 'app/template.php' 'template_pagination_fallback' 'Template pagination fallback is missing.'

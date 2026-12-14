@@ -610,6 +610,28 @@ final class AdminUserRoleService
     }
 }
 
+function admin_before_cursor(array $query): ?string
+{
+    $before = $query['before'] ?? null;
+    if ($before !== null && (!is_string($before) || !preg_match('/^[1-9][0-9]{0,19}$/D', $before)
+        || (strlen($before) === 20 && strcmp($before, '18446744073709551615') > 0))) fail(400, '分页游标无效');
+    return $before;
+}
+
+function admin_review_list(array &$rows, string $path, array $queues, string $queue, string $label, string $intro, string $empty): array
+{
+    $body = '<p class="admin-intro">'.e($intro).'</p><nav class="dashboard-actions" aria-label="'.e($label).'">';
+    foreach ($queues as $key=>$title) $body .= '<a href="'.$path.'?status='.$key.'"'.($key === $queue ? ' aria-current="page"' : '').'>'.e($title).'</a> ';
+    $body .= '</nav>';
+    if (!$rows) $body .= '<p class="admin-empty">'.e($empty).'</p>';
+    $next = '';
+    if (count($rows) > 100) {
+        array_pop($rows);
+        $next = '<p><a rel="next" href="'.$path.'?status='.$queue.'&amp;before='.e((string)end($rows)['id']).'">加载更早的记录</a></p>';
+    }
+    return [$body, $next];
+}
+
 // ===== admin-reports.php =====
 function handle_admin_reports(\LiteBBS\Framework\Request $request): void
 {
@@ -704,8 +726,7 @@ if ($method === 'POST') {
 $queues = ['open'=>'待处理','reviewed'=>'已处理','dismissed'=>'已驳回'];
 $queue = $request->query['status'] ?? 'open';
 if (!is_string($queue) || !isset($queues[$queue])) fail(400, '举报状态无效');
-$before = $request->query['before'] ?? null;
-if ($before !== null && (!is_string($before) || !preg_match('/^[1-9][0-9]{0,19}$/D', $before) || (strlen($before) === 20 && strcmp($before, '18446744073709551615') > 0))) fail(400, '分页游标无效');
+$before = admin_before_cursor($request->query);
 $rows = h('SELECT r.*,u.username reporter,p.topic_id target_topic_id,target_user.username target_username
     FROM (SELECT id FROM reports WHERE status=?'.($before === null ? '' : ' AND id<CAST(? AS UNSIGNED)').' ORDER BY id DESC LIMIT 101) batch
     JOIN reports r ON r.id=batch.id
@@ -713,12 +734,8 @@ $rows = h('SELECT r.*,u.username reporter,p.topic_id target_topic_id,target_user
     LEFT JOIN posts p ON r.target_type="post" AND p.id=r.target_id
     LEFT JOIN users target_user ON r.target_type="user" AND target_user.id=r.target_id
     ORDER BY batch.id DESC', $before === null ? [$queue] : [$queue, $before])->fetchAll();
-$hasMore = count($rows) > 100;
-if ($hasMore) array_pop($rows);
-$body = '<p class="admin-intro">处理用户提交的主题、回复和用户举报。</p><nav class="dashboard-actions" aria-label="举报状态">';
-foreach ($queues as $key=>$label) $body .= '<a href="/admin/reports?status='.$key.'"'.($key === $queue ? ' aria-current="page"' : '').'>'.e($label).'</a> ';
-$body .= '</nav>';
-if (!$rows) $body .= '<p class="admin-empty">暂无举报记录。</p>';
+[$body, $next] = admin_review_list($rows, '/admin/reports', $queues, $queue, '举报状态',
+    '处理用户提交的主题、回复和用户举报。', '暂无举报记录。');
 foreach ($rows as $row) {
     $targetPath=match($row['target_type']){'topic'=>'/t/'.(int)$row['target_id'],'post'=>((int)($row['target_topic_id']??0)?'/t/'.(int)$row['target_topic_id'].'#p'.(int)$row['target_id']:''),'user'=>((string)($row['target_username']??'')!==''?'/u/'.rawurlencode((string)$row['target_username']):''),default=>''};
     $targetLink=$targetPath!==''?' <a href="'.e($targetPath).'">查看目标</a>':'';
@@ -726,8 +743,7 @@ foreach ($rows as $row) {
     if ($row['status'] === 'open') foreach (['reviewed'=>'标记已处理','dismissed'=>'驳回','remove_target'=>'移除违规目标'] as $status=>$label) $body .= '<form method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="id" value="'.(int)$row['id'].'"><input type="hidden" name="status" value="'.$status.'"><button>'.e($label).'</button></form>';
     $body .= '</div></article>';
 }
-if ($hasMore) $body .= '<p><a rel="next" href="/admin/reports?status='.$queue.'&amp;before='.e((string)end($rows)['id']).'">加载更早的记录</a></p>';
-admin_page('举报审核', $body);
+admin_page('举报审核', $body.$next);
 return;
 }
 
@@ -785,8 +801,7 @@ function handle_admin_market_review(\LiteBBS\Framework\Request $request): void
     $queues = ['pending'=>'待审核', 'approved'=>'已通过', 'rejected'=>'已拒绝', 'revoked'=>'已撤销'];
     $queue = $query['status'] ?? 'pending';
     if (!is_string($queue) || !isset($queues[$queue])) fail(400, '审核状态无效');
-    $before = $query['before'] ?? null;
-    if ($before !== null && (!is_string($before) || !preg_match('/^[1-9][0-9]{0,19}$/D', $before) || (strlen($before) === 20 && strcmp($before, '18446744073709551615') > 0))) fail(400, '分页游标无效');
+    $before = admin_before_cursor($query);
     $rows = h('SELECT m.id,m.title,m.kind,m.package_name,m.version,m.summary,m.manifest_json,m.sha256,
         m.status,m.review_note,u.username,r.username AS reviewer_name
         FROM (SELECT id FROM market_submissions WHERE status=?'.($before === null ? '' : ' AND id<CAST(? AS UNSIGNED)').' ORDER BY id DESC LIMIT 101) batch
@@ -794,12 +809,8 @@ function handle_admin_market_review(\LiteBBS\Framework\Request $request): void
         JOIN users u ON u.id=m.user_id
         LEFT JOIN users r ON r.id=m.reviewer_id
         ORDER BY batch.id DESC', $before === null ? [$queue] : [$queue, $before])->fetchAll();
-    $hasMore = count($rows) > 100;
-    if ($hasMore) array_pop($rows);
-    $body = '<p class="admin-intro">审核仅代表本站信任该代码。获批扩展在安装站点以 PHP 进程权限运行，并非沙箱。</p><nav class="dashboard-actions" aria-label="审核状态">';
-    foreach ($queues as $key=>$label) $body .= '<a href="/admin/market?status='.$key.'"'.($key === $queue ? ' aria-current="page"' : '').'>'.e($label).'</a> ';
-    $body .= '</nav>';
-    if (!$rows) $body .= '<p class="admin-empty">暂无提交记录。</p>';
+    [$body, $next] = admin_review_list($rows, '/admin/market', $queues, $queue, '审核状态',
+        '审核仅代表本站信任该代码。获批扩展在安装站点以 PHP 进程权限运行，并非沙箱。', '暂无提交记录。');
     foreach ($rows as $r) {
         $manifest = json_decode((string)$r['manifest_json'], true);
         $basics = is_array($manifest) ? ' · 清单版本 '.e((string)($manifest['version'] ?? '')).' · 清单 ID '.e((string)($manifest['id'] ?? $manifest['name'] ?? '')) : '';
@@ -807,8 +818,7 @@ function handle_admin_market_review(\LiteBBS\Framework\Request $request): void
         foreach ((['pending'=>['approved'=>'审核通过', 'rejected'=>'拒绝'], 'approved'=>['revoked'=>'撤销公开']][$r['status']] ?? []) as $st=>$label) $body .= '<form method="post" class="inline"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="id" value="'.(int)$r['id'].'"><input type="hidden" name="status" value="'.$st.'"><input name="review_note" maxlength="500" placeholder="审核说明"><button>'.$label.'</button></form>';
         $body .= '</section>';
     }
-    if ($hasMore) $body .= '<p><a rel="next" href="/admin/market?status='.$queue.'&amp;before='.e((string)end($rows)['id']).'">加载更早的记录</a></p>';
-    admin_page('扩展市场审核', $body);
+    admin_page('扩展市场审核', $body.$next);
 }
 
 // ===== admin-extensions-manage.php =====
@@ -1313,16 +1323,13 @@ if ($path === '/admin/content') {
         // Keyset pagination (no OFFSET): every page is an indexed id range.
         // Numbered links are assembled from small adjacent id windows, so each
         // number carries its own exclusive cursor without scanning from the top.
-        $before = $request->query['before'] ?? null;
-        if ($before !== null && (!is_string($before) || !preg_match('/^[1-9][0-9]{0,19}$/D', $before) || (strlen($before) === 20 && strcmp($before, '18446744073709551615') > 0))) fail(400, '分页游标无效');
+        $before = admin_before_cursor($request->query);
         $page = $before === null ? 1 : min(1000000, max(2, (int)($request->query['page'] ?? 2)));
         $pageSize = 20;
         $window = 5;
-        if ($before !== null) {
-            $topics = h('SELECT id,title,is_pinned,is_locked FROM topics WHERE status="normal" AND id<CAST(? AS UNSIGNED) ORDER BY id DESC LIMIT '.($pageSize + 1), [$before])->fetchAll();
-        } else {
-            $topics = h('SELECT id,title,is_pinned,is_locked FROM topics WHERE status="normal" ORDER BY id DESC LIMIT '.($pageSize + 1))->fetchAll();
-        }
+        $topics = h('SELECT id,title,is_pinned,is_locked FROM topics WHERE status="normal"'
+            .($before === null ? '' : ' AND id<CAST(? AS UNSIGNED)').' ORDER BY id DESC LIMIT '.($pageSize + 1),
+            $before === null ? [] : [$before])->fetchAll();
         $hasOlder = count($topics) > $pageSize;
         if ($hasOlder) array_pop($topics);
         $firstId = $topics ? (int)$topics[0]['id'] : 0;
@@ -1605,30 +1612,19 @@ function handle_backend_routes(\LiteBBS\Framework\Request $request): void
 {
     if ($request->path === '/admin/extension-share') { handle_extension_share_create($request); return; }
     if (admin_database_upgrade_handle($request)) return;
-    $file = match ($request->path) {
-        '/admin' => 'admin-dashboard.php',
-        '/admin/categories' => 'admin-categories.php',
-        '/admin/audit' => 'admin-audit.php',
-        '/admin/reports' => 'admin-reports.php',
-        '/admin/themes', '/admin/plugins' => 'admin-extensions-manage.php',
-        '/admin/scanner' => 'admin-acceleration.php',
-        '/admin/users', '/admin/users/edit', '/admin/settings', '/admin/content' => 'admin-users-settings.php',
-        '/admin/market' => 'admin-market-review.php',
-        '/admin/extensions' => 'admin-update.php',
+    if ($request->path === '/admin/extensions') require_once __DIR__.'/update.php';
+    if ($request->path === '/admin/scanner') require_once __DIR__.'/scanner.php';
+    match ($request->path) {
+        '/admin' => handle_admin_dashboard($request),
+        '/admin/categories' => handle_admin_categories($request),
+        '/admin/audit' => handle_admin_audit($request),
+        '/admin/reports' => handle_admin_reports($request),
+        '/admin/themes', '/admin/plugins' => handle_admin_extensions_manage($request),
+        '/admin/scanner' => handle_admin_acceleration_check($request),
+        '/admin/users', '/admin/users/edit', '/admin/settings', '/admin/content' => handle_admin_users_settings($request),
+        '/admin/market' => handle_admin_market_review($request),
+        '/admin/extensions' => handle_admin_program_update($request),
         default => throw new InvalidArgumentException('Unknown administration route.'),
     };
-    $handlers = [
-        'admin-dashboard.php' => 'handle_admin_dashboard',
-        'admin-categories.php' => 'handle_admin_categories',
-        'admin-audit.php' => 'handle_admin_audit',
-        'admin-reports.php' => 'handle_admin_reports',
-        'admin-extensions-manage.php' => 'handle_admin_extensions_manage',
-        'admin-acceleration.php' => 'handle_admin_acceleration_check',
-        'admin-users-settings.php' => 'handle_admin_users_settings',
-        'admin-market-review.php' => 'handle_admin_market_review',
-        'admin-update.php' => 'handle_admin_program_update',
-    ];
-    if ($file === 'admin-update.php') require_once __DIR__.'/update.php';
-    if ($file === 'admin-acceleration.php') require_once __DIR__.'/scanner.php';
-    $handlers[$file]($request);
+
 }

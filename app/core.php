@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 /**
- * Single core file: configuration, framework, public routes, and services.
+ * Core bootstrap, routing, and shared services.
  *
  * EXTENSION BOUNDARY FOR AI AND DEVELOPERS:
  * - Do not modify this file to add plugin or theme extension APIs.
@@ -87,518 +87,51 @@ function write_config(array $config): void
 namespace LiteBBS\Database {
 
 use PDO;
-use PDOException;
-use PDOStatement;
 use RuntimeException;
 
-/**
- * 将框架使用的 MySQL 语法翻译为 SQLite 语法。
- * 仅由 SQLite 连接实例化，MySQL 连接完全不经过该类。
- */
-final class SqlDialect
+final class Migration
 {
-    /** @var array<string,string> 已知表的唯一键，用于改写 ON DUPLICATE KEY UPDATE */
-    private const UPSERT_TARGETS = [
-        'settings'=>'setting_key',
-        'themes'=>'name',
-        'plugins'=>'name',
-        'topic_participants'=>'topic_id,user_id',
-        'notifications'=>'user_id,coalesce_topic_id,kind',
-        'notification_outbox'=>'pending_topic_id,actor_id',
-        'rate_limits'=>'bucket',
-        'plugin_search_documents'=>'plugin_name,document_id',
-        'plugin_user_field_values'=>'plugin_name,field_name,user_id',
-        'permalink_aliases'=>'kind,alias',
-    ];
-
-    /** 出现任一标记才进入改写流程，普通查询零额外开销 */
-    private const MARKERS = [
-        'UTC_TIMESTAMP','INSERT IGNORE','ON DUPLICATE','FOR UPDATE','LOCK IN SHARE',
-        'information_schema','DATABASE()','DATE_ADD','DATE_SUB','GET_LOCK','RELEASE_LOCK',
-        'STRAIGHT_JOIN','SET TRANSACTION','JSON_OBJECT','CREATE TABLE','ALTER TABLE',
-        'FORCE INDEX','USE INDEX','IGNORE INDEX','AS UNSIGNED',
-        'SHOW TABLES','UPDATE ','DELETE ',
-    ];
-
-    /** @var array<string,string> */
-    private array $cache = [];
-
-    /** @var array<string,string> */
-    private array $conflictTargets = [];
-
-    public function __construct(private PDO $connection)
+    public static function run(PDO $pdo, string $name, callable $apply): bool
     {
-    }
-
-    public function translate(string $sql): string
-    {
-        if (isset($this->cache[$sql])) return $this->cache[$sql];
-        $needsRewrite = false;
-        $trimmed = ltrim($sql);
-        if ($trimmed !== '' && $trimmed[0] === '(') {
-            $needsRewrite = true;
-        } else {
-            foreach (self::MARKERS as $marker) {
-                if (stripos($sql, $marker) !== false) { $needsRewrite = true; break; }
+        $lock = $pdo->prepare('SELECT GET_LOCK(?, 5)');
+        $lock->execute([$name]);
+        if (!$lock->fetchColumn()) throw new RuntimeException('数据库优化正在由另一项任务执行，请稍后重试。');
+        try {
+            return $apply($pdo);
+        } finally {
+            try {
+                $pdo->prepare('SELECT RELEASE_LOCK(?)')->execute([$name]);
+            } catch (\Throwable $error) {
+                \cache_error('database migration lock release failed: '.$error->getMessage());
             }
         }
-        if (!$needsRewrite) {
-            if (count($this->cache) < 256) $this->cache[$sql] = $sql;
-            return $sql;
+    }
+
+    public static function record(PDO $pdo, string $version): void
+    {
+        $pdo->prepare('INSERT IGNORE INTO schema_migrations(version,applied_at) VALUES(?,UTC_TIMESTAMP(6))')->execute([$version]);
+    }
+
+    public static function replaceSqliteIndex(PDO $pdo, string $index, string $create): void
+    {
+        $owned = !$pdo->inTransaction();
+        if ($owned) $pdo->beginTransaction();
+        try {
+            $pdo->exec('DROP INDEX IF EXISTS "'.str_replace('"', '""', $index).'"');
+            $pdo->exec($create);
+            if ($owned) $pdo->commit();
+        } catch (\Throwable $error) {
+            if ($owned && $pdo->inTransaction()) $pdo->rollBack();
+            throw $error;
         }
-        $translated = $this->rewrite($sql);
-        if (count($this->cache) < 256) $this->cache[$sql] = $translated;
-        return $translated;
-    }
-
-    private function rewrite(string $sql): string
-    {
-        $sql = $this->rewriteCompoundSelect($sql);
-        $sql = preg_replace('/^\s*SET\s+TRANSACTION\s+ISOLATION\s+LEVEL\s+[A-Z ]+\s*$/i', 'SELECT 1', $sql) ?? $sql;
-        $sql = $this->rewriteJoinedWrites($sql);
-        $sql = $this->rewriteInsertIgnore($sql);
-        $sql = $this->rewriteUpsert($sql);
-        $sql = str_ireplace(
-            ['information_schema.statistics','information_schema.columns','information_schema.tables'],
-            [
-                "(SELECT m.tbl_name AS table_name, m.name AS index_name, 'main' AS table_schema FROM sqlite_master m WHERE m.type='index') AS information_schema_statistics",
-                "(SELECT m.name AS table_name, p.name AS column_name, 'main' AS table_schema FROM sqlite_master m JOIN pragma_table_info(m.name) p WHERE m.type='table') AS information_schema_columns",
-                "(SELECT name AS table_name, 'BASE TABLE' AS table_type, 'main' AS table_schema FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%') AS information_schema_tables",
-            ],
-            $sql
-        );
-        $sql = str_ireplace('DATABASE()', "'main'", $sql);
-        $sql = preg_replace('/\bUTC_TIMESTAMP\s*(?:\(\s*\d*\s*\))?/i', 'CURRENT_TIMESTAMP', $sql) ?? $sql;
-        $sql = $this->rewriteDateMath($sql, 'DATE_ADD', '+');
-        $sql = $this->rewriteDateMath($sql, 'DATE_SUB', '-');
-        $sql = preg_replace('/\bFOR\s+UPDATE\s+SKIP\s+LOCKED\b/i', '', $sql) ?? $sql;
-        $sql = preg_replace('/\bFOR\s+UPDATE\b/i', '', $sql) ?? $sql;
-        $sql = preg_replace('/\bLOCK\s+IN\s+SHARE\s+MODE\b/i', '', $sql) ?? $sql;
-        $sql = preg_replace('/\b(?:FORCE|USE|IGNORE)\s+INDEX\s*\([^)]*\)/i', '', $sql) ?? $sql;
-        $sql = preg_replace('/\bSTRAIGHT_JOIN\b/i', 'JOIN', $sql) ?? $sql;
-        $sql = preg_replace('/\bJSON_OBJECT\s*\(\s*\)/i', "'{}'", $sql) ?? $sql;
-        $sql = preg_replace('/CAST\(\s*(.+?)\s+AS\s+UNSIGNED\s*\)/i', 'CAST($1 AS INTEGER)', $sql) ?? $sql;
-        $sql = $this->rewriteDeleteWithLimit($sql);
-        $sql = $this->rewriteShowTables($sql);
-        $sql = $this->rewriteDdl($sql);
-        return trim($sql);
-    }
-
-    /**
-     * MySQL 允许 (SELECT …) UNION (SELECT …)；SQLite 不接受首段括号，
-     * 改写为派生表形式以保留各分支的 ORDER BY/LIMIT。
-     */
-    private function rewriteCompoundSelect(string $sql): string
-    {
-        $trimmed = ltrim($sql);
-        $offset = strlen($sql) - strlen($trimmed);
-        if ($trimmed === '' || $trimmed[0] !== '(') return $sql;
-        $arms = [];
-        $separators = [];
-        $position = $offset;
-        while (isset($sql[$position]) && $sql[$position] === '(') {
-            $end = $this->matchingParenthesis($sql, $position);
-            if ($end === null) return $sql;
-            $arms[] = trim(substr($sql, $position + 1, $end - $position - 1));
-            $position = $end + 1;
-            while (isset($sql[$position]) && ctype_space($sql[$position])) ++$position;
-            if (stripos(substr($sql, $position, 5), 'UNION') !== 0) break;
-            $position += 5;
-            $separator = 'UNION';
-            if (stripos(substr($sql, $position, 4), ' ALL') === 0) {
-                $separator = 'UNION ALL';
-                $position += 4;
-            }
-            $separators[] = $separator;
-            while (isset($sql[$position]) && ctype_space($sql[$position])) ++$position;
-        }
-        if (count($arms) < 2) return $sql;
-        $tail = trim(substr($sql, $position));
-        $rewritten = 'SELECT * FROM ('.$arms[0].')';
-        foreach (array_slice($arms, 1) as $index => $arm) {
-            $rewritten .= ' '.$separators[$index].' SELECT * FROM ('.$arm.')';
-        }
-        return $tail === '' ? $rewritten : $rewritten.' '.$tail;
-    }
-
-    private function matchingParenthesis(string $sql, int $open): ?int
-    {
-        $depth = 0;
-        $length = strlen($sql);
-        for ($index = $open; $index < $length; ++$index) {
-            if ($sql[$index] === '(') ++$depth;
-            elseif ($sql[$index] === ')' && --$depth === 0) return $index;
-        }
-        return null;
-    }
-
-    private function rewriteInsertIgnore(string $sql): string
-    {
-        if (stripos($sql, 'INSERT IGNORE') === false) return $sql;
-        return preg_replace('/\bINSERT\s+IGNORE\s+INTO\b/i', 'INSERT OR IGNORE INTO', $sql) ?? $sql;
-    }
-
-    private function rewriteUpsert(string $sql): string
-    {
-        if (stripos($sql, 'ON DUPLICATE KEY UPDATE') === false) return $sql;
-        if (!preg_match('/^\s*INSERT\s+(?:OR\s+IGNORE\s+)?INTO\s+`?([A-Za-z0-9_]+)`?/i', $sql, $insert)) return $sql;
-        $target = $this->conflictTarget(strtolower($insert[1]));
-        return preg_replace_callback('/\s+ON\s+DUPLICATE\s+KEY\s+UPDATE\s+(.+)$/is', static function (array $match) use ($target): string {
-            $assignments = preg_replace('/\bVALUES\(\s*([A-Za-z0-9_]+)\s*\)/i', 'excluded.$1', $match[1]) ?? $match[1];
-            return ' ON CONFLICT('.$target.') DO UPDATE SET '.$assignments;
-        }, $sql, 1) ?? $sql;
-    }
-
-    private function conflictTarget(string $table): string
-    {
-        if (isset(self::UPSERT_TARGETS[$table])) return self::UPSERT_TARGETS[$table];
-        if (isset($this->conflictTargets[$table])) return $this->conflictTargets[$table];
-        if (!preg_match('/\A[A-Za-z0-9_]+\z/', $table)) throw new RuntimeException('无法为表 '.$table.' 解析 SQLite 冲突目标。');
-        $columns = [];
-        foreach ($this->connection->query('PRAGMA table_info("'.$table.'")')->fetchAll(PDO::FETCH_ASSOC) as $column) {
-            if ((int)($column['pk'] ?? 0) > 0) $columns[(int)$column['pk']] = (string)$column['name'];
-        }
-        if ($columns) { ksort($columns); return $this->conflictTargets[$table] = implode(',', $columns); }
-        foreach ($this->connection->query('PRAGMA index_list("'.$table.'")')->fetchAll(PDO::FETCH_ASSOC) as $index) {
-            if ((int)($index['unique'] ?? 0) !== 1) continue;
-            $name = (string)($index['name'] ?? '');
-            if (!preg_match('/\A[A-Za-z0-9_]+\z/', $name)) continue;
-            $indexColumns = [];
-            foreach ($this->connection->query('PRAGMA index_info("'.$name.'")')->fetchAll(PDO::FETCH_ASSOC) as $column) {
-                $indexColumns[(int)$column['seqno']] = (string)$column['name'];
-            }
-            if ($indexColumns) { ksort($indexColumns); return $this->conflictTargets[$table] = implode(',', $indexColumns); }
-        }
-        throw new RuntimeException('SQLite 上的表 '.$table.' 缺少可用于 upsert 的唯一键。');
-    }
-
-    /**
-     * DATE_ADD/DATE_SUB 的参数可能包含函数调用，按括号配对解析而非正则截断。
-     */
-    private function rewriteDateMath(string $sql, string $function, string $sign): string
-    {
-        $needle = $function.'(';
-        if (stripos($sql, $needle) === false) return $sql;
-        $result = '';
-        $offset = 0;
-        $length = strlen($sql);
-        while (($start = stripos($sql, $needle, $offset)) !== false) {
-            $result .= substr($sql, $offset, $start - $offset);
-            $open = $start + strlen($needle) - 1;
-            $depth = 0;
-            $end = $open;
-            for (; $end < $length; ++$end) {
-                $character = $sql[$end];
-                if ($character === '(') ++$depth;
-                elseif ($character === ')' && --$depth === 0) break;
-            }
-            if ($end >= $length) return $result.substr($sql, $start);
-            $inner = substr($sql, $open + 1, $end - $open - 1);
-            if (preg_match('/^\s*(.+?)\s*,\s*INTERVAL\s+(.+?)\s+(SECOND|MINUTE|HOUR|DAY|MICROSECOND)\s*$/i', $inner, $match)) {
-                $argument = trim($match[1]);
-                $value = trim($match[2]);
-                $unit = strtolower($match[3]);
-                if ($unit === 'microsecond') {
-                    $modifier = "'".$sign."' || (".$value.") / 1000000.0 || ' seconds'";
-                } elseif (preg_match('/^\d+$/', $value)) {
-                    $modifier = "'".$sign.$value.' '.$unit."s'";
-                } else {
-                    $modifier = "'".$sign."' || (".$value.") || ' ".$unit."s'";
-                }
-                $result .= 'datetime('.$argument.', '.$modifier.')';
-                $offset = $end + 1;
-                continue;
-            }
-            $result .= substr($sql, $start, $end - $start + 1);
-            $offset = $end + 1;
-        }
-        return $result.substr($sql, $offset);
-    }
-
-    private function rewriteJoinedWrites(string $sql): string
-    {
-        if (stripos($sql, 'JOIN') === false) return $sql;
-        return $this->rewriteDeleteJoin($this->rewriteUpdateJoin($sql));
-    }
-
-    private function rewriteUpdateJoin(string $sql): string
-    {
-        if (!preg_match('/^\s*UPDATE\s+`?([A-Za-z0-9_]+)`?\s+(?:AS\s+)?([A-Za-z0-9_]+)\s+(?:INNER\s+)?JOIN\s+`?([A-Za-z0-9_]+)`?\s+(?:AS\s+)?([A-Za-z0-9_]+)\s+ON\s+(.+?)\s+SET\s+(.+?)\s+WHERE\s+(.+)$/is', $sql, $match)) return $sql;
-        $alias = $match[2];
-        if (strcasecmp($alias, 'join') === 0 || strcasecmp($alias, 'inner') === 0) return $sql;
-        $table = $match[1];
-        $joinAlias = $match[4];
-        $on = $this->prefixAlias($match[5], $alias, $table);
-        $outer = [];
-        $inner = [];
-        foreach ($this->splitAndTerms($match[7]) as $term) {
-            if ($this->referencesAlias($term, $joinAlias)) $inner[] = $this->prefixAlias($term, $alias, $table);
-            else $outer[] = $this->stripAlias($term, $alias);
-        }
-        $outer[] = 'EXISTS (SELECT 1 FROM `'.$match[3].'` '.$joinAlias.' WHERE '.$on.($inner ? ' AND '.implode(' AND ', $inner) : '').')';
-        return 'UPDATE `'.$table.'` SET '.$this->stripAlias($match[6], $alias).' WHERE '.implode(' AND ', $outer);
-    }
-
-    private function rewriteDeleteJoin(string $sql): string
-    {
-        if (!preg_match('/^\s*DELETE\s+`?([A-Za-z0-9_]+)`?\s+FROM\s+`?([A-Za-z0-9_]+)`?\s+(?:AS\s+)?([A-Za-z0-9_]+)\s+(?:(?:INNER\s+)?JOIN|STRAIGHT_JOIN)\s+`?([A-Za-z0-9_]+)`?\s+(?:AS\s+)?([A-Za-z0-9_]+)\s+ON\s+(.+?)\s+WHERE\s+(.+)$/is', $sql, $match)) return $sql;
-        $deleteAlias = $match[1];
-        if (strcasecmp($deleteAlias, $match[3]) === 0) {
-            $deleteTable = $match[2];
-            $otherTable = $match[4];
-            $otherAlias = $match[5];
-        } elseif (strcasecmp($deleteAlias, $match[5]) === 0) {
-            $deleteTable = $match[4];
-            $otherTable = $match[2];
-            $otherAlias = $match[3];
-        } else {
-            return $sql;
-        }
-        $on = $this->prefixAlias($match[6], $deleteAlias, $deleteTable);
-        $where = $this->prefixAlias($match[7], $deleteAlias, $deleteTable);
-        return 'DELETE FROM `'.$deleteTable.'` WHERE EXISTS (SELECT 1 FROM `'.$otherTable.'` '.$otherAlias.' WHERE '.$on.' AND '.$where.')';
-    }
-
-    private function rewriteDeleteWithLimit(string $sql): string
-    {
-        if (!preg_match('/^\s*DELETE\s+FROM\s+`?([A-Za-z0-9_]+)`?\s+(WHERE\s+.+?)\s+(ORDER\s+BY\s+.+?)\s+(LIMIT\s+\d+)\s*$/is', $sql, $match)) return $sql;
-        return 'DELETE FROM `'.$match[1].'` WHERE rowid IN (SELECT rowid FROM `'.$match[1].'` '.$match[2].' '.$match[3].' '.$match[4].')';
-    }
-
-    private function rewriteShowTables(string $sql): string
-    {
-        if (stripos($sql, 'SHOW TABLES') === false) return $sql;
-        return preg_replace('/^\s*SHOW\s+TABLES\s+LIKE\s+\'([^\']*)\'\s*$/i', "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '$1'", $sql) ?? $sql;
-    }
-
-    private function rewriteDdl(string $sql): string
-    {
-        if (preg_match('/^\s*ALTER\s+TABLE\s+`?([A-Za-z0-9_]+)`?\s+ADD\s+(UNIQUE\s+)?(?:INDEX|KEY)\s+`?([A-Za-z0-9_]+)`?\s*\((.+)\)\s*$/is', $sql, $match)) {
-            return 'CREATE '.($match[2] !== '' ? 'UNIQUE ' : '').'INDEX `'.$match[3].'` ON `'.$match[1].'`('.$match[4].')';
-        }
-        if (preg_match('/^\s*ALTER\s+TABLE\s+`?([A-Za-z0-9_]+)`?\s+DROP\s+INDEX\s+`?([A-Za-z0-9_]+)`?\s*$/is', $sql, $match)) {
-            return 'DROP INDEX `'.$match[2].'`';
-        }
-        if (!preg_match('/^\s*(?:CREATE|ALTER)\s+TABLE\b/i', $sql)) return $sql;
-        if (!preg_match('/\bENGINE=|\bAUTO_INCREMENT\b|\bUNSIGNED\b|\bDATETIME\s*\(\s*\d+\s*\)|\bVARCHAR\s*\(|\bENUM\s*\(|\bDEFAULT\s+CHARSET\b|\bBIGINT\b|\bTINYINT\b/i', $sql)) return $sql;
-        $sql = preg_replace('/\b(?:BIGINT|MEDIUMINT|SMALLINT|TINYINT|INT|INTEGER)\s*\(\s*\d+\s*\)\s*UNSIGNED\b/i', 'INTEGER', $sql) ?? $sql;
-        $sql = preg_replace('/\b(?:BIGINT|MEDIUMINT|SMALLINT|TINYINT|INT|INTEGER)\s+UNSIGNED\b/i', 'INTEGER', $sql) ?? $sql;
-        $sql = preg_replace('/\b(?:BIGINT|MEDIUMINT|SMALLINT|TINYINT|INT|INTEGER)\s*\(\s*\d+\s*\)/i', 'INTEGER', $sql) ?? $sql;
-        $sql = preg_replace('/\b(?:BIGINT|MEDIUMINT|SMALLINT|TINYINT|INT)\b/i', 'INTEGER', $sql) ?? $sql;
-        $sql = preg_replace('/\b(?:VARCHAR|VARBINARY|BINARY|CHAR)\s*\(\s*\d+\s*\)/i', 'TEXT', $sql) ?? $sql;
-        $sql = preg_replace('/\b(?:LONGTEXT|MEDIUMTEXT|TINYTEXT|TEXT)\b/i', 'TEXT', $sql) ?? $sql;
-        $sql = preg_replace('/\bDATETIME\s*\(\s*\d+\s*\)/i', 'TEXT', $sql) ?? $sql;
-        $sql = preg_replace('/\b(?:DATETIME|TIMESTAMP|DATE|TIME)\b/i', 'TEXT', $sql) ?? $sql;
-        $sql = preg_replace('/\b(?:DECIMAL|NUMERIC)\s*\(\s*\d+\s*,\s*\d+\s*\)/i', 'REAL', $sql) ?? $sql;
-        $sql = preg_replace('/\b(?:DOUBLE|FLOAT)\b/i', 'REAL', $sql) ?? $sql;
-        $sql = preg_replace('/\bENUM\s*\((?:[^()]|\([^()]*\))*\)/i', 'TEXT', $sql) ?? $sql;
-        $sql = preg_replace('/\bJSON\b/i', 'TEXT', $sql) ?? $sql;
-        $sql = preg_replace('/\bUNSIGNED\b/i', '', $sql) ?? $sql;
-        $sql = preg_replace('/\bAUTO_INCREMENT\b/i', '', $sql) ?? $sql;
-        $sql = preg_replace('/\bON\s+UPDATE\s+CURRENT_TIMESTAMP\s*(?:\(\s*\d*\s*\))?/i', '', $sql) ?? $sql;
-        $sql = preg_replace('/\bCHARACTER\s+SET\s+[A-Za-z0-9_]+/i', '', $sql) ?? $sql;
-        $sql = preg_replace('/\bCOLLATE\s*=?\s*[A-Za-z0-9_]+/i', '', $sql) ?? $sql;
-        $sql = preg_replace('/\s+ENGINE\s*=\s*[A-Za-z0-9_]+/i', '', $sql) ?? $sql;
-        $sql = preg_replace('/\s+DEFAULT\s+(?:CHARSET|CHARACTER\s+SET)\s*=?\s*[A-Za-z0-9_]+/i', '', $sql) ?? $sql;
-        return preg_replace('/\s+AFTER\s+`?[A-Za-z0-9_]+`?/i', '', $sql) ?? $sql;
-    }
-
-    private function splitAndTerms(string $sql): array
-    {
-        $terms = [];
-        $depth = 0;
-        $start = 0;
-        $length = strlen($sql);
-        for ($index = 0; $index < $length; ++$index) {
-            $character = $sql[$index];
-            if ($character === '(') ++$depth;
-            elseif ($character === ')') --$depth;
-            elseif ($depth === 0 && ($character === 'A' || $character === 'a') && strcasecmp(substr($sql, $index, 5), ' AND ') === 0) {
-                $terms[] = trim(substr($sql, $start, $index - $start));
-                $index += 4;
-                $start = $index + 1;
-            }
-        }
-        $terms[] = trim(substr($sql, $start));
-        return array_values(array_filter($terms, static fn(string $term): bool => $term !== ''));
-    }
-
-    private function referencesAlias(string $sql, string $alias): bool
-    {
-        return preg_match('/\b'.preg_quote($alias, '/').'\./i', $sql) === 1;
-    }
-
-    private function stripAlias(string $sql, string $alias): string
-    {
-        return preg_replace('/\b'.preg_quote($alias, '/').'\./i', '', $sql) ?? $sql;
-    }
-
-    private function prefixAlias(string $sql, string $alias, string $table): string
-    {
-        return preg_replace('/\b'.preg_quote($alias, '/').'\./i', $table.'.', $sql) ?? $sql;
     }
 }
 
-/**
- * 用文件锁实现 MySQL GET_LOCK/RELEASE_LOCK 语义，连接销毁时自动释放。
- */
-final class AdvisoryLockManager
-{
-    /** @var array<string,resource> */
-    private array $handles = [];
-
-    public function __construct(private string $directory)
-    {
+spl_autoload_register(static function (string $class): void {
+    if (in_array(strtolower($class), ['litebbs\\database\\sqldialect', 'litebbs\\database\\advisorylockmanager', 'litebbs\\database\\databaseconnection'], true)) {
+        require_once __DIR__.'/../scripts/runtime-sqlite.php';
     }
-
-    public function acquire(string $name, int $timeoutSeconds): int
-    {
-        if (isset($this->handles[$name])) return 1;
-        if (!is_dir($this->directory) && !@mkdir($this->directory, 0700, true) && !is_dir($this->directory)) return 0;
-        $handle = @fopen($this->directory.'/'.hash('sha256', $name).'.lock', 'c');
-        if ($handle === false) return 0;
-        $deadline = microtime(true) + max(0, $timeoutSeconds);
-        do {
-            if (@flock($handle, LOCK_EX | LOCK_NB)) {
-                $this->handles[$name] = $handle;
-                return 1;
-            }
-            if (microtime(true) >= $deadline) break;
-            usleep(20000);
-        } while (true);
-        fclose($handle);
-        return 0;
-    }
-
-    public function release(string $name): int
-    {
-        if (!isset($this->handles[$name])) return 0;
-        $handle = $this->handles[$name];
-        unset($this->handles[$name]);
-        @flock($handle, LOCK_UN);
-        fclose($handle);
-        return 1;
-    }
-
-    public function __destruct()
-    {
-        foreach (array_keys($this->handles) as $name) $this->release($name);
-    }
-}
-
-/**
- * SQLite 连接：统一翻译语法、注册兼容函数，并处理事务与锁语义。
- */
-final class DatabaseConnection extends PDO
-{
-    private SqlDialect $dialect;
-    private AdvisoryLockManager $locks;
-    private bool $transactionActive = false;
-    private ?string $lastInsertIdValue = null;
-
-    public function __construct(string $dsn, ?string $username = null, ?string $password = null, ?array $options = null)
-    {
-        parent::__construct($dsn, $username, $password, $options ?? []);
-        $this->dialect = new SqlDialect($this);
-        $this->locks = new AdvisoryLockManager(\config_directory().'/locks');
-        // journal_mode=WAL 由安装器持久化到数据库文件；synchronous 每次连接切换会触发 WAL 同步（约毫秒级），
-        // 因此保持 SQLite 默认的 FULL 耐久级别，只设置低成本的连接级 PRAGMA。
-        foreach (['PRAGMA busy_timeout = 5000','PRAGMA foreign_keys = ON'] as $pragma) {
-            parent::exec($pragma);
-        }
-        $this->registerFunctions();
-    }
-
-    public function prepare(string $query, array $options = []): PDOStatement|false
-    {
-        $this->lastInsertIdValue = null;
-        return parent::prepare($this->dialect->translate($query), $options);
-    }
-
-    public function query(string $query, ?int $fetchMode = null, mixed ...$fetchModeArgs): PDOStatement|false
-    {
-        $this->lastInsertIdValue = null;
-        $query = $this->dialect->translate($query);
-        return $fetchMode === null ? parent::query($query) : parent::query($query, $fetchMode, ...$fetchModeArgs);
-    }
-
-    public function exec(string $statement): int|false
-    {
-        $this->lastInsertIdValue = null;
-        return parent::exec($this->dialect->translate($statement));
-    }
-
-    public function lastInsertId(?string $name = null): string|false
-    {
-        if ($this->lastInsertIdValue !== null) {
-            $value = $this->lastInsertIdValue;
-            $this->lastInsertIdValue = null;
-            return $value;
-        }
-        return parent::lastInsertId($name);
-    }
-
-    /**
-     * SQLite 单写者模型下使用 BEGIN IMMEDIATE，避免读事务升级写锁时的 BUSY_SNAPSHOT。
-     */
-    public function beginTransaction(): bool
-    {
-        if ($this->transactionActive) throw new PDOException('There is already an active transaction');
-        parent::exec('BEGIN IMMEDIATE');
-        $this->transactionActive = true;
-        return true;
-    }
-
-    public function commit(): bool
-    {
-        if (!$this->transactionActive) throw new PDOException('There is no active transaction');
-        parent::exec('COMMIT');
-        $this->transactionActive = false;
-        return true;
-    }
-
-    public function rollBack(): bool
-    {
-        if (!$this->transactionActive) throw new PDOException('There is no active transaction');
-        parent::exec('ROLLBACK');
-        $this->transactionActive = false;
-        return true;
-    }
-
-    public function inTransaction(): bool
-    {
-        return $this->transactionActive;
-    }
-
-    private function registerFunctions(): void
-    {
-        $this->sqliteCreateFunction('DATABASE', static fn(): string => 'main');
-        $this->sqliteCreateFunction('GET_LOCK', fn(string $name, int $timeout): int => $this->locks->acquire($name, $timeout), 2);
-        $this->sqliteCreateFunction('RELEASE_LOCK', fn(string $name): int => $this->locks->release($name), 1);
-        $this->sqliteCreateFunction('LAST_INSERT_ID', function (mixed $value = null): int {
-            if ($value !== null) {
-                $this->lastInsertIdValue = (string)(int)$value;
-                return (int)$value;
-            }
-            return (int)($this->lastInsertIdValue ?? 0);
-        }, 1);
-        $this->sqliteCreateFunction('IF', static fn(mixed $condition, mixed $then, mixed $otherwise): mixed => $condition ? $then : $otherwise, 3);
-        $this->sqliteCreateFunction('LEAST', static function (mixed ...$values): mixed {
-            foreach ($values as $value) if ($value === null) return null;
-            return $values ? min($values) : null;
-        });
-        $this->sqliteCreateFunction('GREATEST', static function (mixed ...$values): mixed {
-            foreach ($values as $value) if ($value === null) return null;
-            return $values ? max($values) : null;
-        });
-        $this->sqliteCreateFunction('POW', static fn(mixed $base, mixed $exponent): float => (float)$base ** (float)$exponent, 2);
-        $this->sqliteCreateFunction('LEFT', static function (mixed $value, mixed $length): string {
-            $text = (string)$value;
-            $size = max(0, (int)$length);
-            return function_exists('mb_substr') ? \mb_substr($text, 0, $size, 'UTF-8') : substr($text, 0, $size);
-        }, 2);
-    }
-}
+});
 
 }
 
@@ -836,28 +369,23 @@ final class Router
         return $length > 0 ? substr($pattern, $start, $length) : '';
     }
 
+    private static function matchesPath(array $routes, string $path): bool
+    {
+        foreach ($routes as [, $pattern, , $prefix]) {
+            if ($prefix !== '' && !str_starts_with($path, $prefix)) continue;
+            if (preg_match($pattern, $path) === 1) return true;
+        }
+        return false;
+    }
+
     public function dispatch(Request $request, Container $container): ?Response
     {
         $method = $request->method;
         $path = $request->path;
-
-        // Fast path: HEAD falls back to GET routing only when no explicit HEAD route matches.
-        $dispatchMethod = $method;
-        $headFallback = false;
-        if ($method === 'HEAD') {
-            $hasExplicitHead = false;
-            foreach (($this->routesByMethod['HEAD'] ?? []) as [, $candidatePattern, , $candidatePrefix]) {
-                if ($candidatePrefix !== '' && !str_starts_with($path, $candidatePrefix)) continue;
-                if (preg_match($candidatePattern, $path) === 1) { $hasExplicitHead = true; break; }
-            }
-            if (!$hasExplicitHead) {
-                foreach ($this->wildcardRoutes as [, $candidatePattern, , $candidatePrefix]) {
-                    if ($candidatePrefix !== '' && !str_starts_with($path, $candidatePrefix)) continue;
-                    if (preg_match($candidatePattern, $path) === 1) { $hasExplicitHead = true; break; }
-                }
-            }
-            if (!$hasExplicitHead) { $headFallback = true; $dispatchMethod = 'GET'; }
-        }
+        $headFallback = $method === 'HEAD'
+            && !self::matchesPath($this->routesByMethod['HEAD'] ?? [], $path)
+            && !self::matchesPath($this->wildcardRoutes, $path);
+        $dispatchMethod = $headFallback ? 'GET' : $method;
 
         $allowed = [];
         // array_merge (not the + union) is required here: both arrays use
@@ -901,10 +429,7 @@ final class Router
         // Only unsuccessful dispatches pay for matching the other methods.
         foreach ($this->routesByMethod as $registeredMethod => $routes) {
             if ($registeredMethod === $dispatchMethod) continue;
-            foreach ($routes as [, $pattern, , $prefix]) {
-                if ($prefix !== '' && !str_starts_with($path, $prefix)) continue;
-                if (preg_match($pattern, $path) === 1) { $allowed[] = $registeredMethod; break; }
-            }
+            if (self::matchesPath($routes, $path)) $allowed[] = $registeredMethod;
         }
         if (in_array('GET', $allowed, true)) $allowed[] = 'HEAD';
         return $allowed
@@ -965,6 +490,58 @@ use PDO;
 use PDOException;
 use RuntimeException;
 use Throwable;
+
+final class SitemapController
+{
+    private const CHUNK_SIZE = 45000;
+    private const XML = '<?xml version="1.0" encoding="UTF-8"?>';
+    private const NS = ' xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"';
+
+    public function __invoke(Request $request, Container $container, array $params): Response
+    {
+        if (!\seo_indexing_enabled()) return (new Response('Not Found', 404))->header('X-Robots-Tag', 'noindex');
+        $base = \public_site_base();
+        $page = (int)($params['page'] ?? 0);
+        if ($page > 0 && $page > self::pages()) return new Response('Not Found', 404);
+        $index = $request->path === '/sitemap.xml';
+        $prefix = $index ? 'index:v2' : ($page ? 'topics:v3:'.$page : 'static:v3');
+        $versions = \cache_versions(['topics', 'categories', 'sitemap']);
+        $key = 'sitemap:'.$prefix.':'.implode(':', $versions).':'.hash('sha256', $base);
+        $document = \public_cached($key, 3600, static fn(): array => [self::xml($base, $index, $page)]);
+        $body = (string)($document[0] ?? '');
+        $type = 'application/xml; charset=utf-8';
+        $cache = 'public, max-age=600';
+        \mirror_public_document($request->path, $body, ['topics', 'categories', 'sitemap', 'page-shell'], $type, $cache, $page ? 500 : 60, 600);
+        return (new Response($body))->header('Content-Type', $type)->header('Cache-Control', $cache);
+    }
+
+    private static function pages(): int
+    {
+        return max(1, (int)ceil(\cached_sitemap_max_topic_id() / self::CHUNK_SIZE));
+    }
+
+    private static function xml(string $base, bool $index, int $page): string
+    {
+        if ($index) {
+            $xml = self::XML.'<sitemapindex'.self::NS.'><sitemap><loc>'.\e($base.'/sitemap-static.xml').'</loc></sitemap>';
+            $pages = self::pages();
+            for ($i = 1; $i <= $pages; $i++) $xml .= '<sitemap><loc>'.\e($base.'/sitemap-topics-'.$i.'.xml').'</loc></sitemap>';
+            return $xml.'</sitemapindex>';
+        }
+        $xml = self::XML.'<urlset'.self::NS.'>';
+        if ($page === 0) {
+            $xml .= '<url><loc>'.\e($base.'/').'</loc></url>';
+            foreach (\h('SELECT id,slug FROM categories WHERE is_visible=1 ORDER BY id') as $category) {
+                $xml .= '<url><loc>'.\e($base.\category_url(['id'=>(int)$category['id'],'slug'=>(string)$category['slug']])).'</loc></url>';
+            }
+        } else {
+            $upper = $page * self::CHUNK_SIZE;
+            $rows = \h('SELECT t.id,t.slug,t.created_at,t.category_id,c.slug category_slug,u.username,t.last_post_at FROM topics t JOIN categories c ON c.id=t.category_id JOIN users u ON u.id=t.user_id WHERE t.id>? AND t.id<=? AND t.status="normal" AND c.is_visible=1 ORDER BY t.id ASC', [$upper - self::CHUNK_SIZE, $upper]);
+            while ($topic = $rows->fetch()) $xml .= '<url><loc>'.\e($base.\topic_url($topic)).'</loc><lastmod>'.\e(substr((string)$topic['last_post_at'], 0, 10)).'</lastmod></url>';
+        }
+        return $xml.'</urlset>';
+    }
+}
 
 /**
  * Coordinates database writes so every migrated use case has identical
@@ -1744,7 +1321,7 @@ function reset_request_scoped_cache(): void
 {
     $state =& request_cache_state();
     foreach (array_keys($state) as $key) {
-        if (str_starts_with($key, '@page-lock:')) page_cache_release($key);
+        if (is_string($key) && str_starts_with($key, '@page-lock:')) page_cache_release($key);
     }
     $state = [];
 
@@ -1859,37 +1436,34 @@ function read_cache_entry(string $key, int $ttl, int $staleTtl = 0): ?array
     }
     $storageKey = 'value:v2:'.$key;
     $redis = redis_cache_client();
-    if ($redis) {
+    do {
+        $runtimeKey = $redis ? 'redis:'.$storageKey : $storageKey;
         $entry = null;
-        if (\LiteBBS\Framework\RuntimeCache::get('redis:'.$storageKey, $entry) && ($entry['expires'] ?? 0) > $now - $staleTtl && ($entry['written'] ?? 0) > $oldest) {
+        if (\LiteBBS\Framework\RuntimeCache::get($runtimeKey, $entry) && ($entry['expires'] ?? 0) > $now - $staleTtl && ($entry['written'] ?? 0) > $oldest) {
             $state[$key] = $entry;
             return ['value'=>$entry['value'], 'fresh'=>$entry['expires'] > $now, 'expires'=>$entry['expires']];
         }
+        if (!$redis) {
+            $raw = @file_get_contents(LITEBBS_ROOT.'/cache/'.hash('sha256', $storageKey).'.cache');
+            break;
+        }
         try {
             $raw = $redis->get(shared_cache_key($storageKey));
+            break;
         } catch (Throwable $error) {
             $state['@redis-failed'] = true;
             redis_circuit_trip();
             cache_error('Redis read failed; using local cache: '.$error->getMessage());
             $redis = null;
         }
-    }
-    if (!$redis) {
-        $entry = null;
-        if (\LiteBBS\Framework\RuntimeCache::get($storageKey, $entry) && ($entry['expires'] ?? 0) > $now - $staleTtl && ($entry['written'] ?? 0) > $oldest) {
-            $state[$key] = $entry;
-            return ['value'=>$entry['value'], 'fresh'=>$entry['expires'] > $now, 'expires'=>$entry['expires']];
-        }
-        $raw = @file_get_contents(LITEBBS_ROOT.'/cache/'.hash('sha256', $storageKey).'.cache');
-    }
+    } while (true);
     $entry = is_string($raw) ? json_decode($raw, true) : null;
     if (!is_array($entry['value'] ?? null) || !is_int($entry['expires'] ?? null) || $entry['expires'] <= $now - $staleTtl
         || !is_int($entry['written'] ?? null) || $entry['written'] <= $oldest) return null;
     $fresh = $entry['expires'] > $now;
     // A local copy must never extend the lifetime chosen by the writer.
     $remaining = $entry['expires'] - $now;
-    if ($redis) \LiteBBS\Framework\RuntimeCache::put('redis:'.$storageKey, $entry, max(1, min(2, $remaining)));
-    else \LiteBBS\Framework\RuntimeCache::put($storageKey, $entry, max(1, $remaining));
+    \LiteBBS\Framework\RuntimeCache::put($runtimeKey, $entry, max(1, $redis ? min(2, $remaining) : $remaining));
     $state[$key] = $entry;
     return ['value'=>$entry['value'], 'fresh'=>$fresh, 'expires'=>$entry['expires']];
 }
@@ -2081,21 +1655,12 @@ function page_cache_not_modified(string $etag): bool
 }
 function page_cache_read(string $key, int $ttl, bool $shedLoad = false, int $staleTtl = 0): ?array {
     $entry=read_cache_entry($key,$ttl,$staleTtl);
-    if($entry!==null){
-        if($entry['fresh'])return $entry['value'];
-        // Server-side stale-while-revalidate: most requests get the previous
-        // page in milliseconds; one in eight rebuilds it through the existing
-        // single-flight lock. Versioned keys make a stale body safe to serve.
-        if($staleTtl>0&&random_int(1,8)!==1){
-            $state=&request_cache_state();
-            $state['@page-stale:'.$key]=true;
-            $state['@cache-stale-serves']=(int)($state['@cache-stale-serves']??0)+1;
-            return $entry['value'];
-        }
-    }
-    $state=&request_cache_state();$stateKey='@page-lock:'.$key;$value=null;
+    if ($entry !== null && $entry['fresh']) return $entry['value'];
+    $state =& request_cache_state();
+    $stateKey = '@page-lock:'.$key;
     if (isset($state[$stateKey])) return null;
-    $redis=redis_cache_client();
+    if ($entry !== null && random_int(1, 8) !== 1) return page_cache_serve_stale($key, $entry);
+    $redis = redis_cache_client();
     $contended = false;
     if ($redis) {
         $lockKey = shared_cache_key('page-lock:'.$key);
@@ -2116,7 +1681,9 @@ function page_cache_read(string $key, int $ttl, bool $shedLoad = false, int $sta
 
     if (isset($state[$stateKey])) page_cache_register_shutdown();
     if ($contended) {
-        // Allow the owner to publish before falling back or shedding anonymous load.
+        if ($entry !== null) return page_cache_serve_stale($key, $entry);
+        $value = null;
+        // Only cold misses need to wait for publication.
         $configuredWait = getenv('LITEBBS_PAGE_CACHE_WAIT_MS');
         $waitMilliseconds = $configuredWait === false || $configuredWait === '' ? ($shedLoad ? 500 : 15) : (int)$configuredWait;
         $waitMilliseconds = max(0, min(1000, $waitMilliseconds));
@@ -2138,30 +1705,24 @@ function page_cache_read(string $key, int $ttl, bool $shedLoad = false, int $sta
             }
         } while (hrtime(true) < $deadline);
         $state['@cache-wait-ms'] = (float)($state['@cache-wait-ms'] ?? 0) + (hrtime(true) - $waitStartedAt) / 1e6;
-        if ($value === null && $staleTtl > 0) {
-            $staleEntry = read_cache_entry($key, $ttl, $staleTtl);
-            if ($staleEntry !== null && !$staleEntry['fresh']) {
-                $state['@page-stale:'.$key] = true;
-                $state['@cache-stale-serves'] = (int)($state['@cache-stale-serves'] ?? 0) + 1;
-                return $staleEntry['value'];
-            }
+        if ($value !== null || isset($state[$stateKey])) return $value;
+        if ($staleTtl > 0) {
+            $entry = read_cache_entry($key, $ttl, $staleTtl);
+            if ($entry !== null) return $entry['fresh'] ? $entry['value'] : page_cache_serve_stale($key, $entry);
         }
-        if ($value === null && $shedLoad && !isset($state[$stateKey])) {
-            // Cold key under contention: shedding beats every contender
-            // rendering the same page in parallel (thundering herd).
-            fail(503, '页面生成繁忙，请稍后重试');
-        }
-        if ($value === null && !isset($state[$stateKey])) {
-            // The owner is still rendering (cold cache or expensive page).
-            // Render independently instead of rejecting the request: the
-            // publish guard in page_cache_write() keeps only the owner's copy.
-            $state['@cache-wait-timeouts'] = (int)($state['@cache-wait-timeouts'] ?? 0) + 1;
-        }
-        return $value;
+        if ($shedLoad) fail(503, '页面生成繁忙，请稍后重试');
+        $state['@cache-wait-timeouts'] = (int)($state['@cache-wait-timeouts'] ?? 0) + 1;
+        return null;
     }
     $value = read_cache($key, $ttl);
     if ($value !== null && isset($state[$stateKey])) page_cache_release($stateKey);
     return $value;
+}
+function page_cache_serve_stale(string $key, array $entry): array {
+    $state =& request_cache_state();
+    $state['@page-stale:'.$key] = true;
+    $state['@cache-stale-serves'] = ($state['@cache-stale-serves'] ?? 0) + 1;
+    return $entry['value'];
 }
 function page_cache_was_stale(string $key): bool { $state=&request_cache_state();return !empty($state['@page-stale:'.$key]); }
 function page_cache_stale_seconds(): int {
@@ -2218,19 +1779,7 @@ function page_cache_write(string $key, array $data, int $ttl, int $retainSeconds
     }
 }
 
-/**
- * Persist the anonymous HTML mirror that index.php serves before the framework
- * boots. The first line stores the page ETag, Cache-Control, content type, an
- * optional per-path TTL and the cache-version stamp of this render; index.php
- * only serves the mirror while that stamp still matches the authoritative
- * version files. Disabled when LITEBBS_HTML_MIRROR_TTL=0; failures are silent
- * because the framework page cache remains the source of truth.
- */
-/**
- * Atomic writer shared by both mirror scopes: same meta line shape, same
- * tmp+rename handling (with the Windows replace retry), silent failures —
- * the framework page cache remains the source of truth.
- */
+
 function mirror_write_file(string $file, string $path, string $etag, string $html, array $versions, int $ttl, string $contentType, ?string $cacheControl, int $ttlCeil, bool $ownerOnly = false): void
 {
     $versionStamp = [];
@@ -2264,8 +1813,7 @@ function mirror_write_file(string $file, string $path, string $etag, string $htm
 }
 function html_mirror_store(string $path, string $etag, string $html, array $versions = [], int $ttl = 0, string $contentType = 'text/html; charset=UTF-8', ?string $cacheControl = null): void
 {
-    $envTtl = getenv('LITEBBS_HTML_MIRROR_TTL');
-    if ((string)getenv('LITEBBS_REDIS_HOST') !== '' || ($envTtl !== false && (int)$envTtl <= 0)) return;
+    if ((string)getenv('LITEBBS_REDIS_HOST') !== '' || HtmlMirror::publicTtl() === 0) return;
     if ($path === '' || $path[0] !== '/' || $etag === '' || $html === '') return;
     $canonicalQuery = HtmlMirror::canonicalQuery($path, $_GET);
     if ($canonicalQuery === null) return;
@@ -2274,27 +1822,15 @@ function html_mirror_store(string $path, string $etag, string $html, array $vers
     mirror_write_file(LITEBBS_ROOT.'/cache/mirror-v4-'.HtmlMirror::key('', $path, $canonicalQuery).'.html',
         $path, $etag, $html, $versions, $ttl, $contentType, $cacheControl ?? page_cache_control_value(), 3600);
 }
-/**
- * Per-user HTML mirror for signed-in readers on hosts without a bytecode cache.
- * Anonymous requests are answered by html_mirror_store() before the framework
- * boots, but any request carrying a session cookie rebuilt every include and
- * still paid the compile floor. Opt in with LITEBBS_USER_MIRROR_TTL=<seconds>
- * (0, the default, disables it). The page is stored under the hashed session
- * cookie and stamped with the same cache versions index.php already validates
- * for the anonymous mirror, so replies, settings, plugin and theme changes
- * invalidate it; stale time-derived labels are bounded by the TTL, and logout
- * deletes the session's entries. Writer failures are silent because the live
- * render is always the source of truth.
- */
+function user_mirror_enabled(): bool
+{
+    $ttl = getenv('LITEBBS_USER_MIRROR_TTL');
+    if ($ttl === false && defined('LITEBBS_USER_MIRROR_TTL')) $ttl = LITEBBS_USER_MIRROR_TTL;
+    return (int)$ttl > 0 && (string)getenv('LITEBBS_REDIS_HOST') === '';
+}
 function user_mirror_store(string $path, string $etag, string $html, array $versions = [], int $ttl = 0, string $contentType = 'text/html; charset=UTF-8'): void
 {
-    static $enabledTtl = null;
-    if ($enabledTtl === null) {
-        // The entry point resolves env/auto-detection once per request.
-        $raw = getenv('LITEBBS_USER_MIRROR_TTL');
-        $enabledTtl = $raw !== false ? max(0, (int)$raw) : (defined('LITEBBS_USER_MIRROR_TTL') ? (int)LITEBBS_USER_MIRROR_TTL : 0);
-    }
-    if ($enabledTtl === 0 || (string)getenv('LITEBBS_REDIS_HOST') !== '') return;
+    if (!user_mirror_enabled()) return;
     if ($path === '' || $path[0] !== '/' || $etag === '' || $html === '') return;
     $canonicalQuery = HtmlMirror::canonicalQuery($path, $_GET);
     if ($canonicalQuery === null) return;
@@ -2309,17 +1845,27 @@ function user_mirror_store(string $path, string $etag, string $html, array $vers
         .'/'.HtmlMirror::key('', $path, $canonicalQuery).'.html',
         $path, $etag, $html, $versions, $ttl, $contentType, null, 120, true);
 }
-/**
- * Render a page and store it in the matching mirror: the per-session mirror for
- * a signed-in viewer, or the anonymous public mirror otherwise. Only paths and
- * queries HtmlMirror allows are mirrored (read-only tabs, searches, profiles);
- * everything else renders live.
- */
+
+function render_feed_page(string $title, string $body, string $description, ?string $key, array $versions, bool $member, string $surface, string $generation): void
+{
+    if ($key === null) {
+        if ($member) page_with_user_mirror($title, $body, $description, true, [$generation, 'categories'], $surface);
+        else page($title, $body, $description, true);
+        return;
+    }
+    ob_start();
+    page($title, $body, $description, true);
+    $html = (string)ob_get_clean();
+    $etag = page_cache_etag($html);
+    page_cache_write($key, [$html, $etag], 120, page_cache_stale_seconds());
+    if (page_cache_respond($html, $versions, 'MISS', $etag)) echo $html;
+}
 function page_with_user_mirror(string $title, string $body, string $description = '轻量、开放的社区讨论', bool $indexable = false, array $versionKeys = [], string $surface = ''): void
 {
     $path = request_raw_path();
-    if (HtmlMirror::canonicalQuery($path, $_GET) === null
-        || ($surface !== '' && extension_dynamic_read_page($surface))) {
+    $member = current_user() !== null;
+    $enabled = $member ? user_mirror_enabled() : (HtmlMirror::publicTtl() > 0 && (string)getenv('LITEBBS_REDIS_HOST') === '');
+    if (!$enabled || HtmlMirror::canonicalQuery($path, $_GET) === null || ($surface !== '' && extension_dynamic_read_page($surface))) {
         page($title, $body, $description, $indexable);
         return;
     }
@@ -2327,13 +1873,8 @@ function page_with_user_mirror(string $title, string $body, string $description 
     page($title, $body, $description, $indexable);
     $html = (string)ob_get_clean();
     $etag = page_cache_etag($html);
-    if (current_user() !== null) {
-        user_mirror_store($path, $etag, $html, user_mirror_versions($versionKeys));
-    } else {
-        // Anonymous renders carry no CSRF tokens or per-viewer controls, so the
-        // same bytes are safe to replay for every logged-out visitor.
-        html_mirror_store($path, $etag, $html, cache_versions($versionKeys));
-    }
+    if ($member) user_mirror_store($path, $etag, $html, user_mirror_versions($versionKeys));
+    else html_mirror_store($path, $etag, $html, cache_versions($versionKeys));
     echo $html;
 }
 /**
@@ -2433,10 +1974,7 @@ function feed_pagination_count(int $page, bool $hasMore, int $pageSize, ?int $ca
 function cached_sitemap_max_topic_id(): int { $versions=cache_versions(['topics','categories','sitemap']);$key='sitemap:max-topic-id:v1:'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['sitemap'];$value=public_cached($key,3600,static function():array{return [(int)h('SELECT COALESCE(MAX(t.id),0) FROM topics t JOIN categories c ON c.id=t.category_id WHERE t.status="normal" AND c.is_visible=1')->fetchColumn()];});return (int)($value[0]??0); }
 function topic_last_post_pointer_available(): bool { $value=cached('schema:topics:last-post-pointer',300,static function():array{return [(bool)h('SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name="topics" AND column_name="last_post_id" LIMIT 1')->fetchColumn()];});return !empty($value[0]); }
 function migrate_topic_last_post_pointer(?PDO $pdo=null): bool {
-    $pdo=$pdo??db();
-    $lock=$pdo->prepare('SELECT GET_LOCK(?, 5)');$lock->execute(['litebbs:topic-last-post-pointer']);
-    if (!(bool)$lock->fetchColumn()) throw new RuntimeException('数据库优化正在由另一项任务执行，请稍后重试。');
-    try {
+    return \LiteBBS\Database\Migration::run($pdo ?? db(), 'litebbs:topic-last-post-pointer', static function (PDO $pdo): bool {
         $column=$pdo->prepare('SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name="topics" AND column_name="last_post_id" LIMIT 1');$column->execute();
         $applied=$pdo->prepare('SELECT 1 FROM schema_migrations WHERE version=? LIMIT 1');$applied->execute(['3.2.0-last-post-pointer']);
         $hasColumn=(bool)$column->fetchColumn();
@@ -2447,50 +1985,32 @@ function migrate_topic_last_post_pointer(?PDO $pdo=null): bool {
         if (!$hasColumn) $pdo->exec('ALTER TABLE topics ADD COLUMN last_post_id BIGINT UNSIGNED NULL AFTER view_count');
         // Correlated form keeps the backfill valid on both MySQL and SQLite.
         $pdo->exec('UPDATE topics SET last_post_id=(SELECT MAX(p.id) FROM posts p WHERE p.topic_id=topics.id AND p.status="normal")');
-        $migration=$pdo->prepare('INSERT IGNORE INTO schema_migrations(version,applied_at) VALUES(?,UTC_TIMESTAMP(6))');$migration->execute(['3.2.0-last-post-pointer']);
+        \LiteBBS\Database\Migration::record($pdo, '3.2.0-last-post-pointer');
         write_cache('schema:topics:last-post-pointer',[true],300);
         return true;
-    } finally {
-        try { $release=$pdo->prepare('SELECT RELEASE_LOCK(?)');$release->execute(['litebbs:topic-last-post-pointer']); } catch (Throwable $error) { cache_error('database migration lock release failed: '.$error->getMessage()); }
-    }
+    });
 }
 function private_messages_sender_index_available(?PDO $pdo=null): bool {
-    $pdo=$pdo??db();
-    $index=$pdo->prepare('SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name="private_messages" AND index_name="ix_messages_sender" LIMIT 1');
-    $index->execute();
-    return (bool)$index->fetchColumn();
+    return database_index_available($pdo ?? db(), 'private_messages', 'ix_messages_sender');
 }
 function migrate_private_messages_sender_index(?PDO $pdo=null): bool {
-    $pdo=$pdo??db();
-    $lock=$pdo->prepare('SELECT GET_LOCK(?, 5)');$lock->execute(['litebbs:private-messages-sender-index']);
-    if (!(bool)$lock->fetchColumn()) throw new RuntimeException('数据库优化正在由另一项任务执行，请稍后重试。');
-    try {
+    return \LiteBBS\Database\Migration::run($pdo ?? db(), 'litebbs:private-messages-sender-index', static function (PDO $pdo): bool {
         if (private_messages_sender_index_available($pdo)) return false;
         $pdo->exec('ALTER TABLE private_messages ADD INDEX ix_messages_sender (sender_id,id)');
-        $migration=$pdo->prepare('INSERT IGNORE INTO schema_migrations(version,applied_at) VALUES(?,UTC_TIMESTAMP(6))');$migration->execute(['3.3.0-private-messages-sender-index']);
+        \LiteBBS\Database\Migration::record($pdo, '3.3.0-private-messages-sender-index');
         return true;
-    } finally {
-        try { $release=$pdo->prepare('SELECT RELEASE_LOCK(?)');$release->execute(['litebbs:private-messages-sender-index']); } catch (Throwable $error) { cache_error('database migration lock release failed: '.$error->getMessage()); }
-    }
+    });
 }
 function private_messages_conversation_reverse_index_available(?PDO $pdo=null): bool {
-    $pdo=$pdo??db();
-    $index=$pdo->prepare('SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name="private_messages" AND index_name="ix_messages_conversation_reverse" LIMIT 1');
-    $index->execute();
-    return (bool)$index->fetchColumn();
+    return database_index_available($pdo ?? db(), 'private_messages', 'ix_messages_conversation_reverse');
 }
 function migrate_private_messages_conversation_reverse_index(?PDO $pdo=null): bool {
-    $pdo=$pdo??db();
-    $lock=$pdo->prepare('SELECT GET_LOCK(?, 5)');$lock->execute(['litebbs:private-messages-conversation-reverse-index']);
-    if (!(bool)$lock->fetchColumn()) throw new RuntimeException('数据库优化正在由另一项任务执行，请稍后重试。');
-    try {
+    return \LiteBBS\Database\Migration::run($pdo ?? db(), 'litebbs:private-messages-conversation-reverse-index', static function (PDO $pdo): bool {
         if (private_messages_conversation_reverse_index_available($pdo)) return false;
         $pdo->exec('ALTER TABLE private_messages ADD INDEX ix_messages_conversation_reverse (recipient_id,sender_id,id)');
-        $pdo->prepare('INSERT IGNORE INTO schema_migrations(version,applied_at) VALUES(?,UTC_TIMESTAMP(6))')->execute(['3.6.0-message-conversation-index']);
+        \LiteBBS\Database\Migration::record($pdo, '3.6.0-message-conversation-index');
         return true;
-    } finally {
-        try { $release=$pdo->prepare('SELECT RELEASE_LOCK(?)');$release->execute(['litebbs:private-messages-conversation-reverse-index']); } catch (Throwable $error) { cache_error('database migration lock release failed: '.$error->getMessage()); }
-    }
+    });
 }
 function migrate_performance_indexes(?PDO $pdo=null): array {
     $pdo=$pdo??db();
@@ -2603,59 +2123,38 @@ function message_review_indexes_available(PDO $pdo): bool {
     return true;
 }
 function migrate_message_review_indexes(PDO $pdo): bool {
-    $lock=$pdo->prepare('SELECT GET_LOCK(?, 5)');
-    $lock->execute(['litebbs:migrate']);
-    if(!(bool)$lock->fetchColumn())throw new RuntimeException('数据库优化正在由另一项任务执行，请稍后重试。');
-    try {
+    return \LiteBBS\Database\Migration::run($pdo, 'litebbs:migrate', static function (PDO $pdo): bool {
         $changed=false;
         foreach(message_review_indexes() as $table=>[$index,$columns]){
             if(database_index_available($pdo,$table,$index))continue;
             $pdo->exec('ALTER TABLE `'.$table.'` ADD INDEX `'.$index.'` ('.$columns.')');
             $changed=true;
         }
-        $migration=$pdo->prepare('INSERT IGNORE INTO schema_migrations(version,applied_at) VALUES(?,UTC_TIMESTAMP(6))');
-        $migration->execute(['3.9.0-message-review-indexes']);
+        \LiteBBS\Database\Migration::record($pdo, '3.9.0-message-review-indexes');
         return $changed;
-    } finally {
-        try {
-            $release=$pdo->prepare('SELECT RELEASE_LOCK(?)');
-            $release->execute(['litebbs:migrate']);
-        } catch(Throwable $error) {
-            cache_error('database migration lock release failed: '.$error->getMessage());
-        }
-    }
+    });
 }
 function users_status_created_index_available(?PDO $pdo=null): bool {
     return database_index_available($pdo??db(),'users','ix_users_status_created');
 }
 function migrate_users_status_created_index(?PDO $pdo=null): bool {
-    $pdo=$pdo??db();
-    $lock=$pdo->prepare('SELECT GET_LOCK(?, 5)');$lock->execute(['litebbs:users-status-created-index']);
-    if (!(bool)$lock->fetchColumn()) throw new RuntimeException('数据库优化正在由另一项任务执行，请稍后重试。');
-    try {
+    return \LiteBBS\Database\Migration::run($pdo ?? db(), 'litebbs:users-status-created-index', static function (PDO $pdo): bool {
         if(users_status_created_index_available($pdo))return false;
         $pdo->exec('ALTER TABLE users ADD INDEX ix_users_status_created (status,created_at,id)');
-        $pdo->prepare('INSERT IGNORE INTO schema_migrations(version,applied_at) VALUES(?,UTC_TIMESTAMP(6))')->execute(['3.8.0-runtime-performance']);
+        \LiteBBS\Database\Migration::record($pdo, '3.8.0-runtime-performance');
         return true;
-    } finally {
-        try { $release=$pdo->prepare('SELECT RELEASE_LOCK(?)');$release->execute(['litebbs:users-status-created-index']); } catch (Throwable $error) { cache_error('database migration lock release failed: '.$error->getMessage()); }
-    }
+    });
 }
 function topic_participants_duplicate_index_removed(?PDO $pdo=null): bool {
     return !database_index_available($pdo??db(),'topic_participants','ix_topic_participants_topic_user');
 }
 function migrate_topic_participants_duplicate_index(?PDO $pdo=null): bool {
-    $pdo=$pdo??db();
-    $lock=$pdo->prepare('SELECT GET_LOCK(?, 5)');$lock->execute(['litebbs:topic-participants-duplicate-index']);
-    if (!(bool)$lock->fetchColumn()) throw new RuntimeException('数据库优化正在由另一项任务执行，请稍后重试。');
-    try {
+    return \LiteBBS\Database\Migration::run($pdo ?? db(), 'litebbs:topic-participants-duplicate-index', static function (PDO $pdo): bool {
         if(topic_participants_duplicate_index_removed($pdo))return false;
         $pdo->exec('ALTER TABLE topic_participants DROP INDEX ix_topic_participants_topic_user');
-        $pdo->prepare('INSERT IGNORE INTO schema_migrations(version,applied_at) VALUES(?,UTC_TIMESTAMP(6))')->execute(['3.8.0-runtime-performance']);
+        \LiteBBS\Database\Migration::record($pdo, '3.8.0-runtime-performance');
         return true;
-    } finally {
-        try { $release=$pdo->prepare('SELECT RELEASE_LOCK(?)');$release->execute(['litebbs:topic-participants-duplicate-index']); } catch (Throwable $error) { cache_error('database migration lock release failed: '.$error->getMessage()); }
-    }
+    });
 }
 function queue_cleanup_indexes_available(?PDO $pdo=null): bool {
     $pdo=$pdo??db();
@@ -2663,18 +2162,13 @@ function queue_cleanup_indexes_available(?PDO $pdo=null): bool {
     return true;
 }
 function migrate_queue_cleanup_indexes(?PDO $pdo=null): bool {
-    $pdo=$pdo??db();
-    $lock=$pdo->prepare('SELECT GET_LOCK(?, 5)');$lock->execute(['litebbs:queue-cleanup-indexes']);
-    if (!(bool)$lock->fetchColumn()) throw new RuntimeException('数据库优化正在由另一项任务执行，请稍后重试。');
-    try {
+    return \LiteBBS\Database\Migration::run($pdo ?? db(), 'litebbs:queue-cleanup-indexes', static function (PDO $pdo): bool {
         $indexes=['outbox_events'=>['ix_outbox_claim_ready'=>'processed_at,lease_until,available_at,id','ix_outbox_processed'=>'processed_at,id'],'failed_outbox_events'=>['ix_failed_outbox_event_failed'=>'failed_at,id'],'extension_jobs'=>['ix_extension_jobs_claim_ready'=>'completed_at,lease_until,available_at,id','ix_extension_jobs_completed'=>'completed_at,id'],'extension_job_failures'=>['ix_extension_job_failures_failed'=>'failed_at,id']];
         $changed=false;
         foreach($indexes as $table=>$list)foreach($list as $name=>$columns)if(!database_index_available($pdo,$table,$name)){$pdo->exec('ALTER TABLE `'.$table.'` ADD INDEX `'.$name.'` ('.$columns.')');$changed=true;}
-        $migration=$pdo->prepare('INSERT IGNORE INTO schema_migrations(version,applied_at) VALUES(?,UTC_TIMESTAMP(6))');$migration->execute(['3.7.0-queue-cleanup-indexes']);
+        \LiteBBS\Database\Migration::record($pdo, '3.7.0-queue-cleanup-indexes');
         return $changed;
-    } finally {
-        try { $release=$pdo->prepare('SELECT RELEASE_LOCK(?)');$release->execute(['litebbs:queue-cleanup-indexes']); } catch (Throwable $error) { cache_error('database migration lock release failed: '.$error->getMessage()); }
-    }
+    });
 }
 function topic_search_prefix_index_available(?PDO $pdo=null): bool {
     $pdo=$pdo??db();
@@ -2708,48 +2202,30 @@ function topic_activity_cover_index_available(?PDO $pdo=null): bool {
     return (bool)$index->fetchColumn();
 }
 function migrate_topic_activity_cover_index(?PDO $pdo=null): bool {
-    $pdo=$pdo??db();
-    $lock=$pdo->prepare('SELECT GET_LOCK(?, 5)');$lock->execute(['litebbs:topic-activity-cover']);
-    if (!(bool)$lock->fetchColumn()) throw new RuntimeException('数据库优化正在由另一项任务执行，请稍后重试。');
-    try {
+    return \LiteBBS\Database\Migration::run($pdo ?? db(), 'litebbs:topic-activity-cover', static function (PDO $pdo): bool {
         if (topic_activity_cover_index_available($pdo)) return false;
         // One statement on MySQL keeps the old index visible until the new
         // definition is ready; readers forcing the name never see a gap.
         if (database_driver()==='sqlite') {
-            $ownsTransaction=!$pdo->inTransaction();
-            if ($ownsTransaction) $pdo->beginTransaction();
-            $pdo->exec('DROP INDEX IF EXISTS ix_topics_activity');
-            $pdo->exec('CREATE INDEX ix_topics_activity ON topics(status,is_pinned,last_post_at,id,category_id)');
-            if ($ownsTransaction) $pdo->commit();
+            \LiteBBS\Database\Migration::replaceSqliteIndex($pdo, 'ix_topics_activity', 'CREATE INDEX ix_topics_activity ON topics(status,is_pinned,last_post_at,id,category_id)');
         } else {
             $pdo->exec('ALTER TABLE topics DROP INDEX ix_topics_activity, ADD INDEX ix_topics_activity (status,is_pinned,last_post_at,id,category_id)');
         }
-        $pdo->prepare('INSERT IGNORE INTO schema_migrations(version,applied_at) VALUES(?,UTC_TIMESTAMP(6))')->execute(['4.0.0-topic-activity-cover']);
+        \LiteBBS\Database\Migration::record($pdo, '4.0.0-topic-activity-cover');
         return true;
-    } finally {
-        try { $release=$pdo->prepare('SELECT RELEASE_LOCK(?)');$release->execute(['litebbs:topic-activity-cover']); } catch (Throwable $error) { cache_error('database migration lock release failed: '.$error->getMessage()); }
-    }
+    });
 }
 function migrate_topic_search_prefix_index(?PDO $pdo=null): bool {
-    $pdo=$pdo??db();
-    $lock=$pdo->prepare('SELECT GET_LOCK(?, 5)');$lock->execute(['litebbs:topic-search-prefix-index']);
-    if (!(bool)$lock->fetchColumn()) throw new RuntimeException('数据库优化正在由另一项任务执行，请稍后重试。');
-    try {
+    return \LiteBBS\Database\Migration::run($pdo ?? db(), 'litebbs:topic-search-prefix-index', static function (PDO $pdo): bool {
         if (topic_search_prefix_index_available($pdo)) return false;
         if (database_driver()==='sqlite') {
-            $ownsTransaction=!$pdo->inTransaction();
-            if ($ownsTransaction) $pdo->beginTransaction();
-            $pdo->exec('DROP INDEX IF EXISTS ix_topics_search_prefix');
-            $pdo->exec('CREATE INDEX ix_topics_search_prefix ON topics(status,title COLLATE NOCASE)');
-            if ($ownsTransaction) $pdo->commit();
+            \LiteBBS\Database\Migration::replaceSqliteIndex($pdo, 'ix_topics_search_prefix', 'CREATE INDEX ix_topics_search_prefix ON topics(status,title COLLATE NOCASE)');
         } else {
             $pdo->exec('ALTER TABLE topics ADD INDEX ix_topics_search_prefix (status,title)');
         }
-        $pdo->prepare('INSERT IGNORE INTO schema_migrations(version,applied_at) VALUES(?,UTC_TIMESTAMP(6))')->execute(['4.1.0-topic-search-prefix-nocase']);
+        \LiteBBS\Database\Migration::record($pdo, '4.1.0-topic-search-prefix-nocase');
         return true;
-    } finally {
-        try { $release=$pdo->prepare('SELECT RELEASE_LOCK(?)');$release->execute(['litebbs:topic-search-prefix-index']); } catch (Throwable $error) { cache_error('database migration lock release failed: '.$error->getMessage()); }
-    }
+    });
 }
 function topic_participants_available(?PDO $pdo=null): bool {
     $pdo=$pdo??db();
@@ -2757,10 +2233,7 @@ function topic_participants_available(?PDO $pdo=null): bool {
     return !empty($value[0]);
 }
 function migrate_topic_participants(?PDO $pdo=null): bool {
-    $pdo=$pdo??db();
-    $lock=$pdo->prepare('SELECT GET_LOCK(?, 5)');$lock->execute(['litebbs:topic-participants']);
-    if (!(bool)$lock->fetchColumn()) throw new RuntimeException('数据库优化正在由另一项任务执行，请稍后重试。');
-    try {
+    return \LiteBBS\Database\Migration::run($pdo ?? db(), 'litebbs:topic-participants', static function (PDO $pdo): bool {
         // Do not consult the cached availability probe here: it is a request-path
         // cache and a stale true would skip the backfill for a fresh table.
         $table=$pdo->prepare('SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name="topic_participants" LIMIT 1');$table->execute();
@@ -2769,31 +2242,21 @@ function migrate_topic_participants(?PDO $pdo=null): bool {
         if ($exists && $applied->fetchColumn()) return false;
         if (!$exists) $pdo->exec('CREATE TABLE topic_participants(topic_id BIGINT UNSIGNED NOT NULL,user_id BIGINT UNSIGNED NOT NULL,last_post_id BIGINT UNSIGNED NOT NULL,PRIMARY KEY(topic_id,user_id),FOREIGN KEY(topic_id) REFERENCES topics(id) ON DELETE CASCADE,FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci');
         $pdo->exec('INSERT INTO topic_participants(topic_id,user_id,last_post_id) SELECT topic_id,user_id,MAX(id) FROM posts WHERE status="normal" GROUP BY topic_id,user_id ON DUPLICATE KEY UPDATE last_post_id=GREATEST(last_post_id,VALUES(last_post_id))');
-        $pdo->prepare('INSERT IGNORE INTO schema_migrations(version,applied_at) VALUES(?,UTC_TIMESTAMP(6))')->execute(['3.4.0-topic-participants']);
+        \LiteBBS\Database\Migration::record($pdo, '3.4.0-topic-participants');
         write_cache('schema:topic-participants',[true],300);
         return true;
-    } finally {
-        try { $release=$pdo->prepare('SELECT RELEASE_LOCK(?)');$release->execute(['litebbs:topic-participants']); } catch (Throwable $error) { cache_error('database migration lock release failed: '.$error->getMessage()); }
-    }
+    });
 }
 function topic_participants_feed_index_available(?PDO $pdo=null): bool {
-    $pdo=$pdo??db();
-    $index=$pdo->prepare('SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name="topic_participants" AND index_name="ix_topic_participants_feed" LIMIT 1');
-    $index->execute();
-    return (bool)$index->fetchColumn();
+    return database_index_available($pdo ?? db(), 'topic_participants', 'ix_topic_participants_feed');
 }
 function migrate_topic_participants_feed_index(?PDO $pdo=null): bool {
-    $pdo=$pdo??db();
-    $lock=$pdo->prepare('SELECT GET_LOCK(?, 5)');$lock->execute(['litebbs:topic-participants-feed-index']);
-    if (!(bool)$lock->fetchColumn()) throw new RuntimeException('数据库优化正在由另一项任务执行，请稍后重试。');
-    try {
+    return \LiteBBS\Database\Migration::run($pdo ?? db(), 'litebbs:topic-participants-feed-index', static function (PDO $pdo): bool {
         if (topic_participants_feed_index_available($pdo)) return false;
         $pdo->exec('ALTER TABLE topic_participants ADD INDEX ix_topic_participants_feed (topic_id,last_post_id)');
-        $pdo->prepare('INSERT IGNORE INTO schema_migrations(version,applied_at) VALUES(?,UTC_TIMESTAMP(6))')->execute(['3.9.0-topic-participants-feed-index']);
+        \LiteBBS\Database\Migration::record($pdo, '3.9.0-topic-participants-feed-index');
         return true;
-    } finally {
-        try { $release=$pdo->prepare('SELECT RELEASE_LOCK(?)');$release->execute(['litebbs:topic-participants-feed-index']); } catch (Throwable $error) { cache_error('database migration lock release failed: '.$error->getMessage()); }
-    }
+    });
 }
 function topic_last_post_join_sql(): string { static $join = null; if ($join !== null) return $join; return $join = topic_last_post_pointer_available() ? 'LEFT JOIN posts rp ON rp.id=t.last_post_id' : 'LEFT JOIN posts rp ON rp.id=(SELECT MAX(p.id) FROM posts p WHERE p.topic_id=t.id AND p.status="normal")'; }
 
@@ -2954,6 +2417,13 @@ function forget_topic_view_claim(int $topicId): void {
         catch (Throwable $error) { cache_error('topic view claim release failed: '.$error->getMessage()); }
     }
 }
+function recent_visible_posts(int $userId): array
+{
+    // Keep the ordered posts range first; small category tables otherwise trigger a full filesort.
+    return h('SELECT p.id,p.topic_id,p.body_markdown,p.created_at,t.title FROM posts p FORCE INDEX (ix_posts_user_status)
+        STRAIGHT_JOIN topics t ON t.id=p.topic_id STRAIGHT_JOIN categories c FORCE INDEX (PRIMARY) ON c.id=t.category_id
+        WHERE p.user_id=? AND p.status="normal" AND t.status="normal" AND c.is_visible=1 ORDER BY p.id DESC LIMIT 20', [$userId])->fetchAll();
+}
 function remember_topic_view(int $topicId): void {
     $now = time();
     $seen = topic_view_cookie_payload();
@@ -3035,9 +2505,11 @@ function cache_versions(array $keys): array
     $state =& request_cache_state();
     $versions = [];
     $missing = [];
-    foreach (array_unique(array_filter($keys, static fn(mixed $key): bool => is_string($key) && $key !== '')) as $key) {
-        if (isset($state['@version:'.$key])) $versions[$key] = (int)$state['@version:'.$key]['value'];
-        else { $versions[$key] = 1; $missing[] = $key; }
+    foreach ($keys as $key) {
+        if (!is_string($key) || $key === '' || isset($versions[$key])) continue;
+        $version = $state['@version:'.$key]['value'] ?? null;
+        if ($version === null) $missing[] = $key;
+        $versions[$key] = (int)($version ?? 1);
     }
     if (!$missing) return $versions;
 
@@ -3076,15 +2548,21 @@ function cache_versions(array $keys): array
     }
     foreach ($missing as $index => $key) {
         $sharedVersion = $values[$index] ?? null;
-        $version = is_numeric($sharedVersion) && (int)$sharedVersion > 0
-            ? (int)$sharedVersion
-            : local_cache_version($key);
-        $state['@version:'.$key] = ['expires'=>PHP_INT_MAX, 'value'=>$version];
-        $versions[$key] = $version;
+        if (is_numeric($sharedVersion) && (int)$sharedVersion > 0) {
+            $versions[$key] = (int)$sharedVersion;
+            $state['@version:'.$key] = ['expires'=>PHP_INT_MAX, 'value'=>$versions[$key]];
+        } else {
+            $versions[$key] = local_cache_version($key);
+        }
     }
     return $versions;
 }
-function cache_version(string $key): int { $versions=cache_versions([$key]);return (int)($versions[$key]??1); }
+function cache_version(string $key): int
+{
+    if ($key === '') return 1;
+    $state =& request_cache_state();
+    return $state['@version:'.$key]['value'] ?? cache_versions([$key])[$key];
+}
 function invalidate(string $key): void
 {
     $state = &request_cache_state();
@@ -3096,22 +2574,15 @@ function invalidate(string $key): void
             $versionKey = shared_cache_key('@version:v2:'.$key);
             $shared = $redis->eval("local current=redis.call('GET',KEYS[1]); if not current or tonumber(current)<tonumber(ARGV[1]) then redis.call('SETEX',KEYS[1],1209600,ARGV[1]); return ARGV[1] end; local next=redis.call('INCR',KEYS[1]); redis.call('EXPIRE',KEYS[1],1209600); return next", [$versionKey, (string)$next], 1);
             if (!is_numeric($shared)) throw new RuntimeException('Unexpected Redis version write response.');
-            $state['@version:'.$key] = ['expires'=>PHP_INT_MAX, 'value'=>(int)$shared];
-            foreach (array_keys($state) as $cacheKey) {
-                if (!str_starts_with($cacheKey, '@') && str_contains($cacheKey, $key)) unset($state[$cacheKey]);
-            }
-            return;
+            $version = (int)$shared;
         } catch (Throwable $error) {
             $state['@redis-failed'] = true;
             redis_circuit_trip();
             cache_error('Redis version write failed; using local invalidation: '.$error->getMessage());
         }
     }
-    $next = advance_local_cache_version($key);
-    $state['@version:'.$key] = ['expires'=>PHP_INT_MAX, 'value'=>$next];
-    foreach (array_keys($state) as $cacheKey) {
-        if (!str_starts_with($cacheKey, '@') && str_contains($cacheKey, $key)) unset($state[$cacheKey]);
-    }
+    $state['@version:'.$key] = ['expires'=>PHP_INT_MAX, 'value'=>$version ?? advance_local_cache_version($key)];
+    forget_request_cache_entries([$key]);
 }
 
 /**
@@ -3154,10 +2625,16 @@ function invalidate_many(array $keys): void
             $state['@version:'.$key] = ['expires'=>PHP_INT_MAX, 'value'=>advance_local_cache_version($key)];
         }
     }
+    forget_request_cache_entries($keys);
+}
+function forget_request_cache_entries(array $keys): void
+{
+    $state =& request_cache_state();
     foreach (array_keys($state) as $cacheKey) {
-        if (str_starts_with($cacheKey, '@')) continue;
+        $name = (string)$cacheKey;
+        if (str_starts_with($name, '@')) continue;
         foreach ($keys as $key) {
-            if (str_contains($cacheKey, $key)) { unset($state[$cacheKey]); break; }
+            if (str_contains($name, $key)) { unset($state[$cacheKey]); break; }
         }
     }
 }
@@ -3490,154 +2967,18 @@ function enqueue_outbox_events(string $name, array $payloads, int $delaySeconds 
 
 function process_outbox_events(int $limit = 100): int
 {
-    $processed = 0;
-    $db = db();
-    for ($i = 0; $i < $limit; $i++) {
-        $lockAcquired = false;
-        $db->beginTransaction();
-        try {
-            // Alternate ready and expired work so a busy queue cannot starve recovery.
-            $ready = 'SELECT id,event_name,event_key,payload_json,attempts FROM outbox_events WHERE processed_at IS NULL AND lease_until IS NULL AND available_at<=UTC_TIMESTAMP(6) ORDER BY available_at,id LIMIT 1 FOR UPDATE SKIP LOCKED';
-            $expired = 'SELECT id,event_name,event_key,payload_json,attempts FROM outbox_events WHERE processed_at IS NULL AND lease_until IS NOT NULL AND lease_until<=UTC_TIMESTAMP(6) AND available_at<=UTC_TIMESTAMP(6) ORDER BY lease_until,id LIMIT 1 FOR UPDATE SKIP LOCKED';
-            $recoverFirst = $i % 2 === 0;
-            $event = h($recoverFirst ? $expired : $ready)->fetch();
-            if (!$event) $event = h($recoverFirst ? $ready : $expired)->fetch();
-            if (!$event) { $db->rollBack(); break; }
-            $id = (string)$event['id'];
-            // Check the advisory lock before replacing an expired lease. The
-            // previous worker can still finish while it holds this lock.
-            $lockName = 'litebbs:outbox:'.$id;
-            $lockResult = (string)h('SELECT GET_LOCK(?, 0)', [$lockName])->fetchColumn();
-            if ($lockResult === '0') {
-                h('UPDATE outbox_events SET available_at=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 5 SECOND) WHERE id=?', [$id]);
-                $db->commit();
-                continue;
-            }
-            if ($lockResult !== '1') throw new RuntimeException('Could not acquire outbox advisory lock.');
-            $lockAcquired = true;
-            $leaseToken = bin2hex(random_bytes(32));
-            // Long enough for the worker timeout; consumers must still make side effects idempotent.
-            h('UPDATE outbox_events SET attempts=attempts+1,lease_token=?,lease_until=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 300 SECOND) WHERE id=?', [$leaseToken, $id]);
-            $attempt = (int)$event['attempts'] + 1;
-            $db->commit();
-            try {
-                $name = (string)$event['event_name'];
-                $payload = json_decode((string)$event['payload_json'], true, 32, JSON_THROW_ON_ERROR);
-                if (!is_array($payload)) throw new RuntimeException('Outbox payload must be an object.');
-                extension_validate_async_event_payload($name, $payload);
-                $eventContext = ['outbox_event_key'=>(string)$event['event_key']];
-                $listeners = extension_event_listeners($name);
-                $checked = [];
-                foreach ($listeners as $entry) {
-                    $plugin = $entry['plugin'];
-                    if (isset($checked[$plugin])) continue;
-                    $checked[$plugin] = true;
-                    if (!extension_plugin_degraded($plugin, true)) continue;
-                    // Wait out the health cooldown before invoking any listener.
-                    // A cooldown is not a delivery attempt.
-                    h('UPDATE outbox_events SET attempts=attempts-1,available_at=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 60 SECOND),lease_token=NULL,lease_until=NULL,last_error=? WHERE id=? AND lease_token=?', ['Plugin event '.$plugin.' deferred during health cooldown.', $id, $leaseToken]);
-                    continue 2;
-                }
-                foreach ($listeners as $entry) {
-                    try {
-                        ($entry['listener'])($payload, $eventContext);
-                    } catch (Throwable $listenerError) {
-                        extension_plugin_failure($entry['plugin']);
-                        throw new RuntimeException('Plugin event '.$entry['plugin'].' failed.', 0, $listenerError);
-                    }
-                }
-                if (h("UPDATE outbox_events SET processed_at=UTC_TIMESTAMP(6),lease_token=NULL,lease_until=NULL,last_error='' WHERE id=? AND lease_token=?", [$id, $leaseToken])->rowCount() === 1) $processed++;
-            } catch (Throwable $error) {
-                $message = text_slice($error->getMessage(), 0, 500);
-                if ($attempt >= 10) {
-                    $db->beginTransaction();
-                    if (h('UPDATE outbox_events SET processed_at=UTC_TIMESTAMP(6),lease_token=NULL,lease_until=NULL,last_error=? WHERE id=? AND lease_token=?', [$message, $id, $leaseToken])->rowCount() === 1) {
-                        h('INSERT IGNORE INTO failed_outbox_events(event_id,event_name,event_key,payload_json,attempts,last_error,failed_at) VALUES(?,?,?,?,?,?,UTC_TIMESTAMP(6))', [$id, $event['event_name'], $event['event_key'], $event['payload_json'], $attempt, $message]);
-                    }
-                    $db->commit();
-                } else {
-                    h('UPDATE outbox_events SET available_at=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL LEAST(300,POW(2,attempts)) SECOND),lease_token=NULL,lease_until=NULL,last_error=? WHERE id=? AND lease_token=?', [$message, $id, $leaseToken]);
-                }
-                error_log('outbox event delivery failed: '.$message);
-            }
-        } catch (Throwable $error) {
-            if ($db->inTransaction()) $db->rollBack();
-            throw $error;
-        } finally {
-            if ($lockAcquired) h('SELECT RELEASE_LOCK(?)', [$lockName]);
-        }
-    }
-    return $processed;
+    require_once __DIR__.'/../scripts/runtime-jobs.php';
+    return LiteBBSQueueWorker::outbox($limit);
 }
 
 }
 
 namespace {
 // ===== notifications.php =====
-function process_notification_outbox(int $limit = 1): int {
-    $db=db();
-    $batches=0;
-    $limit=max(1,min(100,$limit));
-    $recipientSource = topic_participants_available() ? 'topic_participants' : 'posts';
-    $participantStatus = $recipientSource === 'posts' ? ' AND status="normal"' : '';
-    $distinct = $recipientSource === 'posts' ? 'DISTINCT ' : '';
-    $upperId = (int)h('SELECT COALESCE(MAX(id),0) FROM notification_outbox')->fetchColumn();
-    while($batches<$limit){
-        $invalidatedUsers=[];
-        try{
-            // Lock parent topics before their outbox rows, matching replies and
-            // deletion. Holding an outbox row while waiting for its parent can
-            // deadlock with an FK cascade or a reply's coalescing upsert.
-            $event = false;
-            $afterId = 0;
-            do {
-                $candidates = h('SELECT id,topic_id FROM notification_outbox WHERE processed_at IS NULL AND id>? AND id<=? ORDER BY id LIMIT 32', [$afterId, $upperId])->fetchAll();
-                foreach ($candidates as $candidate) {
-                    $afterId = (int)$candidate['id'];
-                    // Missing notification keys must not retain gap locks across
-                    // topics while parallel workers build their fan-out batches.
-                    $db->exec('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
-                    $db->beginTransaction();
-                    if (h('SELECT id FROM topics WHERE id=? FOR UPDATE SKIP LOCKED', [(int)$candidate['topic_id']])->fetchColumn() === false) {
-                        $db->rollBack();
-                        continue;
-                    }
-                    $event = h('SELECT id,topic_id,post_id,actor_id,fanout_cursor FROM notification_outbox WHERE id=? AND processed_at IS NULL FOR UPDATE SKIP LOCKED', [(int)$candidate['id']])->fetch();
-                    if ($event) break;
-                    $db->rollBack();
-                }
-            } while (!$event && count($candidates) === 32);
-            if (!$event) break;
-            $author = h('SELECT t.user_id FROM posts p JOIN topics t ON t.id=p.topic_id JOIN categories c ON c.id=t.category_id WHERE p.id=? AND p.topic_id=? AND p.status="normal" AND t.status="normal" AND c.is_visible=1 LOCK IN SHARE MODE', [(int)$event['post_id'], (int)$event['topic_id']])->fetchColumn();
-            if ($author === false) { h('UPDATE notification_outbox SET processed_at=UTC_TIMESTAMP(6),pending_topic_id=NULL WHERE id=?', [(int)$event['id']]); $db->commit(); $batches++; continue; }
-            h('UPDATE notification_outbox SET pending_topic_id=NULL WHERE id=?',[(int)$event['id']]);
-            // Participants are maintained on writes, so a hot topic never rescans its posts.
-            // The cursor is a user ID so batches remain deterministic across workers.
-            $recipientFilter = ' WHERE topic_id=? AND user_id>? AND user_id NOT IN (?,?)';
-            $args = [(int)$event['topic_id'], (int)$event['fanout_cursor'], (int)$event['actor_id'], (int)$author];
-            $recipients = h('(SELECT user_id FROM topic_subscriptions'.$recipientFilter.' ORDER BY user_id LIMIT 501) UNION (SELECT '.$distinct.'user_id FROM '.$recipientSource.$recipientFilter.$participantStatus.' ORDER BY user_id LIMIT 501) ORDER BY user_id LIMIT 501', [...$args, ...$args])->fetchAll(PDO::FETCH_COLUMN);
-            $hasMore=count($recipients)>500;
-            if($hasMore)array_pop($recipients);
-            if($recipients){
-                $tuples=implode(',',array_fill(0,count($recipients),'(?,?,?,?,?,UTC_TIMESTAMP(6))'));
-                $parameters=[];
-                foreach($recipients as $userId)array_push($parameters,(int)$userId,(int)$event['actor_id'],(int)$event['topic_id'],(int)$event['topic_id'],(int)$event['post_id']);
-                $marks=implode(',',array_fill(0,count($recipients),'?'));
-                $existing=array_flip(array_map('intval',h('SELECT user_id FROM notifications WHERE coalesce_topic_id=? AND kind="reply" AND read_at IS NULL AND user_id IN ('.$marks.') FOR UPDATE',array_merge([(int)$event['topic_id']],array_map('intval',$recipients)))->fetchAll(PDO::FETCH_COLUMN)));
-                h('INSERT INTO notifications(user_id,actor_id,topic_id,coalesce_topic_id,post_id,created_at) VALUES '.$tuples.' ON DUPLICATE KEY UPDATE actor_id=IF(VALUES(post_id)>post_id,VALUES(actor_id),actor_id),created_at=IF(VALUES(post_id)>post_id,VALUES(created_at),created_at),post_id=GREATEST(post_id,VALUES(post_id))',$parameters);
-                $created=array_values(array_filter(array_map('intval',$recipients),static fn(int $userId):bool=>!isset($existing[$userId])));
-                if($created){$createdMarks=implode(',',array_fill(0,count($created),'?'));$notificationEvents=[];foreach(h('SELECT id,user_id FROM notifications WHERE coalesce_topic_id=? AND kind="reply" AND read_at IS NULL AND user_id IN ('.$createdMarks.')',array_merge([(int)$event['topic_id']],$created))->fetchAll() as $notification)$notificationEvents[]=['notification_id'=>(int)$notification['id'],'recipient_id'=>(int)$notification['user_id'],'actor_id'=>(int)$event['actor_id'],'kind'=>'reply','topic_id'=>(int)$event['topic_id'],'post_id'=>(int)$event['post_id']];extension_enqueue_async_events('notification.created',$notificationEvents);}
-                $nextCursor=(int)end($recipients);
-                if($hasMore)h('UPDATE notification_outbox SET fanout_cursor=? WHERE id=?',[$nextCursor,(int)$event['id']]);
-            }
-            if(!$hasMore)h('UPDATE notification_outbox SET processed_at=UTC_TIMESTAMP(6) WHERE id=?',[(int)$event['id']]);
-            $db->commit();
-            foreach($recipients??[] as $userId)$invalidatedUsers[(int)$userId]=true;
-            invalidate_user_caches(array_keys($invalidatedUsers),true);
-            $batches++;
-        }catch(Throwable $error){if($db->inTransaction())$db->rollBack();throw $error;}
-    }
-    return $batches;
+function process_notification_outbox(int $limit = 1): int
+{
+    require_once __DIR__.'/../scripts/runtime-jobs.php';
+    return LiteBBSQueueWorker::notifications($limit);
 }
 
 }
@@ -3682,365 +3023,10 @@ function topic_page_viewer_state(array $posts, int $topicId, ?array $viewer, ?ar
 
 namespace {
 // ===== account-routes.php =====
-use LiteBBS\Application\AccountRegistrationController;
-use LiteBBS\Application\DuplicateAccountIdentity;
-use LiteBBS\Application\PasswordPolicy;
-
 function handle_account_routes(\LiteBBS\Framework\Request $request): void
 {
-$query = $request->query;
-$post = $request->post;
-if ($request->path === '/logout' && $request->method === 'POST') {
-    require_post();
-    if ($user = current_user()) h('DELETE FROM sessions WHERE id=? AND user_id=?', [$_SESSION['sid'], $user['id']]);
-    // Signed-in mirrors are keyed by this session's cookie; drop them with it.
-    user_mirror_purge((string)($_COOKIE[session_name()] ?? ''));
-    start_session();
-    $_SESSION = [];
-    session_destroy();
-    clear_session_cookie();
-    redirect('/');
-}
-
-if ($request->path === '/register' && in_array($request->method, ['GET', 'POST'], true)) {
-    (new AccountRegistrationController())($request);
-    return;
-}
-
-if ($request->path === '/login' && in_array($request->method, ['GET', 'POST'], true)) {
-    $returnTo = (string)($post['return_to'] ?? $query['return_to'] ?? '');
-    if (!preg_match('#^/(?!/)[A-Za-z0-9._~!$&\'()*+,;=:@%/?-]{0,280}$#D', $returnTo)) $returnTo = '';
-    if ($request->method === 'POST') {
-        require_post();
-        $user = (new \LiteBBS\Application\AccountAuthenticator())->verify($request);
-        if ($user !== null) {
-            $decision = extension_authentication_decision($user, ['ip'=>(string)($request->server['REMOTE_ADDR'] ?? ''), 'user_agent'=>(string)($request->server['HTTP_USER_AGENT'] ?? '')]);
-            if ($decision->state === 'deny') fail(403, '认证被拒绝');
-            login_user((int)$user['id']);
-            redirect($returnTo !== '' ? $returnTo : '/');
-        }
-        $error = '账号或密码不正确。';
-    }
-    $loginFields = ($returnTo !== '' ? '<input type="hidden" name="return_to" value="'.e($returnTo).'">' : '').input('account', '用户名或邮箱').input('password', '密码', 'password');
-    $coreBody = '<p class="error">'.e($error ?? '欢迎回来。').'</p>'.form('/login', '登录', $loginFields.extension_slot('login.form.fields.after', []), '登录').extension_slot('login.form.after', []);
-    $body = theme_render_page('account.login', ['viewer'=>current_user(), 'content'=>ThemeTrustedHtml::fromCore($coreBody)], static fn(array $view): string => $coreBody);
-    page('登录', $body);
-    return;
-}
-
-if ($request->path === '/me' && in_array($request->method, ['GET', 'POST'], true)) {
-    $user = current_user();
-    if (!$user) redirect('/login');
-    $tab = (string)($query['tab'] ?? 'overview');
-    if ($request->method === 'POST') {
-        require_post();
-        $action = (string)($post['action'] ?? 'profile');
-        if ($action === 'password') {
-            $current = (string)($post['current_password'] ?? '');
-            $new = $post['new_password'] ?? '';
-            $hash = (string)h('SELECT password_hash FROM users WHERE id=?', [$user['id']])->fetchColumn();
-            if (!password_verify($current, $hash) || !is_string($new) || !PasswordPolicy::accepts($new)) fail(400, '当前密码不正确，或新密码长度不符合要求');
-            \LiteBBS\Application\transaction_manager()->run(static function () use ($new, $user): void {
-                h('UPDATE users SET password_hash=? WHERE id=?', [password_hash($new, defined('PASSWORD_ARGON2ID') ? PASSWORD_ARGON2ID : PASSWORD_BCRYPT), $user['id']]);
-                h('DELETE FROM sessions WHERE user_id=?', [$user['id']]);
-                audit('account.password.changed', 'user', (int)$user['id']);
-            });
-            login_user((int)$user['id']);
-            redirect('/me?tab=security');
-        }
-        if ($action === 'profile') {
-            $email = trim((string)($post['email'] ?? ''));
-            $bio = trim((string)($post['bio'] ?? ''));
-            $locale = (string)($post['locale'] ?? 'zh-CN');
-            $draft = extension_apply_profile_command(new UserProfileDraft($email, $bio, $locale), ['user'=>$user]);
-            $email = $draft->email;
-            $bio = $draft->bio;
-            $locale = $draft->locale;
-            if (!filter_var($email, FILTER_VALIDATE_EMAIL) || text_length($bio) > 500 || !in_array($locale, ['zh-CN', 'en-US'], true)) fail(400, '资料格式无效');
-            try { h('UPDATE users SET email=?,bio=?,locale=? WHERE id=?', [$email, $bio, $locale, $user['id']]); }
-            catch (PDOException $error) {
-                if (!DuplicateAccountIdentity::matches($error)) throw $error;
-                fail(409, '该邮箱已被使用');
-            }
-            extension_event_async('user.profile.updated', ['user_id'=>(int)$user['id']]);
-            invalidate_user_cache((int)$user['id']);
-            invalidate('profile-user:'.$user['id']);
-            redirect('/me?tab=profile');
-        }
-        if ($action === 'notifications-read') {
-            h('UPDATE notifications SET read_at=UTC_TIMESTAMP(6),coalesce_topic_id=NULL WHERE user_id=? AND read_at IS NULL', [$user['id']]);
-            invalidate_user_cache((int)$user['id']);
-            redirect('/me?tab=notifications');
-        }
-        if ($action === 'notifications-clear') {
-            h('DELETE FROM notifications WHERE user_id=?', [$user['id']]);
-            invalidate_user_cache((int)$user['id']);
-            redirect('/me?tab=notifications');
-        }
-        fail(400, '操作无效');
-    }
-    // current_user() already selected this row (including bio/created_at);
-    // avoid a second users roundtrip on every member-center request.
-    $tabs = ['overview'=>'概览', 'profile'=>'个人资料', 'security'=>'账户安全', 'notifications'=>'通知', 'messages'=>'私信', 'bookmarks'=>'收藏', 'blocks'=>'屏蔽用户'];
-    foreach (theme_extension_member_tabs() as $themeTabId=>$themeTabLabel) $tabs[$themeTabId] = $themeTabLabel;
-    $pluginTabs = extension_profile_tabs();
-    foreach ($pluginTabs as $entry) $tabs[$entry['tab']->id] = $entry['tab']->label;
-    $activePluginTab = null;
-    foreach ($pluginTabs as $entry) if ($entry['tab']->id === $tab) { $activePluginTab = $entry; break; }
-    if (!isset($tabs[$tab])) fail(404, '会员中心标签不存在');
-    $themeViewer = ['id'=>(int)$user['id'],'username'=>(string)$user['username'],'role'=>(string)$user['role'],'points'=>(int)$user['points'],'locale'=>(string)$user['locale'],'created_at'=>(string)$user['created_at']];
-    $themeTabs = [];
-    foreach ($tabs as $key=>$label) $themeTabs[] = ['id'=>$key,'label'=>$label,'href'=>$key === 'messages' ? '/messages' : '/me?tab='.rawurlencode($key),'active'=>$tab === $key];
-    $themeOverview = ['unread_notifications'=>0,'unread_messages'=>0,'bookmark_count'=>0,'recent_posts'=>[]];
-    $body = member_center_start($tab, $user);
-    $themeMemberContent = theme_extension_member_content($tab, $user);
-    if ($themeMemberContent !== null) {
-        $body .= $themeMemberContent;
-    } elseif ($activePluginTab !== null) {
-        $content = extension_item_callback($activePluginTab['plugin'], 'profile tab renderer', $activePluginTab['tab']->renderer, [['user'=>$user, 'viewer'=>$user, 'tab'=>$tab], new PluginPreloadContext($activePluginTab['plugin'], 'profile-tab', ['user'=>$user])]);
-        if ($content === null) $content = '';
-        if (!is_string($content) || strlen($content) > 1048576) $content = '';
-        $body .= $content;
-    } elseif ($tab === 'profile') $body .= '<h2>个人资料</h2><form class="member-form" method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="profile"><label>用户名<input value="'.e($user['username']).'" disabled></label><label>邮箱<input type="email" name="email" maxlength="254" value="'.e($user['email']).'" required></label><label>个人介绍<textarea name="bio" maxlength="500" rows="5">'.e($user['bio']).'</textarea></label><label>界面语言<select name="locale"><option value="zh-CN"'.($user['locale'] === 'zh-CN' ? ' selected' : '').'>简体中文</option><option value="en-US"'.($user['locale'] === 'en-US' ? ' selected' : '').'>English</option></select></label>'.extension_slot('member.profile.form.after', ['user'=>$user]).'<button class="primary">保存资料</button></form><form id="avatar-form" class="member-form avatar-form" method="post" action="/avatar/upload" enctype="multipart/form-data"><input type="hidden" name="csrf" value="'.e(csrf()).'"><label>头像<input type="file" name="avatar" accept="image/jpeg,image/png,image/gif,image/webp" required></label><button>上传头像</button></form>';
-    elseif ($tab === 'security') $body .= '<h2>修改密码</h2><form class="member-form" method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="password"><label>当前密码<input type="password" name="current_password" autocomplete="current-password" required></label><label>新密码<input type="password" name="new_password" minlength="'.PasswordPolicy::MIN_CHARACTERS.'" maxlength="'.PasswordPolicy::MAX_CHARACTERS.'" autocomplete="new-password" required><small>'.PasswordPolicy::MIN_CHARACTERS.' 至 '.PasswordPolicy::MAX_CHARACTERS.' 个字符。保存后会退出其他设备。</small></label><button class="primary">更新密码</button></form>';
-    elseif ($tab === 'notifications') {
-        $notificationTabs = extension_notification_tabs();
-        $notificationBox = (string)($query['box'] ?? 'all');
-        $activeNotificationTab = null;
-        foreach ($notificationTabs as $entry) if ($entry['tab']->id === $notificationBox) { $activeNotificationTab = $entry; break; }
-        if ($notificationBox !== 'all' && $activeNotificationTab === null) fail(404, '通知标签不存在');
-        $body .= '<h2>通知</h2><nav class="member-tabs" aria-label="通知标签"><a href="/me?tab=notifications"'.($notificationBox === 'all' ? ' aria-current="page"' : '').'>全部</a>';
-        foreach ($notificationTabs as $entry) $body .= '<a href="/me?tab=notifications&amp;box='.rawurlencode($entry['tab']->id).'"'.($notificationBox === $entry['tab']->id ? ' aria-current="page"' : '').'>'.e($entry['tab']->label).'</a>';
-        $body .= '</nav>';
-        if ($activeNotificationTab !== null) {
-            $content = extension_item_callback($activeNotificationTab['plugin'], 'notification tab renderer', $activeNotificationTab['tab']->renderer, [['user'=>$user, 'viewer'=>$user, 'tab'=>$notificationBox], new PluginPreloadContext($activeNotificationTab['plugin'], 'notification-tab', ['user'=>$user])]);
-            if ($content === null) $content = '';
-            if (!is_string($content) || strlen($content) > 1048576) $content = '';
-            $body .= $content;
-        } else {
-        $rows = h('SELECT n.id,n.actor_id,n.topic_id,n.post_id,n.kind,n.read_at,n.created_at,u.username,t.title FROM notifications n JOIN users u ON u.id=n.actor_id LEFT JOIN topics t ON t.id=n.topic_id LEFT JOIN categories c ON c.id=t.category_id WHERE n.user_id=? AND (n.kind="message" OR (n.kind LIKE "plugin.%" AND (n.topic_id IS NULL OR (t.status="normal" AND c.is_visible=1))) OR (t.status="normal" AND c.is_visible=1)) ORDER BY n.created_at DESC,n.id DESC LIMIT 30', [$user['id']])->fetchAll();
-        extension_preload('notification.list', ['notifications'=>$rows, 'recipient'=>$user]);
-        $body .= '<div class="member-actions"><form method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="notifications-read"><button>全部标记为已读</button></form><form class="member-clear-notifications" method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="notifications-clear"><button>清空通知</button></form></div><div class="member-list">';
-        $renderedNotifications = 0;
-        foreach ($rows as $row) {
-            $presentation = str_starts_with((string)$row['kind'], 'plugin.') ? extension_notification_presentation($row, $user) : null;
-            if (str_starts_with((string)$row['kind'], 'plugin.') && $presentation === null) continue;
-            $href = $presentation?->href ?? ($row['kind'] === 'message' ? '/messages?to='.rawurlencode($row['username']) : topic_url(['topic_id'=>(int)$row['topic_id']]).'#p'.(int)$row['post_id']);
-            $title = $presentation?->title ?? ((string)$row['username'].' '.($row['kind'] === 'message' ? '给你发送了私信' : '回复了你的主题'));
-            $summary = $presentation?->summary ?? (string)($row['title'] ?? '');
-            $body .= '<a class="member-row" href="'.e($href).'"><span>'.e($title).'</span><span>'.e($summary).'</span><time>'.e(substr((string)$row['created_at'], 0, 16)).'</time></a>';
-            $renderedNotifications++;
-        }
-        $body .= $renderedNotifications > 0 ? '' : '<p class="empty-state">暂无通知</p>';
-        $body .= '</div>';
-        }
-    } elseif ($tab === 'bookmarks') {
-        $rows = h('SELECT t.id,t.title,t.reply_count,t.last_post_at FROM bookmarks b JOIN topics t ON t.id=b.topic_id JOIN categories c ON c.id=t.category_id WHERE b.user_id=? AND t.status="normal" AND c.is_visible=1 ORDER BY b.created_at DESC LIMIT 50', [$user['id']])->fetchAll();
-        $body .= '<h2>收藏的主题</h2><div class="member-list">';
-        foreach ($rows as $row) $body .= '<a class="member-row" href="'.e(topic_url($row)).'"><strong>'.e($row['title']).'</strong><span>'.(int)$row['reply_count'].' 条回复</span><time>'.e(substr((string)$row['last_post_at'], 0, 16)).'</time></a>';
-        $body .= $rows ? '' : '<p class="empty-state">还没有收藏主题</p>';
-        $body .= '</div>';
-    } elseif ($tab === 'blocks') {
-        $rows = h('SELECT u.id,u.username FROM user_blocks b JOIN users u ON u.id=b.blocked_user_id WHERE b.user_id=? ORDER BY b.created_at DESC', [$user['id']])->fetchAll();
-        $body .= '<h2>屏蔽用户</h2><div class="member-list">';
-        foreach ($rows as $row) $body .= '<div class="member-row"><a href="'.e(user_url((string)$row['username'])).'">'.e($row['username']).'</a><form method="post" action="/user/'.(int)$row['id'].'/unblock"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>取消屏蔽</button></form></div>';
-        $body .= $rows ? '' : '<p class="empty-state">没有屏蔽用户</p>';
-        $body .= '</div>';
-    } else {
-        $posts = h('SELECT p.id,p.topic_id,p.body_markdown,p.created_at,t.title FROM posts p JOIN topics t ON t.id=p.topic_id JOIN categories c ON c.id=t.category_id WHERE p.user_id=? AND p.status="normal" AND t.status="normal" AND c.is_visible=1 ORDER BY p.id DESC LIMIT 20', [$user['id']])->fetchAll();
-        [$unreadNotifications,$unreadMessages] = unread_counts((int)$user['id']);
-        $bookmarks = (int)h('SELECT COUNT(*) FROM bookmarks WHERE user_id=?', [$user['id']])->fetchColumn();
-        $body .= '<div class="member-stats"><a href="/me?tab=notifications"><strong>'.$unreadNotifications.'</strong><span>未读通知</span></a><a href="/me?tab=bookmarks"><strong>'.$bookmarks.'</strong><span>收藏主题</span></a><a href="/messages"><strong>'.$unreadMessages.'</strong><span>未读私信</span></a></div><h2>最近发帖</h2><div class="member-list">';
-        foreach ($posts as $post) $body .= '<article class="member-row"><a href="'.e(topic_url(['topic_id'=>(int)$post['topic_id']])).'">'.e($post['title']).'</a><span>'.e(text_slice((string)$post['body_markdown'], 0, 100)).'</span><a href="'.e(post_edit_url((int)$post['id'])).'">编辑</a></article>';
-        $body .= $posts ? '' : '<p class="empty-state">还没有发布内容</p>';
-        $body .= '</div>';
-    }
-    $coreBody = $body.'</div></section>';
-    if ($tab === 'overview') {
-        $themeOverview = ['unread_notifications'=>$unreadNotifications ?? 0,'unread_messages'=>$unreadMessages ?? 0,'bookmark_count'=>$bookmarks ?? 0,'recent_posts'=>array_map(static fn(array $post): array => ['topic'=>['id'=>(int)$post['topic_id'],'title'=>(string)$post['title'],'href'=>topic_url(['topic_id'=>(int)$post['topic_id']])],'excerpt'=>text_slice((string)$post['body_markdown'], 0, 100),'created_at'=>(string)$post['created_at'],'edit_href'=>post_edit_url((int)$post['id'])], $posts ?? [])];
-    }
-    $body = theme_render_page('member', ['viewer'=>$themeViewer, 'tabs'=>$themeTabs, 'active_tab'=>['id'=>$tab,'label'=>(string)$tabs[$tab]], 'overview'=>$themeOverview, 'content'=>ThemeTrustedHtml::fromCore($coreBody)], static fn(array $view): string => $coreBody);
-    page_with_user_mirror('会员中心', $body, '轻量、开放的社区讨论', false, [], 'member');
-    return;
-}
-
-if (preg_match('~^/u/([^/]+)(?:/tab-([a-z][a-z0-9_-]{0,63})-([2-9]|[1-9][0-9]+))?$~', $request->path, $match) && $request->method === 'GET') {
-    $name = rawurldecode($match[1]);
-    $profile = h('SELECT id,username,points,bio,avatar_path,created_at FROM users WHERE username=? AND status="active"', [$name])->fetch();
-    if (!$profile) fail(404, '用户不存在');
-    $viewer = current_user();
-    extension_authorize('profile.view', ['actor'=>$viewer, 'profile'=>$profile]);
-    if (array_diff(array_keys($query), ['tab'])) fail(400, '公开资料标签分页参数无效');
-    $profileTab = (string)($match[2] ?? $query['tab'] ?? 'posts');
-    $profilePageNumber = isset($match[3]) ? (int)$match[3] : 1;
-    if (isset($match[3]) && $query) fail(400, '公开资料标签分页参数无效');
-    $profileTabs = extension_public_profile_tabs($profile, $viewer);
-    $activeProfileTab = null;
-    foreach ($profileTabs as $entry) if ($entry['tab']->id === $profileTab) { $activeProfileTab = $entry; break; }
-    if ($profileTab !== 'posts' && $activeProfileTab === null) fail(404, '公开资料标签不存在');
-    $posts = [];
-    $profilePage = null;
-    if ($activeProfileTab === null) {
-        $posts = h('SELECT p.topic_id,p.body_markdown,p.created_at,t.title FROM posts p JOIN topics t ON t.id=p.topic_id JOIN categories c ON c.id=t.category_id WHERE p.user_id=? AND p.status="normal" AND t.status="normal" AND c.is_visible=1 ORDER BY p.id DESC LIMIT 20', [$profile['id']])->fetchAll();
-    } else {
-        $profilePage = extension_public_profile_page($activeProfileTab, new PublicProfilePageRequest($profile, $viewer, $profilePageNumber, LITEBBS_EXTENSION_PROFILE_PAGE_SIZE));
-    }
-    $avatarUrl = extension_avatar_url($profile);
-    $avatar = $avatarUrl !== null ? '<img src="'.e($avatarUrl).'" alt="">' : e(text_slice($profile['username'], 0, 1));
-    $body = '<section class="member-center"><header class="member-hero"><span class="member-avatar">'.$avatar.'</span><div><h1>'.e($profile['username']).'</h1><p>积分 '.(int)$profile['points'].' · 加入于 '.e(substr((string)$profile['created_at'], 0, 10)).'</p></div></header>'.extension_slot('profile.header.after', ['profile'=>$profile, 'viewer'=>$viewer]).'<p class="public-bio">'.nl2br(e((string)$profile['bio'])).'</p>';
-    if ($viewer && (int)$viewer['id'] !== (int)$profile['id']) $body .= '<div class="topic-actions"><a href="/messages?to='.rawurlencode($profile['username']).'">发送私信</a><form method="post" action="/user/'.(int)$profile['id'].'/block"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>屏蔽用户</button></form><details class="report-control"><summary>举报用户</summary><form method="post" action="/report"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="target_type" value="user"><input type="hidden" name="target_id" value="'.(int)$profile['id'].'"><textarea name="reason" minlength="5" maxlength="1000" placeholder="请填写举报原因" required></textarea><button>提交举报</button></form></details></div>';
-    if ($profileTabs) {
-        $body .= '<nav class="member-tabs" aria-label="公开资料标签"><a href="/u/'.rawurlencode($profile['username']).'"'.($profileTab === 'posts' ? ' aria-current="page"' : '').'>最近发布</a>';
-        foreach ($profileTabs as $entry) $body .= '<a href="/u/'.rawurlencode($profile['username']).'?tab='.rawurlencode($entry['tab']->id).'"'.($profileTab === $entry['tab']->id ? ' aria-current="page"' : '').'>'.e($entry['tab']->label).'</a>';
-        $body .= '</nav>';
-    }
-    if ($activeProfileTab !== null) {
-        $content = extension_item_callback($activeProfileTab['plugin'], 'public profile tab renderer', $activeProfileTab['tab']->renderer, [['profile'=>$profile, 'viewer'=>$viewer, 'tab'=>$profileTab, 'page'=>$profilePage], new PluginPreloadContext($activeProfileTab['plugin'], 'public-profile-tab', ['profile'=>$profile, 'viewer'=>$viewer])]);
-        if ($content === null) $content = '';
-        if (!is_string($content) || strlen($content) > 1048576) throw new RuntimeException('Public profile tab returned invalid output.');
-        $body .= $content;
-        if ($profilePage instanceof PublicProfilePage && $profilePage->hasMore()) $body .= '<nav class="pagination"><a class="pagination-next" href="/u/'.rawurlencode($profile['username']).'/tab-'.rawurlencode($profileTab).'-'.($profilePageNumber + 1).'">加载更多</a></nav>';
-    } else {
-        $body .= '<h2>最近发布</h2>';
-        foreach ($posts as $post) $body .= '<article class="member-post"><a href="/t/'.(int)$post['topic_id'].'">'.e($post['title']).'</a><p>'.e(text_slice($post['body_markdown'], 0, 180)).'</p></article>';
-    }
-    $coreBody = $body.extension_slot('profile.content.after', ['profile'=>$profile, 'viewer'=>$viewer]).'</section>';
-    $tabModels = [['id'=>'posts','label'=>'最近发布','active'=>$profileTab === 'posts']];
-    foreach ($profileTabs as $entry) $tabModels[] = ['id'=>$entry['tab']->id,'label'=>$entry['tab']->label,'active'=>$profileTab === $entry['tab']->id];
-    $body = theme_render_page('profile', ['profile'=>$profile, 'viewer'=>$viewer, 'tabs'=>$tabModels, 'active_tab'=>$activeProfileTab === null ? null : ['id'=>$activeProfileTab['tab']->id,'label'=>$activeProfileTab['tab']->label], 'posts'=>$posts, 'content'=>ThemeTrustedHtml::fromCore($coreBody)], static fn(array $view): string => $coreBody);
-    if ($activeProfileTab === null) {
-        $profileMirrorTheme = (string)(load_config()['theme'] ?? 'default');
-        page_with_user_mirror($profile['username'], $body, '轻量、开放的社区讨论', false, ['topics', 'categories', 'profile-user:'.$profile['id'], 'page-shell', 'settings', 'theme-settings:'.$profileMirrorTheme, 'plugins', 'extension-read-pages'], 'profile');
-    } else {
-        // Plugin-rendered profile tabs are never mirrored: their content can
-        // change without a core cache generation.
-        page($profile['username'], $body, '轻量、开放的社区讨论', false);
-    }
-    return;
-}
-
-if ($request->path === '/search' && $request->method === 'GET') {
-    $term = trim((string)($query['q'] ?? ''));
-    if (text_length($term) > 60) fail(400, '搜索词不能超过 60 个字符');
-    $body = '<form class="search"><label>搜索主题标题<input name="q" maxlength="60" value="'.e($term).'"></label><button>搜索</button></form>';
-    $searchResults = [];
-    $fuzzy = false;
-    $viewer = current_user();
-    if ($term !== '') {
-        if (text_length($term) < 3) $body .= '<p>请输入至少三个字符。</p>';
-        else {
-            limit_action('search', 10, 300, $viewer ? 'user:'.$viewer['id'] : 'ip:'.($request->server['REMOTE_ADDR'] ?? ''));
-            $rows = null;
-            $provider = search_provider();
-            if ($provider !== null) {
-                try {
-                    // Fuzzy search: Meilisearch handles typos, prefixes and CJK
-                    // segmentation; ids are hydrated below to keep relevance order.
-                    $rows = search_topic_rows_by_ids($provider->search($term, 50));
-                    $fuzzy = true;
-                } catch (Throwable $error) {
-                    search_log_error($error);
-                }
-            }
-            if ($rows === null) {
-                $ascii = preg_match('/^[\x00-\x7F]+$/', $term) === 1;
-                $fulltext = $ascii && database_driver() !== 'sqlite';
-                $mysql = database_driver() === 'mysql';
-                // Dense terms need a different MySQL plan: walking
-                // ix_topics_activity (status,is_pinned,last_post_at) in recency
-                // order lets LIMIT 50 stop after a few hundred rows, while a
-                // title range has to sort every match (perf%: 0.2-0.35s on 100k
-                // topics). Sampling the newest 500 titles costs ~1ms and keeps
-                // rare terms on the 0.5ms ix_topics_search_prefix range.
-                $dense = static function (string $predicate, string $arg) use ($mysql): bool {
-                    static $seen = [];
-                    $key = $predicate."\0".$arg;
-                    if (!isset($seen[$key])) {
-                        $seen[$key] = $mysql && (int)h('SELECT COUNT(*) FROM (SELECT t.title FROM topics t FORCE INDEX (ix_topics_activity) WHERE t.status="normal" ORDER BY t.is_pinned DESC,t.last_post_at DESC LIMIT 500) x WHERE '.$predicate, [$arg])->fetchColumn() >= 25;
-                    }
-                    return $seen[$key];
-                };
-                $searchRows = static function (string $match, string $arg, ?string $sampleMatch = null, ?string $sampleArg = null) use ($dense): array {
-                    if ($sampleMatch !== null && $dense($sampleMatch, $sampleArg ?? $arg)) {
-                        return h('SELECT t.id,t.title,t.reply_count,t.last_post_at,c.id category_id,c.title category,u.username FROM (SELECT t.id,t.category_id,t.user_id,t.reply_count,t.title,t.last_post_at,t.is_pinned FROM topics t FORCE INDEX (ix_topics_activity) WHERE t.status="normal" AND '.$match.' ORDER BY t.is_pinned DESC,t.last_post_at DESC LIMIT 50) t JOIN categories c ON c.id=t.category_id JOIN users u ON u.id=t.user_id WHERE c.is_visible=1 ORDER BY t.last_post_at DESC LIMIT 50', [$arg])->fetchAll();
-                    }
-                    return h('SELECT t.id,t.title,t.reply_count,t.last_post_at,c.id category_id,c.title category,u.username FROM topics t JOIN categories c ON c.id=t.category_id JOIN users u ON u.id=t.user_id WHERE t.status="normal" AND c.is_visible=1 AND '.$match.' ORDER BY t.last_post_at DESC LIMIT 50', [$arg])->fetchAll();
-                };
-                $like = str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $term);
-                $loadRows = static function () use ($term, $like, $ascii, $fulltext, $searchRows): array {
-                    // Prefix first: ix_topics_search_prefix(status,title) answers
-                    // "perf%" with an index range even on 100k+ titles.
-                    $rows = $searchRows("t.title LIKE ? ESCAPE '!'", $like.'%', "x.title LIKE ? ESCAPE '!'");
-                    if ($fulltext && $rows === []) $rows = $searchRows('MATCH(t.title) AGAINST (? IN NATURAL LANGUAGE MODE)', $term);
-                    // Latin typos run before the substring scan: a one-character
-                    // edit still leaves a true prefix after deleting the wrong
-                    // character (BBB -> BB, SZS -> SS). Those prefixes stay
-                    // index-backed, and candidates are verified by edit distance
-                    // so BBQ cannot come back for BBB.
-                    if ($rows === [] && $ascii && preg_match('/^[A-Za-z0-9]{3,}$/', $term) === 1) {
-                        $wanted = strtolower($term);
-                        $seen = [];
-                        $variants = [];
-                        for ($i = 0, $n = min(16, strlen($term)); $i < $n; $i++) {
-                            $variant = substr($term, 0, $i).substr($term, $i + 1);
-                            if (strlen($variant) >= 2) $variants[$variant] = true;
-                        }
-                        $examined = 0;
-                        foreach (array_keys($variants) as $variant) {
-                            foreach ($searchRows("t.title LIKE ? ESCAPE '!'", $variant.'%', "x.title LIKE ? ESCAPE '!'") as $candidate) {
-                                if (++$examined > 300) break 2;
-                                $id = (int)$candidate['id'];
-                                if (isset($seen[$id])) continue;
-                                if (preg_match('/^[A-Za-z0-9]+/', (string)$candidate['title'], $word) !== 1) continue;
-                                if (levenshtein($wanted, strtolower($word[0])) > 1) continue;
-                                $seen[$id] = true;
-                                $rows[] = $candidate;
-                            }
-                            if (count($rows) >= 50) break;
-                        }
-                    }
-                    // Substring still covers CJK and SQLite partial matches. On
-                    // MySQL, Latin terms already got whole-word matching from
-                    // FULLTEXT, so skipping the full LIKE scan there avoids the
-                    // ~200ms zero-result scan on a 100k-topic table.
-                    if ($rows === [] && (!$fulltext || !$ascii)) $rows = $searchRows("t.title LIKE ? ESCAPE '!'", '%'.$like.'%');
-                    return $rows;
-                };
-                $hasCategoryPolicy = extension_candidate_plugins('policies', 'category.view') !== [];
-                if ($hasCategoryPolicy) {
-                    $rows = $loadRows();
-                } else {
-                    $versions = cache_versions(['topics', 'categories']);
-                    $rows = cached('search:v7:'.hash('sha256', ($fulltext ? 'fulltext:' : 'prefix:').$term).':'.(int)$versions['topics'].':'.(int)$versions['categories'], 30, $loadRows);
-                }
-            }
-            $visibleRows = [];
-            foreach ($rows as $row) {
-                $category = ['id'=>(int)$row['category_id'],'title'=>(string)$row['category']];
-                if (!extension_permits('category.view', ['actor'=>$viewer,'category'=>$category])) continue;
-                $visibleRows[] = $row;
-                $searchResults[] = ['source'=>'core','title'=>(string)$row['title'],'excerpt'=>'','href'=>'/t/'.(int)$row['id'],'category'=>$category];
-                $body .= '<article class="topic"><a href="/c/'.(int)$row['category_id'].'">'.e($row['category']).'</a><h2><a href="/t/'.(int)$row['id'].'">'.e($row['title']).'</a></h2></article>';
-            }
-            foreach (extension_search($term, max(1, 50 - count($visibleRows))) as $result) {
-                $searchResults[] = ['source'=>(string)$result['plugin'],'title'=>(string)$result['title'],'excerpt'=>(string)($result['excerpt'] ?? ''),'href'=>(string)$result['url'],'category'=>null];
-                $body .= '<article class="topic extension-search-result"><span>'.e((string)$result['plugin']).'</span><h2><a href="'.e((string)$result['url']).'">'.e((string)$result['title']).'</a></h2><p>'.e((string)($result['excerpt'] ?? '')).'</p></article>';
-            }
-            if (!$searchResults) $body .= '<p>没有找到匹配的主题。</p>';
-        }
-    }
-    $coreBody = $body;
-    $body = theme_render_page('search', ['viewer'=>$viewer, 'search'=>['term'=>$term,'submitted'=>$term !== ''], 'results'=>$searchResults, 'content'=>ThemeTrustedHtml::fromCore($coreBody)], static fn(array $view): string => $coreBody);
-    $searchDescription = $fuzzy ? '支持模糊搜索：错字容错、前缀与中文分词匹配；仅检索公开主题标题。' : '仅搜索公开主题标题；英文标题支持共享前缀的 1 个字符容错，MySQL 下另含分词检索。';
-    if (extension_candidate_plugins('search', 'search') === [] && !extension_dynamic_read_page('search')) {
-        $searchMirrorTheme = (string)(load_config()['theme'] ?? 'default');
-        page_with_user_mirror('搜索讨论', $body, $searchDescription, false, ['topics', 'categories', 'plugins', 'page-shell', 'settings', 'theme-settings:'.$searchMirrorTheme, 'extension-read-pages'], 'search');
-    } else {
-        // A plugin search provider or view transform can change without a core
-        // generation bump, so leave its results live.
-        page('搜索讨论', $body, $searchDescription);
-    }
-}
+    require_once __DIR__.'/../scripts/runtime-account.php';
+    LiteBBSAccountController::dispatch($request);
 }
 
 }
@@ -4275,106 +3261,87 @@ function market_package_response(\LiteBBS\Framework\Request $request, int $submi
 namespace {
 // ===== messages.php =====
 
-// Shared account-center shell (hero + tabs + open panel) used by both the /me
-// member center and the /messages pages, so private messages render with the
-// same account navigation instead of a standalone, inconsistent layout.
+final class MemberNavigation
+{
+    public static function labels(array $plugins): array
+    {
+        $tabs = ['overview'=>'概览','profile'=>'个人资料','security'=>'账户安全','notifications'=>'通知','messages'=>'私信','bookmarks'=>'收藏','blocks'=>'屏蔽用户'];
+        foreach (theme_extension_member_tabs() as $id=>$label) $tabs[$id] = $label;
+        foreach ($plugins as $entry) $tabs[$entry['tab']->id] = $entry['tab']->label;
+        return $tabs;
+    }
+
+    public static function find(array $entries, string $id): ?array
+    {
+        foreach ($entries as $entry) if ($entry['tab']->id === $id) return $entry;
+        return null;
+    }
+
+    public static function renderTab(array $entry, string $kind, array $user): string
+    {
+        $context = new PluginPreloadContext($entry['plugin'], $kind.'-tab', ['user'=>$user]);
+        $html = extension_item_callback($entry['plugin'], $kind.' tab renderer', $entry['tab']->renderer,
+            [['user'=>$user, 'viewer'=>$user, 'tab'=>$entry['tab']->id], $context]);
+        return is_string($html) && strlen($html) <= 1048576 ? $html : '';
+    }
+
+    public static function start(string $activeTab, array $user, array $tabs, ?array &$models = null): string
+    {
+        $html = '<section class="member-center"><header class="member-hero"><span class="member-avatar">'.e(text_slice($user['username'], 0, 1)).'</span><div><p class="eyebrow">ACCOUNT CENTER</p><h1>'.e($user['username']).'</h1><p>'.e($user['email'] ?? '').' · 积分 '.(int)($user['points'] ?? 0).'</p></div><a href="/u/'.rawurlencode($user['username']).'">公开资料</a></header><nav class="member-tabs" aria-label="会员中心">';
+        foreach ($tabs as $key=>$label) {
+            $href = $key === 'messages' ? '/messages' : '/me?tab='.rawurlencode($key);
+            $active = $activeTab === $key;
+            if ($models !== null) $models[] = ['id'=>$key,'label'=>$label,'href'=>$href,'active'=>$active];
+            $html .= '<a href="'.$href.'"'.($active ? ' aria-current="page"' : '').'>'.e($label).'</a>';
+        }
+        return $html.'</nav><div class="member-panel">';
+    }
+}
+
 function member_center_start(string $activeTab, array $user): string
 {
-    $tabs = ['overview'=>'概览','profile'=>'个人资料','security'=>'账户安全','notifications'=>'通知','messages'=>'私信','bookmarks'=>'收藏','blocks'=>'屏蔽用户'];
-    foreach (theme_extension_member_tabs() as $themeTabId=>$themeTabLabel) $tabs[$themeTabId] = $themeTabLabel;
-    foreach (extension_profile_tabs() as $entry) $tabs[$entry['tab']->id] = $entry['tab']->label;
-    $html = '<section class="member-center"><header class="member-hero"><span class="member-avatar">'.e(text_slice($user['username'], 0, 1)).'</span><div><p class="eyebrow">ACCOUNT CENTER</p><h1>'.e($user['username']).'</h1><p>'.e($user['email'] ?? '').' · 积分 '.(int)($user['points'] ?? 0).'</p></div><a href="/u/'.rawurlencode($user['username']).'">公开资料</a></header><nav class="member-tabs" aria-label="会员中心">';
-    foreach ($tabs as $key=>$label) $html .= '<a href="'.($key === 'messages' ? '/messages' : '/me?tab='.$key).'"'.($activeTab === $key ? ' aria-current="page"' : '').'>'.$label.'</a>';
-    return $html.'</nav><div class="member-panel">';
+    return MemberNavigation::start($activeTab, $user, MemberNavigation::labels(extension_profile_tabs()));
+}
+
+final class PrivateMessageList
+{
+    public static function participant(string $name): array
+    {
+        $encoded = rawurlencode($name);
+        return ['participant'=>['username'=>$name,'profile_href'=>'/u/'.$encoded], 'href'=>'/messages?to='.$encoded];
+    }
+
+    public static function recent(int $viewer, ?int $peer = null): array
+    {
+        // Preserve the per-direction ID windows before sorting the selected messages by timestamp.
+        $thread = $peer !== null;
+        if ($thread) {
+            $sql = 'SELECT id FROM private_messages WHERE sender_id=? AND recipient_id=? ORDER BY id DESC LIMIT 100';
+            $sent = h($sql, [$viewer, $peer])->fetchAll(PDO::FETCH_COLUMN);
+            $received = h($sql, [$peer, $viewer])->fetchAll(PDO::FETCH_COLUMN);
+        } else {
+            $sent = h('SELECT id FROM private_messages WHERE sender_id=? ORDER BY id DESC LIMIT 100', [$viewer])->fetchAll(PDO::FETCH_COLUMN);
+            $received = h('SELECT id FROM private_messages WHERE recipient_id=? ORDER BY id DESC LIMIT 100', [$viewer])->fetchAll(PDO::FETCH_COLUMN);
+        }
+        if (!$sent && !$received) return [];
+        $ids = array_map('intval', array_merge($sent, $received));
+        if ($thread) {
+            rsort($ids);
+            $ids = array_slice($ids, 0, 100);
+        }
+        $sql = 'SELECT m.id message_id,m.sender_id,m.recipient_id,m.body,m.created_at,s.username sender_name'
+            .($thread ? '' : ',m.read_at,r.username recipient_name')
+            .' FROM private_messages m JOIN users s ON s.id=m.sender_id'
+            .($thread ? '' : ' JOIN users r ON r.id=m.recipient_id')
+            .' WHERE m.id IN ('.implode(',', $ids).') ORDER BY m.created_at DESC,m.id DESC LIMIT 100';
+        return h($sql)->fetchAll();
+    }
 }
 
 function handle_messages(\LiteBBS\Framework\Request $request): void
 {
-$path = $request->path;
-$method = $request->method;
-$query = $request->query;
-$post = $request->post;
-if ($path !== '/messages' || !in_array($method, ['GET', 'POST'], true)) return;
-
-$user = current_user();
-if (!$user) redirect('/login');
-$viewerId = (int)$user['id'];
-$recipientName = trim((string)($query['to'] ?? $post['to'] ?? ''));
-
-if ($method === 'POST') {
-    require_post();
-    $action = (string)($post['action'] ?? 'send');
-    if ($action === 'mark_read') {
-        if ($recipientName === '' || text_length($recipientName) > 32) fail(400, '私信会话无效');
-        $recipient = h('SELECT id,username FROM users WHERE username=? AND status="active"', [$recipientName])->fetch();
-        if (!$recipient || (int)$recipient['id'] === $viewerId) fail(404, '用户不存在');
-        h('UPDATE private_messages SET read_at=UTC_TIMESTAMP(6) WHERE sender_id=? AND recipient_id=? AND read_at IS NULL', [(int)$recipient['id'], $viewerId]);
-        invalidate_user_cache($viewerId);
-        redirect('/messages?to='.rawurlencode((string)$recipient['username']));
-    }
-    if ($action !== 'send') fail(400, '私信操作无效');
-    $body = trim((string)($post['body'] ?? ''));
-    if ($recipientName === '' || text_length($recipientName) > 32 || text_length($body) < 1 || text_length($body) > 100) fail(400, '私信内容无效');
-    limit_action('message-send', 10, 300, 'user:'.$viewerId);
-    $recipient = h('SELECT id,username FROM users WHERE username=? AND status="active"', [$recipientName])->fetch();
-    if (!$recipient) fail(404, '收件人不存在');
-    $recipientId = (int)$recipient['id'];
-    $service = new \LiteBBS\Application\PrivateMessageService(\LiteBBS\Application\transaction_manager(), \LiteBBS\Application\audit_logger());
-    $service->send($viewerId, $recipientId, $body);
-    redirect('/messages?to='.rawurlencode((string)$recipient['username']));
-}
-
-if ($recipientName !== '') {
-    $recipient = h('SELECT id,username FROM users WHERE username=? AND status="active"', [$recipientName])->fetch();
-    if (!$recipient) fail(404, '用户不存在');
-    $recipientId = (int)$recipient['id'];
-    if ($recipientId === $viewerId) fail(400, '不能查看与自己的私信');
-    $sentIds = h('SELECT id FROM private_messages WHERE sender_id=? AND recipient_id=? ORDER BY id DESC LIMIT 100', [$viewerId, $recipientId])->fetchAll(\PDO::FETCH_COLUMN);
-    $receivedIds = h('SELECT id FROM private_messages WHERE sender_id=? AND recipient_id=? ORDER BY id DESC LIMIT 100', [$recipientId, $viewerId])->fetchAll(\PDO::FETCH_COLUMN);
-    $threadIds = array_values(array_unique(array_map('intval', array_merge($sentIds, $receivedIds))));
-    rsort($threadIds);
-    $threadIds = array_slice($threadIds, 0, 100);
-    $messages = $threadIds === [] ? [] : h('SELECT m.id message_id,m.sender_id,m.recipient_id,m.body,m.created_at,u.username sender_name FROM private_messages m JOIN users u ON u.id=m.sender_id WHERE m.id IN ('.implode(',', $threadIds).') ORDER BY m.created_at DESC,m.id DESC LIMIT 100')->fetchAll();
-    $messages = array_reverse($messages);
-    $body = member_center_start('messages', $user).'<a class="messages-back" href="/messages">返回私信列表</a><h2>与 '.e($recipient['username']).' 的私信</h2><div class="message-thread">';
-    foreach ($messages as $message) $body .= '<article class="message'.((int)$message['sender_id'] === $viewerId ? ' message-sent' : '').'"><strong>'.e($message['sender_name']).'</strong><p>'.nl2br(e($message['body'])).'</p><time>'.e(substr((string)$message['created_at'], 0, 16)).'</time></article>';
-    if (!$messages) $body .= '<p class="empty-state">还没有私信，发一条消息开始对话。</p>';
-    $body .= '</div><form method="post" action="/messages"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="mark_read"><input type="hidden" name="to" value="'.e($recipient['username']).'"><button type="submit">标记会话已读</button></form><form class="message-compose member-form" method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="send"><input type="hidden" name="to" value="'.e($recipient['username']).'"><label>发送给 '.e($recipient['username']).'<textarea name="body" maxlength="100" rows="4" required></textarea><small>最多 100 字</small></label><button class="primary">发送私信</button></form></div></section>';
-    $coreBody = $body;
-    $themeMessages = array_map(static fn(array $message): array => ['id'=>(int)$message['message_id'],'sender'=>['username'=>(string)$message['sender_name'],'profile_href'=>'/u/'.rawurlencode((string)$message['sender_name'])],'body'=>(string)$message['body'],'created_at'=>(string)$message['created_at'],'sent_by_viewer'=>(int)$message['sender_id'] === $viewerId], $messages);
-    $body = theme_render_page('messages', ['viewer'=>['id'=>$viewerId,'username'=>(string)$user['username']], 'mode'=>'thread', 'conversation'=>['participant'=>['username'=>(string)$recipient['username'],'profile_href'=>'/u/'.rawurlencode((string)$recipient['username'])],'href'=>'/messages?to='.rawurlencode((string)$recipient['username'])], 'conversations'=>[], 'messages'=>$themeMessages, 'content'=>ThemeTrustedHtml::fromCore($coreBody)], static fn(array $view): string => $coreBody);
-    page_with_user_mirror('私信', $body, '轻量、开放的社区讨论', false, [], 'messages');
-    return;
-}
-
-// Bound both directions with covering index reads before loading message bodies.
-$sentIds = h('SELECT id FROM private_messages WHERE sender_id=? ORDER BY id DESC LIMIT 100', [$viewerId])->fetchAll(\PDO::FETCH_COLUMN);
-$receivedIds = h('SELECT id FROM private_messages WHERE recipient_id=? ORDER BY id DESC LIMIT 100', [$viewerId])->fetchAll(\PDO::FETCH_COLUMN);
-$recentIds = array_values(array_unique(array_map('intval', array_merge($sentIds, $receivedIds))));
-rsort($recentIds);
-$recentIds = array_slice($recentIds, 0, 200);
-$rows = $recentIds === [] ? [] : h('SELECT m.id message_id,m.sender_id,m.recipient_id,m.body,m.created_at,m.read_at,s.username sender_name,r.username recipient_name
-    FROM private_messages m
-    JOIN users s ON s.id=m.sender_id
-    JOIN users r ON r.id=m.recipient_id
-    WHERE m.id IN ('.implode(',', $recentIds).')
-    ORDER BY m.created_at DESC,m.id DESC LIMIT 100')->fetchAll();
-$conversations = [];
-foreach ($rows as $message) {
-    $otherId = (int)$message['sender_id'] === $viewerId ? (int)$message['recipient_id'] : (int)$message['sender_id'];
-    if (isset($conversations[$otherId])) continue;
-    $name = (int)$message['sender_id'] === $viewerId ? (string)$message['recipient_name'] : (string)$message['sender_name'];
-    $unread = (int)$message['recipient_id'] === $viewerId && $message['read_at'] === null;
-    $conversations[$otherId] = ['name'=>$name, 'body'=>(string)$message['body'], 'created_at'=>(string)$message['created_at'], 'unread'=>$unread];
-}
-$body = member_center_start('messages', $user).'<h2>私信</h2><div class="member-list">';
-foreach ($conversations as $conversation) $body .= '<a class="member-row" href="/messages?to='.rawurlencode($conversation['name']).'"><span><strong>'.e($conversation['name']).'</strong>'.($conversation['unread'] ? ' <b class="message-unread">未读</b>' : '').'</span><span>'.e(text_slice($conversation['body'], 0, 100)).'</span><time>'.e(substr($conversation['created_at'], 0, 16)).'</time></a>';
-if (!$conversations) $body .= '<p class="empty-state">暂无私信。可在用户主页选择“发送私信”。</p>';
-$body .= '</div></div></section>';
-$coreBody = $body;
-$themeConversations = array_map(static fn(array $conversation): array => ['participant'=>['username'=>(string)$conversation['name'],'profile_href'=>'/u/'.rawurlencode((string)$conversation['name'])],'href'=>'/messages?to='.rawurlencode((string)$conversation['name']),'preview'=>text_slice((string)$conversation['body'], 0, 100),'updated_at'=>(string)$conversation['created_at'],'unread'=>(bool)$conversation['unread']], array_values($conversations));
-$body = theme_render_page('messages', ['viewer'=>['id'=>$viewerId,'username'=>(string)$user['username']], 'mode'=>'inbox', 'conversation'=>null, 'conversations'=>$themeConversations, 'messages'=>[], 'content'=>ThemeTrustedHtml::fromCore($coreBody)], static fn(array $view): string => $coreBody);
-page_with_user_mirror('私信', $body, '轻量、开放的社区讨论', false, [], 'messages');
+    require_once __DIR__.'/../scripts/runtime-account.php';
+    LiteBBSAccountController::messages($request);
 }
 
 }
@@ -4383,78 +3350,8 @@ namespace {
 // ===== plugin-topic.php =====
 function handle_topic_create(\LiteBBS\Framework\Request $request): void
 {
-$path = $request->path;
-$method = $request->method;
-$post = $request->post;
-$files = $request->files;
-if ($path !== '/new' || !in_array($method, ['GET', 'POST'], true)) return;
-$user = current_user();
-if (!$user) {
-    $returnTo = (string)($request->server['REQUEST_URI'] ?? '/new');
-    if (!preg_match('~^/new(?:\?[^#\r\n]{0,14000})?$~D', $returnTo)) $returnTo = '/new';
-    redirect('/login?return_to='.rawurlencode($returnTo));
-}
-$categories = h('SELECT id,title FROM categories WHERE is_visible=1 ORDER BY position,id')->fetchAll();
-if ($method === 'POST') {
-    require_post();
-    $title = trim((string)($post['title'] ?? ''));
-    $body = trim((string)($post['body'] ?? ''));
-    $category = (int)($post['category'] ?? 0);
-    extension_authorize_speaking($user, 'topic.create', ['category_id'=>$category]);
-    extension_authorize('topic.create', ['actor'=>$user, 'category_id'=>$category]);
-    $draft = extension_apply_command('topic.create', new ContentDraft('topic', $title, $body, $category), ['actor'=>$user]);
-    $title = $draft->title;
-    $body = $draft->body;
-    $category = $draft->categoryId;
-    $categoryIds = array_map('intval', array_column($categories, 'id'));
-    if (text_length($title) < 4 || text_length($title) > 120 || text_length($body) < 5 || text_length($body) > LITEBBS_BODY_MAX_CHARS || !in_array($category, $categoryIds, true)) fail(400, '标题、正文或分区无效');
-    // Upload inspection runs before the transaction so extension file work does
-    // not extend category and quota locks during topic creation.
-    extension_event_sync('topic.create.preflight', ['post'=>$post, 'files'=>$files, 'user'=>$user]);
-    extension_event_sync('topic.create.preflight.v2', ['actor_id'=>(int)$user['id'],'title'=>$title,'body'=>$body,'category_id'=>$category,'uploads'=>extension_safe_uploads($files)]);
-    enforce_content_rate_limit('topic', (int)$user['id']);
-    $body = extension_preprocess_post_markdown($body, ['actor_id'=>(int)$user['id'],'kind'=>'topic']);
-    if (text_length($body) < 5 || text_length($body) > LITEBBS_BODY_MAX_CHARS) fail(400, '主题正文无效');
-    $bodyHtml = extension_render_post_body($body, ['actor_id'=>(int)$user['id'],'kind'=>'topic']);
-    [$topicId, $postId] = \LiteBBS\Application\transaction_manager()->run(static function (PDO $pdo) use ($category, $user, $title, $body, $bodyHtml, $post, $files): array {
-        enforce_post_interval((int)$user['id'], true);
-        // A shared lock prevents a concurrent hide without serializing topic
-        // creators in the same visible category.
-        $categoryRow = h('SELECT id FROM categories WHERE id=? AND is_visible=1 LOCK IN SHARE MODE', [$category])->fetch();
-        if (!$categoryRow) {
-            fail(400, '分区已隐藏或无效');
-        }
-        topic_slug_write($title, null, static function (string $slug) use ($category, $user, $title): void {
-            h('INSERT INTO topics(category_id,user_id,slug,title,created_at,last_post_at) VALUES(?,?,?,?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))', [$category,$user['id'],$slug,$title]);
-        });
-        $topicId = (int)$pdo->lastInsertId();
-        h('INSERT INTO posts(topic_id,user_id,body_markdown,body_html,created_at) VALUES(?,?,?,?,UTC_TIMESTAMP(6))', [$topicId,$user['id'],$body,$bodyHtml]);
-        $postId = (int)$pdo->lastInsertId();
-        if (topic_last_post_pointer_available()) h('UPDATE topics SET last_post_id=? WHERE id=?', [$postId,$topicId]);
-        if (topic_participants_available()) h('INSERT INTO topic_participants(topic_id,user_id,last_post_id) VALUES(?,?,?) ON DUPLICATE KEY UPDATE last_post_id=GREATEST(last_post_id,VALUES(last_post_id))', [$topicId,$user['id'],$postId]);
-        h('INSERT INTO notification_outbox(topic_id,post_id,actor_id,pending_topic_id,created_at) VALUES(?,?,?,?,UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE created_at=IF(VALUES(post_id)>post_id,VALUES(created_at),created_at),post_id=GREATEST(post_id,VALUES(post_id))', [$topicId,$postId,(int)$user['id'],$topicId]);
-        // Creation plugins are part of the domain write: a requested upload
-        // must either persist with its post or fail the entire submission.
-        extension_event_or_fail('topic.created', ['topic_id'=>$topicId, 'post_id'=>$postId, 'actor_id'=>(int)$user['id'], 'post'=>$post, 'files'=>$files, 'user'=>$user]);
-        extension_event_or_fail('topic.created.v2', ['topic_id'=>$topicId,'post_id'=>$postId,'actor_id'=>(int)$user['id'],'title'=>$title,'body'=>$body,'category_id'=>$category,'uploads'=>extension_safe_uploads($files)]);
-        theme_extension_topic_save('create', $topicId, $postId, $post, $user);
-        extension_enqueue_async_event('topic.created.async', ['topic_id'=>$topicId, 'post_id'=>$postId, 'actor_id'=>(int)$user['id']]);
-        return [$topicId, $postId];
-    });
-    invalidate('topic:'.$topicId);
-    invalidate_topic_listing_cache($category, true);
-    invalidate('site-stats');
-    search_index_topics([$topicId]);
-    redirect('/t/'.$topicId);
-}
-$options = '';
-foreach ($categories as $category) $options .= '<option value="'.(int)$category['id'].'">'.e($category['title']).'</option>';
-    $draftTitle = trim((string)($request->query['title'] ?? ''));
-    $draftBody = trim((string)($request->query['body'] ?? ''));
-    if (text_length($draftTitle) > 120) $draftTitle = '';
-    if (text_length($draftBody) > LITEBBS_BODY_MAX_CHARS) $draftBody = '';
-    page('发布主题','<form class="form" method="post" action="/new" enctype="multipart/form-data"><h1>发布一个主题</h1><input type="hidden" name="csrf" value="'.e(csrf()).'"><label>标题<input name="title" minlength="4" maxlength="120" value="'.e($draftTitle).'" required></label><label>分区<select name="category">'.$options.'</select></label><label>正文<textarea name="body" rows="12" maxlength="'.LITEBBS_BODY_MAX_CHARS.'" required>'.e($draftBody).'</textarea></label>'.extension_slot('topic.create.fields', ['user'=>$user]).theme_extension_topic_fields(['mode'=>'create','topic'=>null,'post'=>null,'user'=>$user,'categories'=>$categories]).extension_slot('topic.create.sidebar', ['user'=>$user]).'<button class="primary">发布主题</button></form>');
-    return;
+    require_once __DIR__.'/../scripts/runtime-publishing.php';
+    LiteBBSPublishingController::create($request);
 }
 
 }
@@ -4463,129 +3360,8 @@ namespace {
 // ===== post-edit.php =====
 function handle_post_edit(\LiteBBS\Framework\Request $request): void
 {
-$path = $request->path;
-$method = $request->method;
-$postInput = $request->post;
-if (!preg_match('~^/p/(\d+)/edit$~', $path, $match) || !in_array($method, ['GET', 'POST'], true)) return;
-
-$user = current_user();
-if (!$user) redirect('/login');
-
-$post = h(
-    'SELECT p.*,t.status topic_status,t.title topic_title,t.category_id,c.is_visible,(SELECT MIN(fp.id) FROM posts fp WHERE fp.topic_id=p.topic_id AND fp.status="normal") original_post_id FROM posts p JOIN topics t ON t.id=p.topic_id JOIN categories c ON c.id=t.category_id WHERE p.id=? AND p.status="normal"',
-    [(int)$match[1]]
-)->fetch();
-if (!$post || $post['topic_status'] !== 'normal' || (!(int)$post['is_visible'] && $user['role'] !== 'admin')) fail(404, '帖子不存在');
-if ((int)$post['user_id'] !== (int)$user['id'] && $user['role'] !== 'admin') fail(403, '无权编辑');
-$editAbility = (int)$post['id'] === (int)$post['original_post_id'] ? 'topic.edit' : 'post.edit';
-$speakPost = ['id'=>(int)$post['id'],'topic_id'=>(int)$post['topic_id'],'user_id'=>(int)$post['user_id'],'is_topic'=>$editAbility === 'topic.edit'];
-extension_authorize_speaking($user, $editAbility, ['post'=>$speakPost]);
-extension_authorize($editAbility, ['actor'=>$user, 'post'=>$post]);
-
-$isOriginalPost = (int)$post['id'] === (int)$post['original_post_id'];
-$categories = $isOriginalPost
-    ? h('SELECT id,title FROM categories WHERE is_visible=1 ORDER BY position,id')->fetchAll()
-    : [];
-
-if ($method === 'POST') {
-    require_post();
-    $body = trim((string)($postInput['body'] ?? ''));
-    $revision = (int)($postInput['revision'] ?? 0);
-    if (text_length($body) < 1 || text_length($body) > LITEBBS_BODY_MAX_CHARS || $revision < 1) fail(400, '回复内容或版本无效');
-
-    $title = (string)$post['topic_title'];
-    $categoryId = (int)$post['category_id'];
-    if ($isOriginalPost) {
-        $title = trim((string)($postInput['title'] ?? ''));
-        $categoryId = (int)($postInput['category'] ?? 0);
-        $categoryIds = array_map('intval', array_column($categories, 'id'));
-        if (text_length($title) < 4 || text_length($title) > 120 || !in_array($categoryId, $categoryIds, true)) fail(400, '标题或分区无效');
-    }
-
-    $draft = extension_apply_update_command(
-        $isOriginalPost ? 'topic.update' : 'post.update',
-        new PostUpdateDraft((int)$post['id'], (int)$post['topic_id'], $revision, $isOriginalPost, $title, $body, $categoryId),
-        ['actor'=>$user, 'post'=>$post]
-    );
-    $title = $draft->title;
-    $body = $draft->body;
-    $categoryId = $draft->categoryId;
-    if (text_length($body) < 1 || text_length($body) > LITEBBS_BODY_MAX_CHARS || ($isOriginalPost && (text_length($title) < 4 || text_length($title) > 120 || !in_array($categoryId, array_map('intval', array_column($categories, 'id')), true)))) fail(400, '编辑内容无效');
-
-    $oldCategoryId = (int)$post['category_id'];
-    $body = extension_preprocess_post_markdown($body, ['topic_id'=>(int)$post['topic_id'],'post_id'=>(int)$post['id'],'actor_id'=>(int)$user['id'],'kind'=>'edit']);
-    if (text_length($body) < 1 || text_length($body) > LITEBBS_BODY_MAX_CHARS) fail(400, '编辑内容无效');
-    $bodyHtml = extension_render_post_body($body, ['topic_id'=>(int)$post['topic_id'],'post_id'=>(int)$post['id'],'actor_id'=>(int)$user['id'],'kind'=>'edit']);
-    $eventPost = $postInput;
-    $eventPost['body'] = $body;
-    \LiteBBS\Application\transaction_manager()->run(static function () use ($post, $user, $isOriginalPost, $categoryId, $oldCategoryId, $title, $body, $bodyHtml, $eventPost, $revision): void {
-        $topic = h('SELECT category_id FROM topics WHERE id=? AND status="normal" FOR UPDATE', [$post['topic_id']])->fetch();
-        if (!$topic) fail(404, '帖子不存在');
-        if ((int)$topic['category_id'] !== $oldCategoryId) fail(409, '主题分区已变化，请刷新后重试');
-        if ($user['role'] !== 'admin' && !h('SELECT id FROM categories WHERE id=? AND is_visible=1 LOCK IN SHARE MODE', [$oldCategoryId])->fetchColumn()) {
-            fail(404, '帖子不存在');
-        }
-        if ($isOriginalPost) {
-            if (!h('SELECT id FROM categories WHERE id=? AND is_visible=1 LOCK IN SHARE MODE', [$categoryId])->fetch()) fail(400, '分区已隐藏或无效');
-            topic_slug_write($title, (int)$post['topic_id'], static function (string $slug) use ($title, $categoryId, $post): void {
-                h('UPDATE topics SET title=?,slug=?,category_id=? WHERE id=? AND status="normal"', [$title,$slug,$categoryId,$post['topic_id']]);
-            });
-        }
-        h('INSERT INTO post_revisions(post_id,editor_id,body_markdown,created_at) VALUES(?,?,?,UTC_TIMESTAMP(6))', [$post['id'],$user['id'],$post['body_markdown']]);
-        $updated = h(
-            'UPDATE posts SET body_markdown=?,body_html=?,revision=revision+1,updated_at=UTC_TIMESTAMP(6) WHERE id=? AND revision=? AND status="normal"',
-            [$body,$bodyHtml,$post['id'],$revision]
-        );
-        if ($updated->rowCount() !== 1) {
-            fail(409, '帖子已被其他人修改，请刷新后重试');
-        }
-        audit('post.edited', 'post', (int)$post['id']);
-        if ($isOriginalPost && ($title !== (string)$post['topic_title'] || $categoryId !== $oldCategoryId)) {
-            audit('topic.edited', 'topic', (int)$post['topic_id'], ['old_category_id'=>$oldCategoryId,'category_id'=>$categoryId]);
-            $topicUpdatedEvent = [
-                'topic_id'=>(int)$post['topic_id'],
-                'actor_id'=>(int)$user['id'],
-                'title'=>$title,
-                'category_id'=>$categoryId,
-                'previous_title'=>(string)$post['topic_title'],
-                'previous_category_id'=>$oldCategoryId,
-            ];
-            extension_enqueue_async_event('topic.updated.async', $topicUpdatedEvent);
-        }
-        extension_event_or_fail('post.updated', ['topic_id'=>(int)$post['topic_id'],'post_id'=>(int)$post['id'],'actor_id'=>(int)$user['id'],'post'=>$eventPost,'previous_body_markdown'=>(string)$post['body_markdown'],'user'=>$user]);
-        extension_event_or_fail('post.updated.v2', ['topic_id'=>(int)$post['topic_id'],'post_id'=>(int)$post['id'],'actor_id'=>(int)$user['id'],'body'=>$body,'previous_body_markdown'=>(string)$post['body_markdown']]);
-        if ($isOriginalPost) theme_extension_topic_save('edit', (int)$post['topic_id'], (int)$post['id'], $eventPost, $user);
-    });
-    $categoryChanged = $isOriginalPost && $categoryId !== $oldCategoryId;
-    $titleChanged = $isOriginalPost && $title !== (string)$post['topic_title'];
-    invalidate_topic_read_cache((int)$post['topic_id'], $categoryId, $categoryChanged || $titleChanged);
-    if ($categoryChanged) {
-        invalidate_topic_listing_cache($oldCategoryId, true);
-        invalidate_topic_listing_cache($categoryId, true);
-    }
-    search_index_topics([(int)$post['topic_id']]);
-    redirect('/t/'.(int)$post['topic_id'].'#p'.(int)$post['id']);
-}
-
-$fields = '<input type="hidden" name="revision" value="'.(int)$post['revision'].'">';
-if ($isOriginalPost) {
-    $options = '';
-    foreach ($categories as $category) {
-        $selected = (int)$category['id'] === (int)$post['category_id'] ? ' selected' : '';
-        $options .= '<option value="'.(int)$category['id'].'"'.$selected.'>'.e($category['title']).'</option>';
-    }
-    $fields .= '<label>标题<input name="title" minlength="4" maxlength="120" value="'.e($post['topic_title']).'" required></label>'.
-        '<label>分区<select name="category" required>'.$options.'</select></label>';
-}
-$formKind = $isOriginalPost ? 'topic' : 'reply';
-$fields .= '<label>正文<textarea name="body" rows="12" maxlength="'.LITEBBS_BODY_MAX_CHARS.'" required>'.e($post['body_markdown']).'</textarea></label>'.
-    ($isOriginalPost ? theme_extension_topic_fields(['mode'=>'edit','topic'=>['id'=>(int)$post['topic_id']],'post'=>$post,'user'=>$user,'original'=>$isOriginalPost]) : '').
-    extension_slot($formKind.'.edit.fields', ['post'=>$post,'user'=>$user]).
-    extension_slot('post.edit.fields', ['post'=>$post,'user'=>$user]).
-    extension_slot($formKind.'.edit.sidebar', ['post'=>$post,'user'=>$user]).
-    extension_slot('post.edit.form.after', ['post'=>$post,'user'=>$user]);
-page('编辑帖子', form('/p/'.(int)$post['id'].'/edit', '编辑帖子', $fields));
-return;
+    require_once __DIR__.'/../scripts/runtime-publishing.php';
+    LiteBBSPublishingController::edit($request);
 }
 
 }
@@ -4652,415 +3428,18 @@ function topic_feed_item_html(array $topic, ?array $viewer, string $context, boo
 
 function handle_read_pages(\LiteBBS\Framework\Request $request): void
 {
-$path = $request->path;
-$method = $request->method;
-$query = $request->query;
-$cookies = $request->cookies;
-if ($method !== 'GET') return;
-
-// Note: permalink rewriting (custom structures, legacy 301s) happens once at
-// the entry point in index.php, before route dispatch. Doing it again here would
-// cause a redirect loop: the entry point rewrites /t/35.html to /t/35, and this
-// function would then 301 /t/35 back to /t/35.html.
-
-if (preg_match('~^/(?:t/(\d+)|topic-(\d+)(?:-(\d+))?)$~', $path, $match)) {
-    $topicId = (string)($match[1] ?? '');
-    $numericTopicId = (string)($match[2] ?? '');
-    $numericPage = $numericTopicId !== '' ? (int)($match[3] ?? 1) : 1;
-    $id = (int)($topicId !== '' ? $topicId : $numericTopicId);
-    if ($topicId !== '' && $path !== '/t/'.$id) redirect('/t/'.$id, 301);
-    if ($numericTopicId !== '') {
-        if ($numericPage <= 1) {
-            // /topic-N and /topic-N-{0,1} render the same page 1 as /t/N; two
-            // self-canonical copies would compete in search results, so 301 the
-            // legacy numbered form. Custom permalinks need the slug for their
-            // canonical URL, so that rare form resolves the row first.
-            if (\LiteBBS\Application\Permalink::isDefault('topic')) redirect('/t/'.$id, 301);
-            $canonicalTopic = h('SELECT t.id,t.slug,t.created_at,t.category_id,c.slug category_slug,u.username FROM topics t JOIN categories c ON c.id=t.category_id JOIN users u ON u.id=t.user_id WHERE t.id=?', [$id])->fetch();
-            redirect(is_array($canonicalTopic) ? topic_url($canonicalTopic) : '/t/'.$id, 301);
-        }
-        // Leading zeros or padded pages (e.g. /topic-065-02) are non-canonical
-        // spellings of the same series entry.
-        if ($path !== '/topic-'.$id.'-'.$numericPage) redirect('/topic-'.$id.'-'.$numericPage, 301);
-    }
-
-    $config = load_config();
-    $theme = (string)($config['theme'] ?? 'default');
-    $pageSize = theme_page_size($theme, 'topic');
-    // Cursor links carry the keyset boundary (post id) plus the display page;
-    // numbered paths remain as the compatibility surface.
-    $cursorToken = $query['after'] ?? null;
-    $displayPage = $numericPage;
-    $afterId = 0;
-    $topicItemCount = null;
-    if ($cursorToken !== null) {
-        if (!is_string($cursorToken) || array_diff(array_keys($query), ['after', 'page']) !== [] || $numericTopicId !== '') fail(400, '分页参数无效');
-        $cursorAfterId = filter_var($cursorToken, FILTER_VALIDATE_INT, ['options'=>['min_range'=>1]]);
-        if ($cursorAfterId === false) fail(400, '分页游标无效');
-        $afterId = (int)$cursorAfterId;
-        $displayPage = min(1000000, max(2, (int)($query['page'] ?? 2)));
-    } elseif ($numericPage > 1) {
-        $replyCount = h('SELECT reply_count FROM topics WHERE id=? AND status="normal"', [$id])->fetchColumn();
-        if ($replyCount !== false) {
-            $topicItemCount = (int)$replyCount + 1;
-            if ($numericPage > \LiteBBS\Application\NumericPageCursor::pageCount($topicItemCount, $pageSize)) fail(404, '页面不存在');
-        }
-        $afterId = \LiteBBS\Application\NumericPageCursor::topicAfter($id, $numericPage, $pageSize, $topicItemCount);
-        if ($afterId === 0) fail(404, '页面不存在');
-    }
-    $topicViewer = empty($cookies[session_name()]) ? null : current_user();
-    $anonymous = $topicViewer === null;
-    // Numbered topic paths (/topic-N-M) are canonical URLs, so they cache like
-    // page 1; only cursor views (?after=) and sessions bypass the shared cache.
-    $cachePage = $anonymous && empty($cookies[session_name()]) && ($afterId === 0 || $numericTopicId !== '') && theme_effective_package($theme) !== null && !extension_dynamic_read_page('topic');
-    // Signed-in readers cannot use the shared page cache, so skip the version
-    // reads and asset-signature hashing that only the cache key needs.
-    $pageCacheKey = '';
-    if ($cachePage) {
-        $versions = cache_versions(['topic:'.$id,'extension-read-pages','categories','plugins','theme-settings:'.$theme,'page-shell','settings','permalink']);
-        $pageCacheKey = 'topic-page:v9:'.$pageSize.':'.$id.':'.$afterId.':'.hash('sha256', public_host_scope()."\0".request_raw_path()).':'.page_shell_signature($config, $theme, $versions).':'.(int)$versions['topic:'.$id].':'.(int)$versions['categories'].':'.(int)$versions['extension-read-pages'].':'.(int)$versions['plugins'].':'.(int)$versions['theme-settings:'.$theme];
-    } else {
-        page_cache_bypass($anonymous && empty($cookies[session_name()]) ? 'request' : 'session');
-    }
-    if ($cachePage && ($cachedPage = page_cache_read($pageCacheKey, 120, true, page_cache_stale_seconds())) !== null) {
-        $html = (string)($cachedPage[0] ?? '');
-        if (page_cache_respond($html, $versions, 'HIT', is_string($cachedPage[1] ?? null) ? $cachedPage[1] : null)) echo $html;
-        return;
-    }
-
-    // Logged-in readers get the bookmark/subscription flags in the same row
-    // as the topic, avoiding a dedicated preferences query per view.
-    $viewerFlags = '';
-    $topicArgs = [];
-    if ($topicViewer !== null) {
-        $viewerFlags = ',EXISTS(SELECT 1 FROM bookmarks vb WHERE vb.user_id=? AND vb.topic_id=t.id) AS viewer_bookmarked,EXISTS(SELECT 1 FROM topic_subscriptions vs WHERE vs.user_id=? AND vs.topic_id=t.id) AS viewer_subscribed';
-        $topicArgs[] = (int)$topicViewer['id'];
-        $topicArgs[] = (int)$topicViewer['id'];
-    }
-    $topicArgs[] = $id;
-    $topic = h('SELECT t.*,c.id category_id,c.title category,c.slug category_slug,u.username,(SELECT MIN(p.id) FROM posts p WHERE p.topic_id=t.id AND p.status="normal") original_post_id'.$viewerFlags.' FROM topics t JOIN categories c ON c.id=t.category_id JOIN users u ON u.id=t.user_id WHERE t.id=? AND t.status="normal" AND c.is_visible=1', $topicArgs)->fetch();
-    if (!$topic) fail(404, '主题不存在');
-    if (!extension_permits('category.view', ['actor'=>$topicViewer, 'category'=>['id'=>(int)$topic['category_id'], 'title'=>(string)$topic['category']]]) || !extension_permits('topic.view', ['actor'=>$topicViewer, 'topic'=>$topic])) fail(404, '主题不存在');
-
-    $afterFloor = 0;
-    if ($afterId > 0) {
-        $cursorPost = h('SELECT id FROM posts WHERE id=? AND topic_id=? AND status="normal"', [$afterId, $id])->fetchColumn();
-        if (!$cursorPost) fail(404, '页面不存在');
-        $afterFloor = ($displayPage - 1) * $pageSize;
-    }
-    $user = $topicViewer;
-    $originalId = (int)$topic['original_post_id'];
-    // Providers return candidate IDs with one lookahead. Core hydrates only visible posts.
-    $readContext = new ReadSelection('topic', $pageSize + 1, $id, [
-        'after_id'=>$afterId, 'after_floor'=>$afterFloor, 'original_post_id'=>$originalId,
-    ], isset($user['id']) ? (int)$user['id'] : null);
-    $selection = $displayPage > 1 ? null : extension_select_ids($readContext);
-    // Read pages render the stored HTML. Markdown is only needed by write paths;
-    // selecting a MEDIUMTEXT column for every post made any enabled plugin costly.
-    $fields = 'p.id,p.user_id,p.body_html,p.created_at,u.username';
-    $where = 'p.topic_id=? AND p.status="normal"';
-    $args = [$id];
-    if ($afterId > 0) {
-        $where .= ' AND p.id>?';
-        $args[] = $afterId;
-    }
-    if ($selection !== null) {
-        if ($afterId === 0 && $originalId > 0 && !in_array($originalId, $selection, true)) $selection[] = $originalId;
-        if ($selection) {
-            $where .= ' AND p.id IN ('.implode(',', array_fill(0, count($selection), '?')).')';
-            array_push($args, ...$selection);
-            $fields .= ',(SELECT COUNT(*) FROM posts visible WHERE visible.topic_id=p.topic_id AND visible.status="normal" AND visible.id<=p.id) AS reply_floor';
-        }
-    }
-    // STRAIGHT_JOIN pins the page-first posts range; otherwise a small users
-    // table makes MariaDB scan every post of the topic to join back to users
-    // (measured 4.9ms vs 0.2ms on an 800-reply thread).
-    $rows = $selection === [] ? [] : h('SELECT '.$fields.' FROM posts p STRAIGHT_JOIN users u ON u.id=p.user_id WHERE '.$where.' ORDER BY p.id LIMIT '.($pageSize+1), $args)->fetchAll();
-    $hasMore = count($rows) > $pageSize;
-    if ($hasMore) array_pop($rows);
-    $lastRow = $hasMore ? end($rows) : null;
-    $nextAfter = (int)($lastRow['id'] ?? 0);
-    $rows = extension_transform_rows($readContext, $rows, $originalId);
-        $replyView = ['posts'=>$rows, 'topic'=>$topic, 'viewer'=>$user];
-        extension_preload('topic.replies', $replyView);
-        extension_preload('post.after-body', $replyView);
-        extension_preload('post.after', $replyView);
-        $viewerState = topic_page_viewer_state($rows, $id, $user, $user === null ? null : [
-            'bookmarked' => !empty($topic['viewer_bookmarked']),
-            'subscribed' => !empty($topic['viewer_subscribed']),
-        ]);
-        foreach ($rows as &$post) {
-            if (empty($viewerState['blocked'][(int)$post['user_id']])) continue;
-            $post['body_html'] = '<p class="blocked-post">你已屏蔽该用户的内容。</p>';
-            if (isset($post['body_markdown'])) $post['body_markdown'] = '';
-        }
-        unset($post);
-        $createdAt = (string)$topic['created_at'];
-        $lastPostAt = (string)$topic['last_post_at'];
-        $canEditTopic = !empty($topic['original_post_id']) && $user && ((int)$user['id'] === (int)$topic['user_id'] || $user['role'] === 'admin');
-        $bookmarked=$viewerState['bookmarked'];
-        $subscribed=$viewerState['subscribed'];
-         $threadView=['topic'=>$topic,'posts'=>$rows,'viewer'=>$user,'after_id'=>$afterId];
-        $body = '<header class="topic-page-heading" data-topic-id="'.(int)$topic['id'].'"><div class="topic-heading-topline"><a class="topic-category" href="'
-            .e(category_url(['id'=>(int)$topic['category_id'], 'slug'=>(string)($topic['category_slug'] ?? '')])).'">'.e($topic['category']).'</a>'
-            .'<span class="topic-state'.(!empty($topic['is_locked']) ? ' is-locked' : '').'">'.(!empty($topic['is_locked']) ? '已锁定' : '开放讨论').'</span></div>'
-            .'<div class="topic-title-row"><h1>'.e($topic['title']).'</h1>'.($canEditTopic ? '<a class="post-edit" href="'.e(post_edit_url((int)$topic['original_post_id'])).'">编辑</a>' : '').'</div>'
-            .'<div class="topic-page-meta"><span class="topic-owner-avatar" aria-hidden="true">'.e(text_slice($topic['username'], 0, 1)).'</span><a href="'.e(user_url((string)$topic['username'])).'">'.e($topic['username']).'</a>'
-            .'<time class="aurora-time-ready" datetime="'.e(str_replace(' ', 'T', substr($createdAt, 0, 19))).'" title="发布于 '.e(substr($createdAt, 0, 16)).'">'.e(relative_time_label($createdAt)).'</time>'
-            .'<span class="topic-views" aria-label="'.(int)$topic['view_count'].' 次浏览"><i aria-hidden="true"></i>'.(int)$topic['view_count'].'</span><span class="topic-meta-count">'.(int)$topic['reply_count'].' 条回复</span>'
-            .($topic['reply_count'] ? '<time class="aurora-time-ready" datetime="'.e(str_replace(' ', 'T', substr($lastPostAt, 0, 19))).'" title="最近更新 '.e(substr($lastPostAt, 0, 16)).'">最近更新 '.e(relative_time_label($lastPostAt)).'</time>' : '')
-            .'</div>'.extension_slot('topic.header.after', ['topic'=>$topic, 'viewer'=>$user])
-            .($user ? '<div class="topic-actions"><form method="post" action="/topic/'.$id.'/bookmark"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>'.($bookmarked ? '取消收藏' : '收藏主题').'</button></form>'
-                .'<form method="post" action="/topic/'.$id.'/subscribe"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>'.($subscribed ? '取消订阅' : '订阅回复').'</button></form>'
-                .'<details class="report-control"><summary>举报主题</summary><form method="post" action="/report"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="target_type" value="topic"><input type="hidden" name="target_id" value="'.$id.'"><textarea name="reason" minlength="5" maxlength="1000" placeholder="请填写举报原因" required></textarea><button>提交举报</button></form></details></div>' : '')
-            .'</header><section class="topic-thread" id="replies">';
-         $body = extension_slot('topic.thread.before', $threadView).$body;
-         $body .= extension_slot('topic.actions.after', ['topic'=>$topic, 'viewer'=>$user]);
-        $filterPostRows = extension_candidate_plugins('filter', 'post.row') !== [];
-        $showReplyHeading = $afterFloor < 2;
-        foreach ($rows as $index => $post) {
-            $floor = (int)($post['reply_floor'] ?? ($afterFloor + $index + 1));
-            $kind = $floor === 1 ? 'post-original' : 'post-reply';
-            if ($floor > 1 && $showReplyHeading) {
-                $body .= '<h2 class="replies-heading">回复 <span>'.(int)$topic['reply_count'].'</span></h2>';
-                $showReplyHeading = false;
-            }
-            $postCreatedAt = (string)$post['created_at'];
-            $canEditPost = $user && ((int)$user['id'] === (int)$post['user_id'] || $user['role'] === 'admin');
-            $liked=!empty($viewerState['liked'][(int)$post['id']]);
-            $postView = new PostView($post, $topic, $user, $floor, $floor === 1);
-            $postDraft = extension_decorate_post($postView);
-            $post['body_html'] = $postDraft->bodyHtml;
-            $canDeletePost = $floor > 1 && $canEditPost;
-            $body .= extension_slot('post.before', ['post'=>$post, 'topic'=>$topic, 'viewer'=>$user, 'floor'=>$floor]);
-            if ($filterPostRows) $rowStart = strlen($body);
-            $body .= '<article class="post '.$kind.'" id="p'.(int)$post['id'].'">';
-            if ($floor > 1) $body .= '<div class="reply-author"><span class="reply-avatar" aria-hidden="true">'.e(text_slice($post['username'], 0, 1)).'</span><div class="reply-author-meta"><a href="'.e(user_url((string)$post['username'])).'">'.e($post['username']).'</a><time class="aurora-time-ready" datetime="'.e(str_replace(' ', 'T', substr($postCreatedAt, 0, 19))).'" title="'.e(substr($postCreatedAt, 0, 16)).'">'.e(relative_time_label($postCreatedAt)).'</time></div>'.($canEditPost?'<a class="post-edit" href="'.e(post_edit_url((int)$post['id'])).'">编辑</a>':'').($canDeletePost?'<form class="post-delete" method="post" action="/post/'.(int)$post['id'].'/delete"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button type="submit">删除</button></form>':'').'<button class="reply-floor" type="button" data-floor="'.(int)$floor.'" aria-label="回复 '.$floor.' 楼">回复</button></div>';
-            $body .= '<div class="body">'.$post['body_html'].'</div>';
-            $body .= extension_slot('post.after-body', ['post'=>$post, 'topic'=>$topic, 'viewer'=>$user]);
-             if($user && $floor > 1){$likes=(int)($viewerState['likes'][(int)$post['id']]??0);$body.='<div class="post-tools"><form method="post" action="/post/'.(int)$post['id'].'/like"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>'.($liked?'已点赞':'点赞').' · '.$likes.'</button></form><details class="report-control"><summary>举报</summary><form method="post" action="/report"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="target_type" value="post"><input type="hidden" name="target_id" value="'.(int)$post['id'].'"><textarea name="reason" minlength="5" maxlength="1000" placeholder="请填写举报原因" required></textarea><button>提交举报</button></form></details><form method="post" action="/user/'.(int)$post['user_id'].'/block"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>屏蔽用户</button></form>'.extension_render_post_actions($postView).'</div>';}
-            $body .= '</article>';
-            if ($filterPostRows) {
-                $row = extension_filter('post.row', substr($body, $rowStart), ['post'=>$post, 'topic'=>$topic, 'viewer'=>plugin_viewer_summary($user), 'floor'=>$floor]);
-                $body = substr_replace($body, $row, $rowStart);
-            }
-            $body .= extension_slot('post.after', ['post'=>$post, 'topic'=>$topic, 'viewer'=>$user, 'floor'=>$floor]);
-        }
-        $body .= '</section>'.extension_slot('topic.thread.after',$threadView);
-        $currentPage = $displayPage;
-        $nextUrl = '';
-        if ($nextAfter > 0) {
-            $nextUrl = '/topic-'.$id.'-'.($displayPage + 1);
-            \LiteBBS\Application\NumericPageCursor::rememberTopicNext($id, $currentPage, $pageSize, $nextAfter);
-        }
-        $pagination = ['context'=>'topic','page_size'=>$pageSize,'first_url'=>topic_url($topic),'current_page'=>$currentPage,'has_more'=>$nextUrl !== '','next_url'=>$nextUrl];
-        $pagination += \LiteBBS\Application\Pagination::forView($currentPage, $selection === null ? (int)$topic['reply_count'] + 1 : null, $pageSize, topic_url($topic), '/topic-'.$id);
-        $paginationHtml = theme_render_standard('pagination', ['pagination'=>$pagination], static fn(array $view): string => template_pagination_fallback($view['pagination']));
-        $body .= $paginationHtml;
-        if (!empty($topic['is_locked'])) $body .= '<p class="locked-note">该主题已锁定，暂不能回复。</p>';
-        elseif ($user) $body .= '<section class="reply-composer" id="reply-composer" aria-labelledby="reply-composer-title"><div class="reply-composer-heading"><div><p class="eyebrow">YOUR REPLY</p><h2 id="reply-composer-title">参与讨论</h2></div><span>以 '.e($user['username']).' 的身份回复</span></div><div class="reply-quote-note" hidden><strong></strong><blockquote></blockquote></div><form method="post" action="/t/'.$id.'/reply"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" id="reply-to-post" name="reply_to_post" value=""><label class="reply-editor" for="reply-body"><span>回复内容</span><textarea id="reply-body" name="body" maxlength="'.LITEBBS_BODY_MAX_CHARS.'" rows="7" placeholder="写下清晰、友善且有帮助的回复…" required></textarea></label>'.extension_slot('reply.create.fields', ['topic'=>$topic, 'user'=>$user]).extension_slot('reply.create.sidebar', ['topic'=>$topic, 'user'=>$user]).'<div class="reply-composer-actions"><small>支持换行纯文本，最多 '.number_format(LITEBBS_BODY_MAX_CHARS).' 字</small><button class="primary">发布回复</button></div>'.extension_slot('reply.form.after', ['topic'=>$topic, 'user'=>$user]).'</form></section>';
-        else $body .= '<section class="reply-composer is-guest" id="reply-composer" aria-labelledby="reply-composer-title"><div class="reply-composer-heading"><div><p class="eyebrow">YOUR REPLY</p><h2 id="reply-composer-title">参与讨论</h2></div><span>登录后参与回复</span></div><div class="reply-quote-note" hidden><strong></strong><blockquote></blockquote></div><input type="hidden" id="reply-to-post" value=""><div class="reply-editor"><label for="reply-body">回复内容</label><div class="reply-guest-frame"><textarea id="reply-body" rows="7" readonly aria-label="登录后即可回复本帖"></textarea><div class="reply-guest-cta"><a class="primary" href="/login?return_to='.e(rawurlencode(topic_url($topic))).'">登录回复</a></div></div></div></section>';
-        $coreBody = $body;
-        $body = theme_render_page('topic', ['topic'=>$topic, 'posts'=>array_values($rows), 'viewer'=>$user, 'content'=>ThemeTrustedHtml::fromCore($coreBody), 'pagination'=>ThemeTrustedHtml::fromCore($paginationHtml)], static fn(array $view): string => $coreBody);
-
-    $topicPageTitle = $topic['title'].($displayPage > 1 ? ' · 第 '.$displayPage.' 页' : '');
-    if ($cachePage) {
-        ob_start();
-        page($topicPageTitle, $body, '讨论主题：'.$topic['title'], true);
-        $html = (string)ob_get_clean();
-        $etag = page_cache_etag($html);
-        page_cache_write($pageCacheKey, [$html, $etag], 120, page_cache_stale_seconds());
-        if (page_cache_respond($html, $versions, 'MISS', $etag)) echo $html;
-    } else {
-        ob_start();
-        page($topicPageTitle, $body, '讨论主题：'.$topic['title'], true);
-        $html = (string)ob_get_clean();
-        if ($user !== null && !extension_dynamic_read_page('topic')) {
-            user_mirror_store(request_raw_path(), page_cache_etag($html), $html, user_mirror_versions(['topic:'.$id, 'categories']));
-        }
-        echo $html;
-    }
-    return;
-}
-
-if (preg_match('~^/(?:c/(\d+)|category-(\d+)(?:-(\d+))?)$~', $path, $match)) {
-    $categoryId = (string)($match[1] ?? '');
-    $numericCategoryId = (string)($match[2] ?? '');
-    $numericPage = $numericCategoryId !== '' ? (int)($match[3] ?? 1) : 1;
-    $id = (int)($categoryId !== '' ? $categoryId : $numericCategoryId);
-    if ($categoryId !== '' && $path !== '/c/'.$id) redirect('/c/'.$id, 301);
-    if ($numericCategoryId !== '') {
-        if ($numericPage <= 1) {
-            // Same duplicate-page-1 rule as topics: /category-N and
-            // /category-N-{0,1} must defer to the canonical /c/N.
-            if (\LiteBBS\Application\Permalink::isDefault('category')) redirect('/c/'.$id, 301);
-            $canonicalCategory = h('SELECT id,slug FROM categories WHERE id=?', [$id])->fetch();
-            redirect(is_array($canonicalCategory) ? category_url($canonicalCategory) : '/c/'.$id, 301);
-        }
-        if ($path !== '/category-'.$id.'-'.$numericPage) redirect('/category-'.$id.'-'.$numericPage, 301);
-    }
-    // ?page=N would render page-1 content under the /c/N canonical; fold it
-    // into the numbered category canonical instead of serving a duplicate.
-    if (isset($query['page'])) {
-        $pageParam = $query['page'];
-        $pageNumber = is_string($pageParam) && preg_match('~^[1-9][0-9]{0,6}$~', $pageParam) === 1 ? (int)$pageParam : 0;
-        if ($pageNumber < 1 || array_diff(array_keys($query), ['page']) !== []) fail(400, '分页参数无效');
-        redirect($pageNumber === 1 ? '/c/'.$id : '/category-'.$id.'-'.$pageNumber, 301);
-    }
-    $config = load_config();
-    $theme = (string)($config['theme'] ?? 'default');
-    $pageSize = theme_page_size($theme, 'category');
-    // Cursor links use the keyset path; numbered paths stay compatible.
-    $cursorToken = $query['after'] ?? null;
-    $displayPage = $numericPage;
-    $categoryItemCount = null;
-    if ($cursorToken !== null) {
-        if (!is_string($cursorToken) || array_diff(array_keys($query), ['after']) !== [] || $numericCategoryId !== '') fail(400, '分页参数无效');
-        try { $displayPage = \LiteBBS\Application\FeedCursor::decode($cursorToken)['n']; }
-        catch (InvalidArgumentException) { fail(404, '页面不存在'); }
-        $categoryCursor = $cursorToken;
-    } elseif ($numericCategoryId !== '') {
-        $categoryItemCount = cached_topic_count('pagination', $id);
-        $categoryPageCount = \LiteBBS\Application\NumericPageCursor::pageCount($categoryItemCount, $pageSize);
-        if ($numericPage > $categoryPageCount) fail(404, '页面不存在');
-        $categoryCursor = $numericPage > 1 ? \LiteBBS\Application\NumericPageCursor::feed($numericPage, $pageSize, $id, $categoryItemCount) : '';
-        if ($numericPage > 1 && $categoryCursor === '') fail(404, '页面不存在');
-    } else {
-        $categoryCursor = '';
-    }
-    try {
-        $categoryCursorData = $categoryCursor === '' ? null : \LiteBBS\Application\FeedCursor::decode($categoryCursor);
-    } catch (InvalidArgumentException) {
-        fail(404, '页面不存在');
-    }
-    $viewer = empty($cookies[session_name()]) ? null : current_user();
-    $anonymous = $viewer === null;
-    $cachePage = $anonymous && empty($cookies[session_name()]) && theme_effective_package($theme) !== null && !extension_dynamic_read_page('category');
-    // Same rule as the topic route: only the shared page-cache key needs the
-    // plugin/theme generations and the asset signature; the feed object key does not.
-    $versions = cache_versions($cachePage
-        ? ['categories','category-feed:'.$id,'extension-read-pages','plugins','theme-settings:'.$theme,'page-shell','settings','permalink']
-        : ['categories','category-feed:'.$id,'extension-read-pages']);
-    $pageCacheKey = '';
-    if ($cachePage) {
-        $pageCacheKey = 'category-page:v10:'.$pageSize.':'.$id.':'.hash('sha256',public_host_scope()."\0".$categoryCursor."\0".request_raw_path()).':'.page_shell_signature($config, $theme, $versions).':'.(int)$versions['categories'].':'.(int)$versions['category-feed:'.$id].':'.(int)$versions['extension-read-pages'].':'.(int)$versions['plugins'].':'.(int)$versions['theme-settings:'.$theme];
-    } else {
-        page_cache_bypass($anonymous && empty($cookies[session_name()]) ? 'request' : 'session');
-    }
-    if ($cachePage && ($cachedPage = page_cache_read($pageCacheKey, 120, true, page_cache_stale_seconds())) !== null) {
-        $html = (string)($cachedPage[0] ?? '');
-        if (page_cache_respond($html, $versions, 'HIT', is_string($cachedPage[1] ?? null) ? $cachedPage[1] : null)) echo $html;
-        return;
-    }
-    $category = h('SELECT id,title,description FROM categories WHERE id=? AND is_visible=1', [$id])->fetch();
-    if (!$category) fail(404, '分区不存在');
-    if (!extension_permits('category.view', ['actor'=>$viewer, 'category'=>$category])) fail(404, '分区不存在');
-    $key = 'category:v8:'.$pageSize.':'.$id.':'.hash('sha256',$categoryCursor).':'.(int)$versions['category-feed:'.$id].':'.(int)$versions['categories'].':'.(int)$versions['extension-read-pages'];
-    $readContext = new ReadSelection('category', $pageSize + 1, $id, $categoryCursorData, isset($viewer['id']) ? (int)$viewer['id'] : null);
-    $selection = $displayPage > 1 ? null : extension_select_ids($readContext);
-    $loadRows = static fn(): array => read_feed_rows($categoryCursorData, $pageSize, $id, $selection, $viewer);
-    $categoryPolicies = extension_candidate_plugins('policies', 'category.view');
-    $rows = $categoryCursorData === null && $selection === null && $categoryPolicies === [] && !$cachePage ? cached($key, 120, $loadRows) : $loadRows();
-    $hasMore = count($rows) > $pageSize;
-    if ($hasMore) array_pop($rows);
-    $boundaryTopic = $rows ? end($rows) : null;
-    if ($hasMore && $numericCategoryId !== '' && $selection === null && is_array($boundaryTopic)) {
-        \LiteBBS\Application\NumericPageCursor::rememberNext($id, $displayPage, $pageSize, $boundaryTopic);
-    }
-
-    $rows = extension_transform_rows($readContext, $rows);
-    $categoryView=['category'=>$category,'topics'=>$rows,'viewer'=>$viewer,'next_page'=>$hasMore ? $displayPage + 1 : null];
-    extension_preload('category.feed.items', $categoryView);
-    $nextUrl = $hasMore && is_array($boundaryTopic)
-        ? '/category-'.$id.'-'.($displayPage + 1)
-        : '';
-    $pagination = ['context'=>'category','page_size'=>$pageSize,'first_url'=>'/c/'.$id,'current_page'=>$displayPage,'has_more'=>$hasMore,'next_url'=>$nextUrl];
-    $pagination += \LiteBBS\Application\Pagination::forView($displayPage, $selection === null ? feed_pagination_count($displayPage, $hasMore, $pageSize, $id) : null, $pageSize, '/c/'.$id, '/category-'.$id);
-    $paginationHtml=theme_render_standard('pagination',['pagination'=>$pagination],static fn(array $view): string => template_pagination_fallback($view['pagination']));
-    $body = theme_render_page('category', ['category'=>$category, 'topics'=>$rows, 'viewer'=>$viewer, 'pagination'=>ThemeTrustedHtml::fromCore($paginationHtml)], static function () use ($category, $rows, $viewer, $categoryView, $paginationHtml): string {
-        $body = '<p class="eyebrow">SPACE / '.e($category['title']).'</p><h1>'.e($category['title']).'</h1><p>'.e($category['description']).'</p>'.extension_slot('category.header.after', $categoryView).extension_slot('category.feed.before', $categoryView);
-        foreach ($rows as $topic) $body .= topic_feed_item_html($topic, $viewer, 'category', false);
-        return $body.extension_slot('category.feed.after', $categoryView).$paginationHtml;
-    });
-    ob_start();
-    page($category['title'].($displayPage > 1 ? ' · 第 '.$displayPage.' 页' : ''), $body, $category['description'], true);
-    $html = (string)ob_get_clean();
-    if ($cachePage) {
-        $etag = page_cache_etag($html);
-        page_cache_write($pageCacheKey, [$html, $etag], 120, page_cache_stale_seconds());
-        if (page_cache_respond($html, $versions, 'MISS', $etag)) echo $html;
-    } else {
-        if ($viewer !== null && !extension_dynamic_read_page('category')) {
-            user_mirror_store(request_raw_path(), page_cache_etag($html), $html, user_mirror_versions(['category-feed:'.$id, 'categories']));
-        }
-        echo $html;
-    }
-    return;
-}
+    require_once __DIR__.'/../scripts/runtime-discussion.php';
+    LiteBBSDiscussionController::read($request);
 }
 
 }
 
 namespace {
 // ===== reply-handler.php =====
-function handle_topic_reply(\LiteBBS\Framework\Request $request, int $topicId): never {
-    require_post();
-    $input = $request->post;
-    $files = $request->files;
-    $user=current_user();
-    if(!$user)redirect('/login');
-    $body=trim((string)($input['body']??''));
-    $replyTo=(int)($input['reply_to_post']??0);
-    if($replyTo){
-        $target=h('SELECT p.body_markdown,p.topic_id,u.username,t.id AS visible_topic_id,c.id AS visible_category_id,c.title AS visible_category FROM posts p JOIN topics t ON t.id=p.topic_id JOIN categories c ON c.id=t.category_id JOIN users u ON u.id=p.user_id WHERE p.id=? AND p.status="normal" AND t.status="normal" AND c.is_visible=1',[$replyTo])->fetch();
-        if(!$target||(int)$target['topic_id']!==$topicId)fail(400,'回复目标无效');
-        if(!extension_permits('category.view',['actor'=>$user,'category'=>['id'=>(int)$target['visible_category_id'],'title'=>(string)$target['visible_category']]])||!extension_permits('topic.view',['actor'=>$user,'topic'=>['id'=>(int)$target['visible_topic_id'],'category_id'=>(int)$target['visible_category_id']]]))fail(404,'回复目标不存在');
-        $quoted=preg_split('/\R/u',(string)$target['body_markdown'])?:[];
-        $body='回复 '.$target['username']."：\n> ".implode("\n> ",$quoted)."\n\n".$body;
-    }
-    if(text_length($body)<1||text_length($body)>LITEBBS_BODY_MAX_CHARS)fail(400,'回复长度无效');
-    enforce_content_rate_limit('reply',(int)$user['id']);
-    $topic=h('SELECT t.id,t.category_id,t.user_id FROM topics t JOIN categories c ON c.id=t.category_id WHERE t.id=? AND t.status="normal" AND t.is_locked=0 AND c.is_visible=1',[$topicId])->fetch();
-    if(!$topic)fail(404,'主题不存在、分区已隐藏或主题已锁定');
-    extension_authorize_speaking($user, 'topic.reply', ['topic'=>$topic]);
-    extension_authorize('topic.reply', ['actor'=>$user, 'topic'=>$topic]);
-    $draft = extension_apply_command('reply.create', new ContentDraft('reply', '', $body, (int)$topic['category_id']), ['actor'=>$user, 'topic'=>$topic]);
-    $body = $draft->body;
-    if(text_length($body)<1||text_length($body)>LITEBBS_BODY_MAX_CHARS)fail(400,'回复长度无效');
-    $body = extension_preprocess_post_markdown($body, ['topic_id'=>$topicId,'actor_id'=>(int)$user['id'],'kind'=>'reply']);
-    if(text_length($body)<1||text_length($body)>LITEBBS_BODY_MAX_CHARS)fail(400,'回复长度无效');
-    $bodyHtml=extension_render_post_body($body, ['topic_id'=>$topicId,'actor_id'=>(int)$user['id'],'kind'=>'reply']);
-    $hasLastPostPointer = topic_last_post_pointer_available();
-    $hasParticipants = topic_participants_available();
-    $uploads = extension_safe_uploads($files);
-    [$topic, $postId, $topicAuthorId] = \LiteBBS\Application\transaction_manager()->run(static function (PDO $pdo) use ($topicId, $user, $body, $bodyHtml, $input, $files, $uploads, $hasLastPostPointer, $hasParticipants): array {
-        $topic=h('SELECT t.id,t.category_id,t.user_id FROM topics t WHERE t.id=? AND t.status="normal" AND t.is_locked=0 FOR UPDATE',[$topicId])->fetch();
-        if(!$topic)fail(404,'主题不存在、分区已隐藏或主题已锁定');
-        enforce_post_interval((int)$user['id'], true);
-        if(!h('SELECT id FROM categories WHERE id=? AND is_visible=1 LOCK IN SHARE MODE',[(int)$topic['category_id']])->fetch()) fail(404,'主题不存在、分区已隐藏或主题已锁定');
-        h('INSERT INTO posts(topic_id,user_id,body_markdown,body_html,created_at) VALUES(?,?,?,?,UTC_TIMESTAMP(6))',[$topic['id'],$user['id'],$body,$bodyHtml]);
-        $postId=(int)$pdo->lastInsertId();
-        $topicAuthorId=(int)$topic['user_id'];
-        if($topicAuthorId!==(int)$user['id'])extension_create_notification($topicAuthorId,(int)$user['id'],'reply',$topicId,$postId);
-        if ($hasParticipants) h('INSERT INTO topic_participants(topic_id,user_id,last_post_id) VALUES(?,?,?) ON DUPLICATE KEY UPDATE last_post_id=GREATEST(last_post_id,VALUES(last_post_id))', [$topicId,$user['id'],$postId]);
-        h('INSERT INTO notification_outbox(topic_id,post_id,actor_id,pending_topic_id,created_at) VALUES(?,?,?,?,UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE actor_id=IF(VALUES(post_id)>post_id,VALUES(actor_id),actor_id),created_at=IF(VALUES(post_id)>post_id,VALUES(created_at),created_at),post_id=GREATEST(post_id,VALUES(post_id))',[$topicId,$postId,(int)$user['id'],$topicId]);
-        $updated=$hasLastPostPointer
-            ? h('UPDATE topics SET reply_count=reply_count+1,last_post_id=GREATEST(COALESCE(last_post_id,0),?),last_post_at=UTC_TIMESTAMP(6) WHERE id=? AND category_id=? AND status="normal" AND is_locked=0',[$postId,$topicId,(int)$topic['category_id']])
-            : h('UPDATE topics SET reply_count=reply_count+1,last_post_at=UTC_TIMESTAMP(6) WHERE id=? AND category_id=? AND status="normal" AND is_locked=0',[$topicId,(int)$topic['category_id']]);
-        if($updated->rowCount()!==1)fail(409,'主题状态已变化，请刷新后重试');
-        extension_event_or_fail('post.created', ['topic_id'=>$topicId, 'post_id'=>$postId, 'actor_id'=>(int)$user['id'], 'post'=>$input, 'files'=>$files, 'user'=>$user]);
-        extension_event_or_fail('post.created.v2', ['topic_id'=>$topicId,'post_id'=>$postId,'actor_id'=>(int)$user['id'],'body'=>$body,'uploads'=>$uploads]);
-        extension_enqueue_async_event('post.created.async', ['topic_id'=>$topicId, 'post_id'=>$postId, 'actor_id'=>(int)$user['id']]);
-        return [$topic, $postId, $topicAuthorId];
-    });
-    // Lists and numbered-page boundaries must observe the same ordering generation.
-    // 'site-stats' intentionally stays out: reply totals converge through that
-    // plugin's 60s TTL instead of re-running a full-table aggregate per reply.
-    $keys = array_merge(['topic:'.$topicId, 'sitemap'], topic_listing_cache_keys((int)$topic['category_id']));
-    if ($topicAuthorId !== (int)$user['id']) $keys[] = 'unread-user:'.$topicAuthorId;
-    invalidate_many($keys);
-    search_index_topics([$topicId]);
-    redirect('/t/'.$topicId.'#p'.$postId);
+function handle_topic_reply(\LiteBBS\Framework\Request $request, int $topicId): never
+{
+    require_once __DIR__.'/../scripts/runtime-publishing.php';
+    LiteBBSPublishingController::reply($request, $topicId);
 }
 
 }
@@ -5080,8 +3459,7 @@ function register_application_routes(\LiteBBS\Framework\Router $router): void
     $router->add('GET', '~^/search$~', $account);
     $market = $handler('market.php', 'handle_market');
     $backend = $handler('admin.php', 'handle_backend_routes');
-    $router->add(['GET', 'POST'], '~^/admin/categories$~', $backend);
-    $router->add(['GET', 'POST'], '~^/admin/(?:market|extensions)$~', $backend);
+    $router->add(['GET', 'POST'], '~^/admin(?:/(?:categories|market|extensions|themes|plugins|scanner|users|users/edit|settings|content|reports|audit))?$~', $backend);
     $router->add('POST', '~^/admin/extension-share$~', $backend);
     $router->add('GET', '~^/extension-download/(?P<token>[a-f0-9]{48})$~', static function (\LiteBBS\Framework\Request $request, \LiteBBS\Framework\Container $container, array $params): \LiteBBS\Framework\Response {
         return \ExtensionShareService::downloadResponse((string)$params['token']);
@@ -5094,11 +3472,7 @@ function register_application_routes(\LiteBBS\Framework\Router $router): void
     $router->add('GET', '~^/market/package/(?P<submissionId>[0-9]+)$~', static function (\LiteBBS\Framework\Request $request, \LiteBBS\Framework\Container $container, array $params): \LiteBBS\Framework\Response {
         return market_package_response($request, (int)$params['submissionId']);
     });
-    $router->add(['GET', 'POST'], '~^/admin/(?:themes|plugins)$~', $backend);
-    $router->add(['GET', 'POST'], '~^/admin/scanner$~', $backend);
-    $router->add(['GET', 'POST'], '~^/admin/(?:users|users/edit|settings|content)$~', $backend);
-    $router->add(['GET', 'POST'], '~^/admin/reports$~', $backend);
-    $router->add(['GET', 'POST'], '~^/admin/audit$~', $backend);
+
     $router->add(['GET', 'POST'], '~^/messages$~', $handler('messages.php', 'handle_messages'));
     $community = $handler('community.php', 'handle_community_routes');
     $router->add('POST', '~^/avatar/upload$~', $community);
@@ -5108,12 +3482,80 @@ function register_application_routes(\LiteBBS\Framework\Router $router): void
     $router->add('POST', '~^/(?:topic/[0-9]+/(?:bookmark|subscribe)|post/[0-9]+/(?:like|delete)|report|user/[0-9]+/(?:block|unblock))$~', $community);
     $router->add(['GET', 'POST'], '~^/p/[0-9]+/edit$~', $handler('post-edit.php', 'handle_post_edit'));
     $router->add('GET', '~^/(?:t/[0-9]+|c/[0-9]+|topic-[0-9]+(?:-[0-9]+)?|category-[0-9]+(?:-[0-9]+)?)$~', $handler('read-pages.php', 'handle_read_pages'));
-    $router->add(['GET', 'POST'], '~^/admin$~', $backend);
 }
 
 }
 
 namespace LiteBBS\Application {
+final class FeedPage
+{
+    public readonly int $number;
+    public readonly string $cursor;
+    private readonly ?array $boundary;
+    private readonly string $surface;
+
+    public function __construct(array $query, int $page, private int $size, private ?int $category = null)
+    {
+        $this->surface = $category === null ? 'home' : 'category';
+        if (isset($query['page']) && ($category !== null || $page === 1)) {
+            $value = $query['page'];
+            if (!is_string($value) || !preg_match('~^[1-9][0-9]{0,6}$~', $value) || count($query) !== 1) \fail(400, '分页参数无效');
+            \redirect($value === '1' ? $this->firstUrl() : $this->prefix().'-'.$value, 301);
+        }
+        $token = $query['after'] ?? null;
+        if ($token !== null) {
+            if (!is_string($token) || count($query) !== 1 || $page > 1) \fail(400, '分页参数无效');
+        } elseif ($page > 1) {
+            $count = \cached_topic_count('pagination', $category);
+            if ($page > NumericPageCursor::pageCount($count, $size)) \fail(404, '页面不存在');
+            $token = NumericPageCursor::feed($page, $size, $category, $count);
+            if ($token === '') \fail(404, '页面不存在');
+        }
+        $this->cursor = $token ?? '';
+        try {
+            $this->boundary = $token === null ? null : FeedCursor::decode($token);
+        } catch (\InvalidArgumentException) {
+            if ($category === null) \fail(400, '分页游标无效');
+            \fail(404, '页面不存在');
+        }
+        $this->number = $page > 1 ? $page : ($this->boundary['n'] ?? 1);
+    }
+
+    private function firstUrl(): string { return $this->category === null ? '/' : '/c/'.$this->category; }
+    private function prefix(): string { return $this->category === null ? '/forum' : '/category-'.$this->category; }
+
+    public function load(?array $viewer, bool $cachePage, array $versions, bool $numbered): array
+    {
+        $context = new \ReadSelection($this->surface, $this->size + 1, $this->category, $this->boundary, isset($viewer['id']) ? (int)$viewer['id'] : null);
+        $selection = $this->number > 1 ? null : \extension_select_ids($context);
+        $policies = \extension_candidate_plugins('policies', 'category.view');
+        $load = fn(): array => \read_feed_rows($this->boundary, $this->size, $this->category, $selection, $viewer);
+        if (!$cachePage && $this->boundary === null && $selection === null && !$policies) {
+            $generation = $this->category === null ? 'home-feed' : 'category-feed:'.$this->category;
+            $prefix = $this->surface.':v8:'.$this->size.':'.($this->category === null ? '' : $this->category.':');
+            $key = $prefix.hash('sha256', $this->cursor).':'.$versions[$generation].':'.$versions['categories'].':'.$versions['extension-read-pages'];
+            $rows = \cached($key, 120, $load);
+        } else {
+            $rows = $load();
+        }
+        $more = count($rows) > $this->size;
+        if ($more) array_pop($rows);
+        if ($more && $numbered && $selection === null) NumericPageCursor::rememberNext($this->category, $this->number, $this->size, end($rows));
+        return [\extension_transform_rows($context, $rows), $more, $selection === null];
+    }
+
+    public function pagination(bool $more, bool $standard): string
+    {
+        $first = $this->firstUrl();
+        $prefix = $this->prefix();
+        $count = $standard ? \feed_pagination_count($this->number, $more, $this->size, $this->category) : null;
+        $pagination = ['context'=>$this->surface, 'page_size'=>$this->size, 'first_url'=>$first, 'current_page'=>$this->number,
+            'has_more'=>$more, 'next_url'=>$more ? $prefix.'-'.($this->number + 1) : ''];
+        $pagination += Pagination::forView($this->number, $count, $this->size, $first, $prefix);
+        return \theme_render_standard('pagination', ['pagination'=>$pagination], static fn(array $view): string => \template_pagination_fallback($view['pagination']));
+    }
+}
+
 final class FeedCursor
 {
     /** @return array{p: int, d: string, i: int, n: int} */

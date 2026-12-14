@@ -28,39 +28,38 @@ $base = rtrim((string)($argv[1] ?? (getenv('LITEBBS_BENCH_BASE') ?: 'http://127.
 if (!preg_match('~^https?://[^/]+$~', $base)) {
     throw new InvalidArgumentException('Base URL must look like http://host:port.');
 }
-$rounds = max(10, min(1000, (int)($argv[2] ?? 60)));
+$rounds = max(10, min(1000, (int)($argv[2] ?? 300)));
 $budgetMs = max(1.0, (float)(getenv('LITEBBS_BENCH_BUDGET_MS') ?: 20));
 $cookie = trim((string)getenv('LITEBBS_BENCH_COOKIE'));
 $userAgent = (string)(getenv('LITEBBS_BENCH_UA') ?: '');
 
-$request = static function (string $url) use ($cookie, $userAgent): array {
+$handle = curl_init();
+$requestHeaders = [];
+if ($cookie !== '') $requestHeaders[] = 'Cookie: '.$cookie;
+if ($userAgent !== '') $requestHeaders[] = 'User-Agent: '.$userAgent;
+curl_setopt_array($handle, [
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_TIMEOUT_MS => 5000,
+    CURLOPT_PROXY => '',
+    CURLOPT_ENCODING => '',
+    CURLOPT_HTTPHEADER => $requestHeaders,
+    CURLOPT_HEADERFUNCTION => static function ($handle, string $line) use (&$headers): int {
+        $parts = explode(':', $line, 2);
+        if (count($parts) === 2) $headers[strtolower(trim($parts[0]))] = trim($parts[1]);
+        return strlen($line);
+    },
+]);
+$request = static function (string $url) use ($handle, &$headers): array {
     $headers = [];
-    $handle = curl_init($url);
-    $requestHeaders = [];
-    if ($cookie !== '') $requestHeaders[] = 'Cookie: '.$cookie;
-    if ($userAgent !== '') $requestHeaders[] = 'User-Agent: '.$userAgent;
-    curl_setopt_array($handle, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_TIMEOUT_MS => 5000,
-        CURLOPT_PROXY => '',
-        CURLOPT_ENCODING => '',
-        CURLOPT_HTTPHEADER => $requestHeaders,
-        CURLOPT_HEADERFUNCTION => static function ($handle, string $line) use (&$headers): int {
-            $parts = explode(':', $line, 2);
-            if (count($parts) === 2) $headers[strtolower(trim($parts[0]))] = trim($parts[1]);
-            return strlen($line);
-        },
-    ]);
+    curl_setopt($handle, CURLOPT_URL, $url);
     $body = curl_exec($handle);
-    $result = [
+    return [
         'code' => (int)curl_getinfo($handle, CURLINFO_RESPONSE_CODE),
         'ms' => (float)curl_getinfo($handle, CURLINFO_TOTAL_TIME) * 1000,
         'body' => is_string($body) ? $body : '',
         'cache' => (string)($headers['x-litebbs-page-cache'] ?? ''),
         'timing' => (string)($headers['server-timing'] ?? ''),
     ];
-    curl_close($handle);
-    return $result;
 };
 
 $home = $request($base.'/');
@@ -117,7 +116,8 @@ foreach ($routes as $label => $path) {
         'p95_ms' => round($pick(0.95), 2), 'p99_ms' => round($pick(0.99), 2), 'max_ms' => round(max($times), 2),
         'cache' => $states, 'http' => $codes];
     $table[] = $row;
-    $ok = $row['p95_ms'] <= $budgetMs;
+    $ok = count($times) === $rounds && $row['p95_ms'] <= $budgetMs;
+    if (count($times) !== $rounds) printf("%s HTTP: %s\n", $label, json_encode($codes));
     if (!$ok) $failed = true;
     printf("%-10s p50 %6.2f  p95 %6.2f  p99 %6.2f  max %7.2f  %s  %s\n", $label,
         $row['p50_ms'], $row['p95_ms'], $row['p99_ms'], $row['max_ms'], $ok ? 'PASS' : 'FAIL',

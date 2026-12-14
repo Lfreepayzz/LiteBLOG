@@ -117,7 +117,6 @@ if ($assetMethod === 'GET' || $assetMethod === 'HEAD') {
             // matching the framework's asset handlers.
             $versioned = isset($_GET['v']) && is_string($_GET['v']) && hash_equals(trim($etag, '"'), $_GET['v']);
             header('Cache-Control: '.($versioned ? 'public, max-age=31536000, immutable' : 'public, max-age=0, must-revalidate'));
-            foreach ($securityHeaders as $header) header($header);
             header('ETag: '.$etag);
             header('Last-Modified: '.gmdate('D, d M Y H:i:s', $mtime).' GMT');
             $notModified = false;
@@ -147,89 +146,34 @@ if ($assetMethod === 'GET' || $assetMethod === 'HEAD') {
 }
 
 // Anonymous HTML mirror: serve the last rendered anonymous page straight from
-// disk before the framework boots. The framework still owns correctness; the
-// mirror stores the cache-version stamp of the render and is only served while
-// every stamped version still matches its authoritative version file. That
-// makes a long TTL safe under content writes (any new post/reply/setting bumps
-// a version and the mirror falls through to a fresh render), while repeat hits
-// stay in the low milliseconds even when OPcache is unavailable. The TTL only
-// bounds time-derived content such as relative timestamps. Disable with
-// LITEBBS_HTML_MIRROR_TTL=0. Requests with a session cookie, a non-mirrorable
-// query string, or an unfinished install always fall through.
+// disk before the framework boots. Cookie-bearing requests never use the public mirror.
 require_once __DIR__.'/app/mirror.php';
-{
-    $mirrorTtlEnv = getenv('LITEBBS_HTML_MIRROR_TTL');
-    if ($mirrorTtlEnv === false) {
-        // Match the framework page-cache/browser window by default so a valid
-        // mirror is not thrown away every couple of seconds.
-        $mirrorMaxAge = (int)(getenv('LITEBBS_PAGE_MAX_AGE') ?: '');
-        $mirrorTtl = $mirrorMaxAge > 0 ? $mirrorMaxAge : 120;
-    } else {
-        $mirrorTtl = max(0, (int)$mirrorTtlEnv);
-    }
-    $mirrorTtl = min(120, $mirrorTtl);
-    $mirrorMethod = (string)($_SERVER['REQUEST_METHOD'] ?? 'GET');
-    $mirrorQuery = $mirrorTtl > 0 ? HtmlMirror::canonicalQuery($uriPath, $_GET) : null;
-    if ($mirrorQuery !== null && (string)getenv('LITEBBS_REDIS_HOST') === ''
-        && ($mirrorMethod === 'GET' || $mirrorMethod === 'HEAD')
-        && !isset($_COOKIE['__Host-lbbs']) && !isset($_COOKIE['lbbs'])
-        && stripos((string)($_SERVER['HTTP_CACHE_CONTROL'] ?? ''), 'no-cache') === false
-        && stripos((string)($_SERVER['HTTP_PRAGMA'] ?? ''), 'no-cache') === false
-        && is_file(__DIR__.'/database/install.lock')) {
-        // The mirror key is host-neutral; the render records the host scope in
-        // meta 'h' (canonical tags embed Host when the site URL is unset), so
-        // this reader enforces it without booting database/config.php.
-        HtmlMirror::serve(
-            __DIR__.'/cache/mirror-v4-'.HtmlMirror::key('', $uriPath, $mirrorQuery).'.html',
-            'MIRROR', true, $mirrorTtl, 3600, $securityHeaders
-        );
-    }
+$userTtl = getenv('LITEBBS_USER_MIRROR_TTL');
+if ($userTtl === false) {
+    $accelerated = (extension_loaded('Zend OPcache') && (int)ini_get('opcache.enable') === 1)
+        || (extension_loaded('apcu') && (int)ini_get('apc.enabled') === 1);
+    $userTtl = $accelerated ? 0 : 10;
 }
-
-// Signed-in HTML mirror (opt-in via LITEBBS_USER_MIRROR_TTL, 0 = off). The
-// anonymous mirror above deliberately skips any request with a session cookie;
-// on hosts without OPcache those requests would recompile the whole framework
-// on every view. The framework stores a render per session cookie and per path
-// (and allowlisted query) with the same cache-version stamp as the anonymous
-// mirror, so content writes invalidate it, logout deletes it, and stale time
-// labels are bounded by the TTL. Everything else (actions, editor pages,
-// non-allowlisted queries) falls through to the framework.
-{
-    // Hosts without a bytecode cache pay a ~30ms compile floor on every
-    // dynamic view; there a short-TTL page mirror is the only way to reach
-    // low single-digit milliseconds. Explicit LITEBBS_USER_MIRROR_TTL always
-    // wins (0 disables); otherwise it auto-enables at 10s only when neither
-    // OPcache nor APCu is available.
-    $userMirrorTtlEnv = getenv('LITEBBS_USER_MIRROR_TTL');
-    if ($userMirrorTtlEnv === false) {
-        $userMirrorAccelerated = (extension_loaded('Zend OPcache') && (int)ini_get('opcache.enable') === 1)
-            || (extension_loaded('apcu') && (int)ini_get('apc.enabled') === 1);
-        $userMirrorTtl = $userMirrorAccelerated ? 0 : 10;
+if (!defined('LITEBBS_USER_MIRROR_TTL')) define('LITEBBS_USER_MIRROR_TTL', max(0, (int)$userTtl));
+$privateMirror = isset($_COOKIE['lbbs']) || isset($_COOKIE['__Host-lbbs']);
+$mirrorTtl = $privateMirror ? max(0, (int)$userTtl) : HtmlMirror::publicTtl();
+if ($mirrorTtl > 0 && ($assetMethod === 'GET' || $assetMethod === 'HEAD')
+    && (string)getenv('LITEBBS_REDIS_HOST') === ''
+    && stripos((string)($_SERVER['HTTP_CACHE_CONTROL'] ?? ''), 'no-cache') === false
+    && stripos((string)($_SERVER['HTTP_PRAGMA'] ?? ''), 'no-cache') === false
+    && ($mirrorQuery = HtmlMirror::canonicalQuery($uriPath, $_GET)) !== null
+    && is_file(__DIR__.'/database/install.lock')) {
+    $mirrorName = HtmlMirror::key('', $uriPath, $mirrorQuery).'.html';
+    if (!$privateMirror) {
+        HtmlMirror::serve(__DIR__.'/cache/mirror-v4-'.$mirrorName, 'MIRROR', true, $mirrorTtl, 3600);
     } else {
-        $userMirrorTtl = max(0, (int)$userMirrorTtlEnv);
-    }
-    if (!defined('LITEBBS_USER_MIRROR_TTL')) define('LITEBBS_USER_MIRROR_TTL', $userMirrorTtl);
-    $userMirrorCookie = '';
-    foreach (['lbbs', '__Host-lbbs'] as $userMirrorCookieName) {
-        if (!empty($_COOKIE[$userMirrorCookieName]) && is_string($_COOKIE[$userMirrorCookieName])) {
-            $userMirrorCookie = $_COOKIE[$userMirrorCookieName];
+        foreach (['lbbs', '__Host-lbbs'] as $name) {
+            $cookie = $_COOKIE[$name] ?? null;
+            if (!is_string($cookie) || empty($cookie)) continue;
+            $dir = __DIR__.'/cache/umirror-v1/'.hash('sha256', 'user-mirror:'.$cookie);
+            HtmlMirror::serve($dir.'/'.$mirrorName, 'USER-MIRROR', false, $mirrorTtl, $mirrorTtl);
             break;
         }
-    }
-    $userMirrorMethod = (string)($_SERVER['REQUEST_METHOD'] ?? 'GET');
-    $userMirrorQuery = $userMirrorTtl > 0 ? HtmlMirror::canonicalQuery($uriPath, $_GET) : null;
-    if ($userMirrorQuery !== null && $userMirrorCookie !== '' && (string)getenv('LITEBBS_REDIS_HOST') === ''
-        && ($userMirrorMethod === 'GET' || $userMirrorMethod === 'HEAD')
-        && stripos((string)($_SERVER['HTTP_CACHE_CONTROL'] ?? ''), 'no-cache') === false
-        && stripos((string)($_SERVER['HTTP_PRAGMA'] ?? ''), 'no-cache') === false
-        && is_file(__DIR__.'/database/install.lock')) {
-        // Host-neutral key; meta 'h' carries the scope (see the anonymous
-        // mirror above), so no config is loaded before the framework boots.
-        HtmlMirror::serve(
-            __DIR__.'/cache/umirror-v1/'.hash('sha256', 'user-mirror:'.$userMirrorCookie)
-                .'/'.HtmlMirror::key('', $uriPath, $userMirrorQuery).'.html',
-            'USER-MIRROR', false, $userMirrorTtl, $userMirrorTtl, $securityHeaders
-        );
     }
 }
 
@@ -256,11 +200,10 @@ if (!request_values_utf8_valid($request->query) || !request_values_utf8_valid($r
 }
 $path = $request->path;
 header('Cache-Control: private, no-store');
-foreach ($securityHeaders as $header) header($header);
 $method = $request->method;
 if (!is_file(install_lock_file()) && !in_array($path, ['/install', '/install.php', '/assets/css/install.css'], true)) redirect('/install.php');
 
-$rawRequestPath = parse_url((string)($_SERVER['REQUEST_URI'] ?? '/'), PHP_URL_PATH) ?: '/';
+$rawRequestPath = $uriPath;
 if (in_array($method, ['GET','HEAD'], true) && preg_match('~^/(?:t/\d+(?:-[^/]+)?|c/\d+|u/[^/]+|forum-(?:[2-9]|[1-9][0-9]+)|topic-\d+(?:-\d+)?|category-\d+(?:-\d+)?)/+$~', $rawRequestPath)) {
     $query = parse_url((string)($_SERVER['REQUEST_URI'] ?? ''), PHP_URL_QUERY);
     redirect(rtrim($rawRequestPath, '/').(is_string($query) && $query !== '' ? '?'.$query : ''), 301);
@@ -309,94 +252,16 @@ $kernel->router->add('GET', '~^/robots\.txt$~', static function (\LiteBBS\Framew
         ->header('Content-Type', 'text/plain; charset=utf-8')
         ->header('Cache-Control', 'public, max-age=300');
 });
-$kernel->router->add('GET', '~^/sitemap\.xml$~', static function (\LiteBBS\Framework\Request $request): \LiteBBS\Framework\Response {
-    if (!seo_indexing_enabled()) return (new \LiteBBS\Framework\Response('Not Found',404))->header('X-Robots-Tag','noindex');
-    $base=public_site_base();
-    $versions=cache_versions(['topics','categories','sitemap']);
-    $key='sitemap:index:v2:'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['sitemap'].':'.hash('sha256',$base);
-    $document=public_cached($key, 3600, static function () use ($base): array {
-        $chunkSize=45000;
-        $chunks=max(1,(int)ceil(cached_sitemap_max_topic_id()/$chunkSize));
-        $xml='<?xml version="1.0" encoding="UTF-8"?><sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><sitemap><loc>'.e($base.'/sitemap-static.xml').'</loc></sitemap>';
-        for($page=1;$page<=$chunks;$page++)$xml.='<sitemap><loc>'.e($base.'/sitemap-topics-'.$page.'.xml').'</loc></sitemap>';
-        return [$xml.'</sitemapindex>'];
-    });
-    $body = (string)($document[0] ?? '');
-    mirror_public_document($request->path, $body, ['topics', 'categories', 'sitemap', 'page-shell'], 'application/xml; charset=utf-8', 'public, max-age=600', 60, 600);
-    return (new \LiteBBS\Framework\Response($body))->header('Content-Type','application/xml; charset=utf-8')->header('Cache-Control','public, max-age=600');
-});
-$kernel->router->add('GET', '~^/sitemap-static\.xml$~', static function (\LiteBBS\Framework\Request $request): \LiteBBS\Framework\Response {
-    if (!seo_indexing_enabled()) return (new \LiteBBS\Framework\Response('Not Found',404))->header('X-Robots-Tag','noindex');
-    $base=public_site_base();
-    $versions=cache_versions(['topics','categories','sitemap']);
-    $key='sitemap:static:v3:'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['sitemap'].':'.hash('sha256',$base);
-    $document=public_cached($key, 3600, static function () use ($base): array {
-        $xml='<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>'.e($base.'/').'</loc></url>';
-        foreach(h('SELECT id,slug FROM categories WHERE is_visible=1 ORDER BY id')->fetchAll() as $category)$xml.='<url><loc>'.e($base.category_url(['id'=>(int)$category['id'],'slug'=>(string)$category['slug']])).'</loc></url>';
-        return [$xml.'</urlset>'];
-    });
-    $body = (string)($document[0] ?? '');
-    mirror_public_document($request->path, $body, ['topics', 'categories', 'sitemap', 'page-shell'], 'application/xml; charset=utf-8', 'public, max-age=600', 60, 600);
-    return (new \LiteBBS\Framework\Response($body))->header('Content-Type','application/xml; charset=utf-8')->header('Cache-Control','public, max-age=600');
-});
-$kernel->router->add('GET', '~^/sitemap-topics-(?P<page>[1-9][0-9]*)\.xml$~', static function (\LiteBBS\Framework\Request $request, \LiteBBS\Framework\Container $container, array $params): \LiteBBS\Framework\Response {
-    if (!seo_indexing_enabled()) return (new \LiteBBS\Framework\Response('Not Found',404))->header('X-Robots-Tag','noindex');
-    $base=public_site_base();
-    $page=(int)$params['page'];
-    $chunkSize=45000;
-    $maxTopicId=cached_sitemap_max_topic_id();
-    if ($page > max(1,(int)ceil($maxTopicId/$chunkSize))) return new \LiteBBS\Framework\Response('Not Found',404);
-    $versions=cache_versions(['topics','categories','sitemap']);
-    $key='sitemap:topics:v3:'.$page.':'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['sitemap'].':'.hash('sha256',$base);
-    $document=public_cached($key, 3600, static function () use ($base,$page,$chunkSize): array {
-        $lowerId=($page-1)*$chunkSize;$upperId=$page*$chunkSize;
-        $xml='<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">';
-        $rows=h('SELECT t.id,t.slug,t.created_at,t.category_id,c.slug category_slug,u.username,t.last_post_at FROM topics t JOIN categories c ON c.id=t.category_id JOIN users u ON u.id=t.user_id WHERE t.id>? AND t.id<=? AND t.status="normal" AND c.is_visible=1 ORDER BY t.id ASC',[$lowerId,$upperId]);
-        while($topic=$rows->fetch())$xml.='<url><loc>'.e($base.topic_url($topic)).'</loc><lastmod>'.e(substr((string)$topic['last_post_at'],0,10)).'</lastmod></url>';
-        return [$xml.'</urlset>'];
-    });
-    $body = (string)($document[0] ?? '');
-    mirror_public_document($request->path, $body, ['topics', 'categories', 'sitemap', 'page-shell'], 'application/xml; charset=utf-8', 'public, max-age=600', 500, 600);
-    return (new \LiteBBS\Framework\Response($body))->header('Content-Type','application/xml; charset=utf-8')->header('Cache-Control','public, max-age=600');
-});
+$kernel->router->add('GET', '~^/sitemap(?:-static|-topics-(?P<page>[1-9][0-9]*))?\.xml$~', new \LiteBBS\Application\SitemapController());
 $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static function (\LiteBBS\Framework\Request $request): \LiteBBS\Framework\Response {
     $legacyNumbered = $request->path !== '/';
     $numberedPage = $legacyNumbered ? (int)substr($request->path, 7) : 1;
-    // ?page=N is not a supported surface: it would render page-1 content under
-    // the "/" canonical, creating an infinite set of duplicate URLs. Send it to
-    // the numbered canonical so crawlers only see one URL per page.
-    if (isset($request->query['page']) && !$legacyNumbered) {
-        $pageParam = $request->query['page'];
-        $pageNumber = is_string($pageParam) && preg_match('~^[1-9][0-9]{0,6}$~', $pageParam) === 1 ? (int)$pageParam : 0;
-        if ($pageNumber < 1 || array_diff(array_keys($request->query), ['page']) !== []) fail(400, '分页参数无效');
-        redirect($pageNumber === 1 ? '/' : '/forum-'.$pageNumber, 301);
-    }
     $config = load_config();
     $theme = (string)($config['theme'] ?? 'default');
     $pageSize = theme_page_size($theme, 'home');
-    // Cursor links navigate by keyset, so any depth costs one index range step.
-    // Numbered paths remain as a compatibility/SEO surface.
-    $cursorToken = $request->query['after'] ?? null;
-    $page = $numberedPage;
-    if ($cursorToken !== null) {
-        if (!is_string($cursorToken) || array_diff(array_keys($request->query), ['after']) !== [] || $legacyNumbered) fail(400, '分页参数无效');
-        try { $page = \LiteBBS\Application\FeedCursor::decode($cursorToken)['n']; }
-        catch (InvalidArgumentException) { fail(400, '分页游标无效'); }
-        $cursor = $cursorToken;
-    } elseif ($legacyNumbered) {
-        $numberedItemCount = cached_topic_count('pagination');
-        $numberedPageCount = \LiteBBS\Application\NumericPageCursor::pageCount($numberedItemCount, $pageSize);
-        if ($numberedPage > $numberedPageCount) fail(404, '页面不存在');
-        $cursor = \LiteBBS\Application\NumericPageCursor::feed($numberedPage, $pageSize, null, $numberedItemCount);
-        if ($cursor === '') fail(404, '页面不存在');
-    } else {
-        $cursor = '';
-    }
-    try {
-        $cursorData = $cursor === '' ? null : \LiteBBS\Application\FeedCursor::decode($cursor);
-    } catch (InvalidArgumentException) {
-        fail(400, '分页游标无效');
-    }
+    $feed = new \LiteBBS\Application\FeedPage($request->query, $numberedPage, $pageSize);
+    $page = $feed->number;
+    $cursor = $feed->cursor;
     $hasSessionCookie = !empty($request->cookies[session_name()]);
     $viewer = $hasSessionCookie ? current_user() : null;
     $anonymous = $viewer === null;
@@ -425,32 +290,12 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
             ? new \LiteBBS\Framework\Response($html)
             : new \LiteBBS\Framework\Response('', 304);
     }
-    $key='home:v8:'.$pageSize.':'.hash('sha256',$cursor).':'.(int)$versions['home-feed'].':'.(int)$versions['categories'].':'.(int)$versions['extension-read-pages'];
-    $readContext = new ReadSelection('home', $pageSize + 1, null, $cursorData, isset($viewer['id']) ? (int)$viewer['id'] : null);
-    $selection = $page > 1 ? null : extension_select_ids($readContext);
-    $loadRows = static fn(): array => read_feed_rows($cursorData, $pageSize, null, $selection, $viewer);
-    $categoryPolicies = extension_candidate_plugins('policies', 'category.view');
-    // Rebuilding the page cache already single-flights this exact page; the
-    // inner feed cache would only add a second lock + publish for a value the
-    // outer page entry supersedes. Signed-in readers still use it.
-    $rows = $cursorData === null && $selection === null && $categoryPolicies === [] && !$cachePage ? cached($key, 120, $loadRows) : $loadRows();
-    $hasMore = count($rows) > $pageSize;
-    if ($hasMore) array_pop($rows);
-    $boundaryTopic = $rows ? end($rows) : null;
-    if ($hasMore && $legacyNumbered && $selection === null && is_array($boundaryTopic)) {
-        \LiteBBS\Application\NumericPageCursor::rememberNext(null, $page, $pageSize, $boundaryTopic);
-    }
-    $rows = extension_transform_rows($readContext, $rows);
-    $nextUrl = $hasMore && is_array($boundaryTopic)
-        ? '/forum-'.($page + 1)
-        : '';
+    [$rows, $hasMore, $standard] = $feed->load($viewer, $cachePage, $versions, $legacyNumbered);
     $homeView = ['topics'=>$rows,'viewer'=>$viewer,'next_page'=>$hasMore ? $page + 1 : null];
     extension_preload('home.feed.items', $homeView);
     $topicCount = extension_has_slot_plugins('home.feed.before', 'home.feed.after') ? cached_topic_count('all') : null;
     if ($topicCount !== null) $homeView['topic_count'] = $topicCount;
-    $pagination = ['context'=>'home','page_size'=>$pageSize,'first_url'=>'/','current_page'=>$page,'has_more'=>$hasMore,'next_url'=>$nextUrl];
-    $pagination += \LiteBBS\Application\Pagination::forView($page, $selection === null ? feed_pagination_count($page, $hasMore, $pageSize) : null, $pageSize, '/', '/forum');
-    $paginationHtml = theme_render_standard('pagination',['pagination'=>$pagination],static fn(array $view): string => template_pagination_fallback($view['pagination']));
+    $paginationHtml = $feed->pagination($hasMore, $standard);
     $body = theme_render_page('home', ['topics'=>$rows, 'viewer'=>$viewer, 'pagination'=>ThemeTrustedHtml::fromCore($paginationHtml)], static function (array $view) use ($homeView): string {
         $viewer = $view['viewer'];
         $body='<header class="home-heading"><div><h1>讨论</h1></div>'.($viewer?'<a class="feed-create" href="/new">发布主题</a>':'<a class="feed-create" href="/login">登录</a>').'</header>'.extension_slot('home.feed.before',$homeView).'<section class="topic-feed" aria-label="主题列表">';
@@ -465,7 +310,7 @@ $kernel->router->add('GET', '~^/(?:forum-(?:[2-9]|[1-9][0-9]+))?$~', static func
         $etag = page_cache_etag($html);
         page_cache_write($pageCacheKey, [$html, $etag], 120, $pageStale);
         if (!page_cache_respond($html, $versions, 'MISS', $etag)) return new \LiteBBS\Framework\Response('', 304);
-    } elseif ($viewer !== null && !$dynamicPage) {
+    } elseif ($viewer !== null && !$dynamicPage && user_mirror_enabled()) {
         user_mirror_store(request_raw_path(), page_cache_etag($html), $html, user_mirror_versions(['topics', 'categories', 'home-feed', 'extension-read-pages']));
     }
     return new \LiteBBS\Framework\Response($html);
