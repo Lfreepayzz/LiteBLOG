@@ -288,11 +288,11 @@ function extension_supports_core(string $range): bool {
 }
 
 // This rejects unsupported package shapes; it does not sandbox or establish PHP safety.
-function extension_structure_preflight_php(string $source, string $relative): void {
+function extension_structure_preflight_php(string $source, string $relative, ?array $tokens = null): void {
     static $forbiddenTokens = [T_EVAL, T_INCLUDE, T_INCLUDE_ONCE, T_REQUIRE, T_REQUIRE_ONCE, T_EXIT, T_GLOBAL];
     static $forbiddenCalls = ['assert', 'exec', 'shell_exec', 'system', 'passthru', 'proc_open', 'popen', 'pcntl_exec', 'curl_exec', 'curl_multi_exec', 'fsockopen', 'stream_socket_client', 'putenv', 'ini_set', 'set_error_handler', 'register_shutdown_function', 'get_defined_vars', 'reflectionclass', 'reflectionfunction', 'class_alias'];
     static $forbiddenVariables = ['$GLOBALS', '$_ENV', '$_SERVER'];
-    foreach (token_get_all($source) as $token) {
+    foreach (($tokens ?? token_get_all($source)) as $token) {
         if (!is_array($token)) continue;
         if (in_array($token[0], $forbiddenTokens, true)) throw new RuntimeException($relative.' 使用了受禁止的 PHP 语法');
         if ($token[0] === T_VARIABLE && in_array($token[1], $forbiddenVariables, true)) throw new RuntimeException($relative.' 直接读取了请求或全局变量');

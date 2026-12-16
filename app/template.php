@@ -449,9 +449,9 @@ function theme_php_metadata(string $directory, array $manifest, string $metadata
         $path = extension_secure_runtime_file($directory, $relative);
         $code = $path === null ? false : @file_get_contents($path);
         if ($code === false) throw new RuntimeException('Theme PHP file is unreadable: '.$relative);
-        try { token_get_all($code, TOKEN_PARSE); }
+        try { $tokens = token_get_all($code, TOKEN_PARSE); }
         catch (ParseError $error) { throw new RuntimeException('Invalid PHP syntax in '.$relative, 0, $error); }
-        extension_structure_preflight_php($code, $relative);
+        extension_structure_preflight_php($code, $relative, $tokens);
         $php[$relative] = hash('sha256', $code);
         $phpStats[$relative] = [$entry->getMTime(), $entry->getCTime(), $entry->getSize()];
     }

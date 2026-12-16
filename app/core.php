@@ -1060,7 +1060,7 @@ function request_timing_headers(\LiteBBS\Framework\Response $response, float $st
     // Keep app as the complete PHP duration for older performance-check pages.
     $response->header('Server-Timing', 'php;dur='.round($php, 1).', app;dur='.round($php, 1).', dispatch;dur='.round($dispatch, 1).', db;dur='.round((float)($state['@sql-ms'] ?? 0), 1).';desc="'.(int)($state['@sql-count'] ?? 0).' queries", connect;dur='.round((float)($state['@db-connect-ms'] ?? 0), 1).', cachewait;dur='.round((float)($state['@cache-wait-ms'] ?? 0), 1).', cache;desc="'.$cache.'", opcache;desc="'.$opcache.'", node;desc="'.$node.'"');
 }
-function asset_version(string $file): string { static $versions=[];if(isset($versions[$file]))return $versions[$file];$modified=@filemtime($file);$size=@filesize($file);if($modified===false||$size===false)throw new RuntimeException('Asset is unavailable.');$key='asset-version:v1:'.hash('sha256',$file.'|'.$modified.'|'.$size);$value=cached($key,86400,static function()use($file):array{$hash=hash_file('sha256',$file);if($hash===false)throw new RuntimeException('Cannot hash asset.');return [substr($hash,0,12)];});return $versions[$file]=(string)($value[0]??''); }
+function asset_version(string $file): string { static $versions=[];if(isset($versions[$file]))return $versions[$file];$modified=@filemtime($file);$size=@filesize($file);if($modified===false||$size===false)throw new RuntimeException('Asset is unavailable.');$key='asset-version:v1:'.hash('sha256',$file.'|'.$modified.'|'.$size);$value=read_cache($key,86400);if(!is_array($value)||!isset($value[0])){$hash=hash_file('sha256',$file);if($hash===false)throw new RuntimeException('Cannot hash asset.');$value=[substr($hash,0,12)];write_cache($key,$value,86400);}return $versions[$file]=(string)($value[0]??''); }
 function redis_circuit_flag_path(): string { return LITEBBS_ROOT.'/cache/redis-down.flag'; }
 function redis_circuit_is_open(): bool
 {
@@ -1201,6 +1201,9 @@ function write_cache(string $key, array $data, int $ttl = 300): void
     if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) { cache_error('cannot create cache directory'); return; }
     maybe_clean_cache_files();
     $path = $dir.'/'.hash('sha256', 'value:v2:'.$key).'.cache';
+    // A new entry has no reader holding an old handle, so publish it with one
+    // locked write instead of paying for a temp file plus rename on cold cache.
+    if (!is_file($path) && @file_put_contents($path, $encoded, LOCK_EX) === strlen($encoded)) return;
     $tmp = $path.'.'.bin2hex(random_bytes(4)).'.tmp';
     if (@file_put_contents($tmp, $encoded) !== false) {
         // Readers on other workers can briefly hold the target open; on Windows
@@ -1299,42 +1302,80 @@ function cached(string $key, int $ttl, callable $load, int $staleTtl = 0): array
 function cache_lock_path(string $key): string {
     return LITEBBS_ROOT.'/cache/refresh-v2-'.hash('sha256', $key).'.lock';
 }
+function cache_data_file_expired(string $path, int $mtime, int $now, int $grace): bool {
+    if($mtime> $now - $grace)return false;
+    $handle=@fopen($path,'rb');
+    if(!$handle)return $mtime<=$now-172800;
+    $head=@fread($handle,160);
+    fclose($handle);
+    // write_cache() always emits written/expires first; anything else is a
+    // legacy or foreign file and falls back to the old conservative cutoff.
+    if(!is_string($head)||preg_match('/^\{"written":\d+,"expires":(\d+),/',$head,$match)!==1)return $mtime<=$now-172800;
+    return (int)$match[1]+$grace<$now;
+}
+function cache_mirror_file_expired(string $path, int $mtime, int $now, int $grace): bool {
+    if($mtime>$now-60)return false;
+    $handle=@fopen($path,'rb');
+    if(!$handle)return $mtime<=$now-172800;
+    $line=@fgets($handle,8192);
+    fclose($handle);
+    $meta=is_string($line)&&str_ends_with($line,"\n")?json_decode($line,true):null;
+    if(!is_array($meta))return $mtime<=$now-172800;
+    $expires=null;
+    if(array_key_exists('until',$meta)){
+        if(!is_int($meta['until']))return false;
+        $expires=$meta['until'];
+    }
+    if(array_key_exists('t',$meta)){
+        if(!is_int($meta['t']))return false;
+        $limit=$mtime+max(1,min(3600,$meta['t']));
+        $expires=$expires===null?$limit:min($expires,$limit);
+    }
+    if($expires===null)$expires=$mtime+120;
+    return $expires+$grace<$now;
+}
+/** Remove one eligible cache file; returns true only when a file was unlinked. */
+function clean_cache_entry_file(string $cacheDir, string $name, string $path, int $mtime, int $now, int $dataGrace, int $lockCutoff): bool {
+    if(str_starts_with($name,'refresh-v2-')){
+        if($mtime>$lockCutoff)return false;
+        // Acquisition holds the matching guard until its lock handle is owned
+        // or closed. Cleanup cannot unlink an inode another caller will lock.
+        $guard=@fopen($cacheDir.'/refresh-guard-'.substr($name,11,2).'.lock','c');
+        if(!$guard)return false;
+        try {
+            if(!flock($guard,LOCK_EX|LOCK_NB))return false;
+            $lock=@fopen($path,'r+');
+            if(!$lock)return false;
+            $idle=flock($lock,LOCK_EX|LOCK_NB);
+            fclose($lock);
+            return $idle&&@unlink($path);
+        } finally { fclose($guard); }
+    }
+    if(str_ends_with($name,'.html')){
+        if(!cache_mirror_file_expired($path,$mtime,$now,60))return false;
+        // Drop the guard sidecar with its mirror so neither half lingers.
+        if(!@unlink($path))return false;
+        @unlink($path.'.g');
+        return true;
+    }
+    if(str_ends_with($name,'.g')){
+        if(is_file(substr($path,0,-2))||$mtime>$now-172800)return false;
+        return @unlink($path);
+    }
+    return cache_data_file_expired($path,$mtime,$now,$dataGrace)&&@unlink($path);
+}
 function clean_old_cache_locks(): int {
     $removed=0;$cacheDir=LITEBBS_ROOT.'/cache';
     if(!is_dir($cacheDir))return 0;
     $now=time();
-    // Data files become unreachable as soon as a version is bumped; their only
-    // job is to survive the longest TTL, so 24h is already conservative.
-    $dataCutoff=$now-86400;
-    $lockCutoff=$now-172800;
+    $dataGrace=page_cache_stale_seconds()+60;
+    $lockCutoff=$now-900;
+    $pattern='/^(?:refresh-v2-[a-f0-9]{64}\.lock|[a-f0-9]{64}\.cache(?:\.page)?|mirror-(?:v[234]-)?[a-f0-9]{64}\.html(?:\.g)?)$/';
     foreach(new DirectoryIterator($cacheDir) as $file){
         if($removed>=2000)break;
         $name=$file->getFilename();
-        $isLock=(bool)preg_match('/^refresh-v2-([a-f0-9]{64})\.lock$/',$name,$lockMatch);
-        // Versioned cache keys are never reused after an invalidation, so their
-        // stale data files would otherwise accumulate forever. Remove expired
-        // data files together with old single-flight locks.
-        $isData=(bool)preg_match('/^(?:[a-f0-9]{64}\.cache(?:\.page)?|mirror-(?:v[234]-)?[a-f0-9]{64}\.html(?:\.g)?)$/',$name);
-        if ((!$isLock && !$isData) || !$file->isFile() || $file->isLink()) continue;
-        if($file->getMTime()>($isData?$dataCutoff:$lockCutoff))continue;
-        if($isData){
-            // Drop the guard sidecar with its mirror so neither half lingers.
-            if(str_ends_with($name,'.html'))@unlink($file->getPathname().'.g');
-            if(@unlink($file->getPathname()))$removed++;
-            continue;
-        }
-        // Acquisition holds the matching guard until its lock handle is owned
-        // or closed. Cleanup cannot unlink an inode another caller will lock.
-        $guard=@fopen($cacheDir.'/refresh-guard-'.substr($lockMatch[1],0,2).'.lock','c');
-        if(!$guard)continue;
-        try {
-            if(!flock($guard,LOCK_EX|LOCK_NB))continue;
-            $lock=@fopen($file->getPathname(),'r+');
-            if(!$lock)continue;
-            $idle=flock($lock,LOCK_EX|LOCK_NB);
-            fclose($lock);
-            if($idle&&@unlink($file->getPathname()))$removed++;
-        } finally { fclose($guard); }
+        if(!preg_match($pattern,$name)||!$file->isFile()||$file->isLink())continue;
+        if(clean_cache_entry_file($cacheDir,$name,$file->getPathname(),$file->getMTime(),$now,$dataGrace,$lockCutoff))$removed++;
     }
     return $removed;
 }
@@ -1356,9 +1397,45 @@ function clean_negative_404_cache(): int {
     return $removed;
 }
 /**
- * Front-end cache maintenance. Runs at most once an hour, under a non-blocking
- * lock, on a request that was already writing a cache entry; every other
- * request pays a single stat().
+ * Process a small rotating slice of the cache directory so a single web
+ * request never pays for a full Windows stat/flock sweep. The cursor lives in
+ * the cleanup marker that guards this sweep.
+ * @return array{int,int} removed count and next cursor
+ */
+function clean_cache_files_batch(string $cacheDir, int $cursor, int $maxEntries, float $budgetMs, int $maxLockDeletes): array {
+    $names=@scandir($cacheDir);
+    if(!is_array($names)||!$names)return [0,0];
+    $total=count($names);
+    if($cursor<0||$cursor>=$total)$cursor=0;
+    $pattern='/^(?:refresh-v2-[a-f0-9]{64}\.lock|[a-f0-9]{64}\.cache(?:\.page)?|mirror-(?:v[234]-)?[a-f0-9]{64}\.html(?:\.g)?)$/';
+    $now=time();
+    $dataGrace=page_cache_stale_seconds()+60;
+    $lockCutoff=$now-900;
+    $started=hrtime(true);
+    $index=$cursor;$processed=0;$removed=0;$locks=0;
+    while($index<$total&&$processed<$maxEntries){
+        if($processed>0&&$budgetMs>0&&(hrtime(true)-$started)/1e6>=$budgetMs)break;
+        $name=$names[$index++];
+        if(!preg_match($pattern,$name))continue;
+        $processed++;
+        $isLock=str_starts_with($name,'refresh-v2-');
+        if($isLock&&$locks>=$maxLockDeletes)continue;
+        $path=$cacheDir.'/'.$name;
+        $mtime=@filemtime($path);
+        if($mtime===false)continue;
+        if($isLock){
+            if($mtime>$lockCutoff)continue;
+            $locks++;
+        }
+        if(clean_cache_entry_file($cacheDir,$name,$path,$mtime,$now,$dataGrace,$lockCutoff))$removed++;
+    }
+    return [$removed,$index>=$total?0:$index];
+}
+/**
+ * Front-end cache maintenance. Runs at most once every few minutes, under a
+ * non-blocking lock, on a request that was already writing a cache entry; each
+ * run only touches a bounded slice (a few entries, at most one old lock) so the
+ * shutdown cost stays within a millisecond or two.
  */
 function maybe_clean_cache_files(): void {
     static $checked=false;
@@ -1366,20 +1443,34 @@ function maybe_clean_cache_files(): void {
     $dir=LITEBBS_ROOT.'/cache';
     if(!is_dir($dir))return;
     $marker=$dir.'/cleanup-cache-locks.lock';
+    $interval=180;
     $last=@filemtime($marker);
-    if($last!==false&&$last>time()-3600)return;
+    if($last!==false&&$last>time()-$interval)return;
     // Publish and release the refresh lock before scanning the cache directory.
-    register_shutdown_function(static function () use ($marker): void {
-        $handle = @fopen($marker, 'c');
+    register_shutdown_function(static function () use ($dir,$marker,$interval): void {
+        $handle = @fopen($marker, 'c+');
         if (!$handle) return;
         try {
             if (!flock($handle, LOCK_EX | LOCK_NB)) return;
             clearstatcache(true, $marker);
             $last = @filemtime($marker);
-            if ($last !== false && $last > time() - 3600) return;
-            clean_old_cache_locks();
-            clean_negative_404_cache();
-            user_mirror_prune(1800);
+            if ($last !== false && $last > time() - $interval) return;
+            rewind($handle);
+            $raw = trim((string)stream_get_contents($handle, 64));
+            $parts = preg_split('/\s+/', $raw) ?: [];
+            $cursor = isset($parts[0]) && ctype_digit($parts[0]) ? (int)$parts[0] : 0;
+            $deepAt = isset($parts[1]) && ctype_digit($parts[1]) ? (int)$parts[1] : 0;
+            [$removed, $cursor] = clean_cache_files_batch($dir, $cursor, 8, 2.5, 1);
+            $now = time();
+            if ($now - $deepAt >= 3600) {
+                clean_negative_404_cache();
+                user_mirror_prune(1800);
+                $deepAt = $now;
+            }
+            rewind($handle);
+            ftruncate($handle, 0);
+            fwrite($handle, $cursor.' '.$deepAt);
+            fflush($handle);
             @touch($marker);
         } finally {
             fclose($handle);
@@ -1843,7 +1934,7 @@ function feed_pagination_count(int $page, bool $hasMore, int $pageSize, ?int $ca
     return $hasMore ? ($page + 1) * max(1, $pageSize) : $page * max(1, $pageSize);
 }
 function cached_sitemap_max_topic_id(): int { $versions=cache_versions(['topics','categories','sitemap']);$key='sitemap:max-topic-id:v1:'.(int)$versions['topics'].':'.(int)$versions['categories'].':'.(int)$versions['sitemap'];$value=public_cached($key,3600,static function():array{return [(int)h('SELECT COALESCE(MAX(t.id),0) FROM topics t JOIN categories c ON c.id=t.category_id WHERE t.status="normal" AND c.is_visible=1')->fetchColumn()];});return (int)($value[0]??0); }
-function topic_last_post_pointer_available(): bool { $value=cached('schema:topics:last-post-pointer',300,static function():array{return [(bool)h('SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name="topics" AND column_name="last_post_id" LIMIT 1')->fetchColumn()];});return !empty($value[0]); }
+function topic_last_post_pointer_available(): bool { $key='schema:topics:last-post-pointer'; $value=read_cache($key,300); if (!is_array($value)||!isset($value[0])) { $value=[(bool)h('SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name="topics" AND column_name="last_post_id" LIMIT 1')->fetchColumn()]; write_cache($key,$value,300); } return (bool)$value[0]; }
 function migrate_topic_last_post_pointer(?PDO $pdo=null): bool {
     return LiteBBSMaintenance::migrate_topic_last_post_pointer($pdo);
 }
@@ -1937,9 +2028,16 @@ function migrate_topic_search_prefix_index(?PDO $pdo=null): bool {
     return LiteBBSMaintenance::migrate_topic_search_prefix_index($pdo);
 }
 function topic_participants_available(?PDO $pdo=null): bool {
-    $pdo=$pdo??db();
-    $value=cached('schema:topic-participants',300,static function() use($pdo): array {$table=$pdo->prepare('SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name="topic_participants" LIMIT 1');$table->execute();return [(bool)$table->fetchColumn()];});
-    return !empty($value[0]);
+    $key='schema:topic-participants';
+    $value=read_cache($key,300);
+    if (!is_array($value)||!isset($value[0])) {
+        $pdo=$pdo??db();
+        $table=$pdo->prepare('SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name="topic_participants" LIMIT 1');
+        $table->execute();
+        $value=[(bool)$table->fetchColumn()];
+        write_cache($key,$value,300);
+    }
+    return (bool)$value[0];
 }
 function migrate_topic_participants(?PDO $pdo=null): bool {
     return LiteBBSMaintenance::migrate_topic_participants($pdo);
@@ -1954,9 +2052,13 @@ function topic_last_post_join_sql(): string { static $join = null; if ($join !==
 
 function visible_category_ids(): array
 {
-    return cached('categories:visible-ids:'.cache_version('categories'), 300, static function (): array {
-        return array_map('intval', h('SELECT id FROM categories WHERE is_visible=1 ORDER BY id')->fetchAll(PDO::FETCH_COLUMN));
-    });
+    $key = 'categories:visible-ids:'.cache_version('categories');
+    $value = read_cache($key, 300);
+    if (!is_array($value)) {
+        $value = array_map('intval', h('SELECT id FROM categories WHERE is_visible=1 ORDER BY id')->fetchAll(PDO::FETCH_COLUMN));
+        write_cache($key, $value, 300);
+    }
+    return array_map('intval', $value);
 }
 function read_feed_rows(?array $cursor, int $pageSize, ?int $categoryId, ?array $selectedIds, ?array $viewer = null): array
 {
