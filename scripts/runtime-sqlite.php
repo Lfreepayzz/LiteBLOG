@@ -45,9 +45,72 @@ final class SqlDialect
     public function translate(string $sql): string
     {
         if (isset($this->cache[$sql])) return $this->cache[$sql];
+        $source = $sql;
+        if (strpos($sql, '"') !== false) $sql = $this->normalizeStringLiterals($sql);
         $translated = preg_match(self::REWRITE_PATTERN, $sql) === 0 ? $sql : $this->rewrite($sql);
-        if (count($this->cache) < 256) $this->cache[$sql] = $translated;
+        if (count($this->cache) < 256) $this->cache[$source] = $translated;
         return $translated;
+    }
+
+    /**
+     * MySQL 以双引号书写字符串字面量，而禁用了 DQS 的 SQLite 构建会将其解析为列名。
+     * 框架 SQL 的标识符统一使用反引号，因此把双引号字面量改写为单引号字面量。
+     */
+    private function normalizeStringLiterals(string $sql): string
+    {
+        $length = strlen($sql);
+        $result = '';
+        $segment = 0;
+        for ($index = 0; $index < $length; ++$index) {
+            $character = $sql[$index];
+            if ($character === "'") {
+                for (++$index; $index < $length; ++$index) {
+                    if ($sql[$index] !== "'") continue;
+                    if ($index + 1 < $length && $sql[$index + 1] === "'") { ++$index; continue; }
+                    break;
+                }
+                continue;
+            }
+            if ($character === '`') {
+                for (++$index; $index < $length; ++$index) {
+                    if ($sql[$index] !== '`') continue;
+                    if ($index + 1 < $length && $sql[$index + 1] === '`') { ++$index; continue; }
+                    break;
+                }
+                continue;
+            }
+            if ($character === '-' && ($sql[$index + 1] ?? '') === '-') {
+                $newline = strpos($sql, "\n", $index + 2);
+                if ($newline === false) break;
+                $index = $newline;
+                continue;
+            }
+            if ($character === '/' && ($sql[$index + 1] ?? '') === '*') {
+                $close = strpos($sql, '*/', $index + 2);
+                if ($close === false) break;
+                $index = $close + 1;
+                continue;
+            }
+            if ($character !== '"') continue;
+            $result .= substr($sql, $segment, $index - $segment);
+            $literal = '';
+            for (++$index; $index < $length; ++$index) {
+                $inner = $sql[$index];
+                if ($inner === '"') {
+                    if ($index + 1 < $length && $sql[$index + 1] === '"') { $literal .= '"'; ++$index; continue; }
+                    break;
+                }
+                if ($inner === '\\' && $index + 1 < $length) {
+                    $escaped = $sql[$index + 1];
+                    if ($escaped === '"' || $escaped === '\\') { $literal .= $escaped; ++$index; continue; }
+                    if ($escaped === "'") { $literal .= "''"; ++$index; continue; }
+                }
+                $literal .= $inner === "'" ? "''" : $inner;
+            }
+            $result .= "'".$literal."'";
+            $segment = $index + 1;
+        }
+        return $segment === 0 ? $sql : $result.substr($sql, $segment);
     }
 
     private function rewrite(string $sql): string
