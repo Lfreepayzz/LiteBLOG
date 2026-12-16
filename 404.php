@@ -107,11 +107,12 @@ function litebbs_negative_404_body_path(?string $dir, string $stamp, string $var
 function litebbs_negative_404_lookup(string $path, string $method): bool
 {
     if (!litebbs_negative_404_eligible($path, $method)) return false;
-    $dir = litebbs_negative_404_dir();
-    if ($dir === null) return false;
+    // Only the writer needs to create the directory.
+    $dir = __DIR__.'/cache/negative';
     $marker = $dir.'/m-'.hash('sha256', $path).'.json';
     $raw = @file_get_contents($marker, false, null, 0, 512);
-    $meta = is_string($raw) ? json_decode($raw, true) : null;
+    if ($raw === false) return false;
+    $meta = json_decode($raw, true);
     if (!is_array($meta) || !is_string($meta['s'] ?? null) || !is_int($meta['e'] ?? null) || $meta['e'] <= time()
         || !is_string($meta['v'] ?? null) || !preg_match('~^[0-9a-f]{16}$~', $meta['v'])) {
         if (is_file($marker)) @unlink($marker);

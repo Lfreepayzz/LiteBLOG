@@ -270,9 +270,9 @@ function deletion_case(PDO $pdo, array $context, string $prefix, array &$report)
         $manifestSignature = filemtime($manifestFile).':'.filectime($manifestFile).':'.filesize($manifestFile);
         $state =& \request_cache_state();
         $state['@version:plugins'] = ['expires'=>PHP_INT_MAX, 'value'=>$generation];
-        $state['runtime-plugins:v1:'.$generation] = ['written'=>time(), 'expires'=>time()+600,
+        $state['@entries']['runtime-plugins:v1:'.$generation] = ['written'=>time(), 'expires'=>time()+600,
             'value'=>[$plugins + [$listener=>['name'=>$listener,'version'=>$manifest['version'],'config_json'=>'{}']]]];
-        $state['plugin-manifest:v1:'.$listener.':'.hash('sha256', $manifestSignature)] =
+        $state['@entries']['plugin-manifest:v1:'.$listener.':'.hash('sha256', $manifestSignature)] =
             ['written'=>time(), 'expires'=>time()+600, 'value'=>[$manifest]];
         check($report, 'real_async_enqueue_enabled', \extension_has_listeners('event', 'topic.deleted'));
 

@@ -12,21 +12,23 @@ final class SiteStatsPlugin implements LiteBBSPlugin
 
 function site_stats_render_sidebar(): string
 {
-    // Reply writes change reply_count but must not force the aggregate on every
-    // homepage rebuild. The key follows only rare generations (topic creation,
-    // registration, category changes); the 60s TTL converges reply totals, so a
-    // write-heavy feed recomputes at most once per minute instead of once per
-    // reply. The aggregate scans every visible topic (tens of ms on 100k rows),
-    // so expired values are served stale for up to an hour while one request
-    // rebuilds them through the single-flight lock.
     $versions = cache_versions(['categories', 'site-stats', 'users']);
-    $data = cached('plugin:site-stats:sidebar:v5:'.implode(':', $versions), 60, static function (): array {
-        $stats = h('SELECT COUNT(*) AS topics, COALESCE(SUM(t.reply_count),0) AS replies, (SELECT COUNT(*) FROM users WHERE status="active") AS users FROM topics t JOIN categories c ON c.id=t.category_id WHERE t.status="normal" AND c.is_visible=1')->fetch() ?: ['topics'=>0, 'replies'=>0, 'users'=>0];
-        $users = h('SELECT username FROM users WHERE status="active" ORDER BY created_at DESC,id DESC LIMIT 10')->fetchAll();
-        return ['stats'=>$stats, 'users'=>$users];
-    }, 3600);
-    $stats = is_array($data['stats'] ?? null) ? $data['stats'] : ['topics'=>0, 'replies'=>0, 'users'=>0];
-    $users = is_array($data['users'] ?? null) ? $data['users'] : [];
+    $topicKey = 'plugin:site-stats:topics:v1:'.(int)$versions['categories'].':'.(int)$versions['site-stats'];
+    $topicStats = cached($topicKey, 60, static function (): array {
+        $ids = visible_category_ids();
+        if (!$ids) return [0, 0];
+        $visible = 't.category_id IN ('.implode(',', array_fill(0, count($ids), '?')).')';
+        $stats = h('SELECT COUNT(*) AS topics, COALESCE(SUM(t.reply_count),0) AS replies FROM topics t WHERE t.status="normal" AND '.$visible, $ids)->fetch();
+        return [(int)($stats['topics'] ?? 0), (int)($stats['replies'] ?? 0)];
+    });
+    $userKey = 'plugin:site-stats:users:v1:'.(int)$versions['users'];
+    $userStats = cached($userKey, 60, static function (): array {
+        $users = h('SELECT COUNT(*) FROM users WHERE status="active"')->fetchColumn();
+        $latest = h('SELECT username FROM users WHERE status="active" ORDER BY created_at DESC,id DESC LIMIT 10')->fetchAll(PDO::FETCH_COLUMN);
+        return [(int)$users, array_values($latest)];
+    });
+    $stats = ['topics'=>(int)($topicStats[0] ?? 0), 'replies'=>(int)($topicStats[1] ?? 0), 'users'=>(int)($userStats[0] ?? 0)];
+    $users = array_map(static fn(string $username): array => ['username'=>$username], is_array($userStats[1] ?? null) ? $userStats[1] : []);
     $html = '<aside class="site-stats-sidebar"><div class="site-stats-heading"><h2>站点统计</h2></div><dl class="site-stats-summary">';
     foreach ([['主题', $stats['topics']], ['回复', $stats['replies']], ['用户', $stats['users']]] as [$label, $value]) {
         $html .= '<div class="site-stats-item"><dt>'.$label.'</dt><dd>'.number_format((int)$value).'</dd></div>';

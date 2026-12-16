@@ -112,7 +112,7 @@ $check = static function (string $name, callable $test) use (&$report): void {
     catch (Throwable $error) { $report['passed'] = false; $report['checks'][$name] = ['status'=>'failed', 'error'=>$error->getMessage(), 'trace'=>array_slice(array_map(static fn(array $frame): string => ($frame['file'] ?? '?').':'.($frame['line'] ?? '?').' '.($frame['function'] ?? ''), $error->getTrace()), 0, 4)]; }
     $report['checks'][$name]['duration_ms'] = (hrtime(true) - $start) / 1e6;
 };
-$explain = static function (string $name, string $sql, array $arguments, array $rows, float $readMs) use ($pdo, &$report): void {
+$explain = static function (string $name, string $sql, array $arguments, array $rows, float $readMs) use ($pdo, &$report): array {
     $entry = ['sql'=>$sql, 'arguments'=>$arguments, 'read_ms'=>$readMs, 'row_count'=>count($rows), 'read_results'=>$rows];
     foreach (['explain'=>'EXPLAIN ', 'explain_json'=>'EXPLAIN FORMAT=JSON ', 'analyze'=>'ANALYZE FORMAT=JSON '] as $key=>$prefix) {
         $statement = null;
@@ -130,6 +130,7 @@ $explain = static function (string $name, string $sql, array $arguments, array $
         } finally { if ($statement !== null) $statement->closeCursor(); }
     }
     $report['queries'][$name] = $entry;
+    return $entry['explain'];
 };
 $capture = static function (callable $read, string $prefix): array {
     $reflection = new ReflectionFunction('h');
@@ -174,6 +175,7 @@ try {
             return $cursor === '' ? [] : [\LiteBBS\Application\FeedCursor::decode($cursor)];
         }, 'SELECT t.id,t.is_pinned,t.last_post_at FROM topics t');
         $assert(count($boundary) === 1, 'Page 25 did not produce a cursor.');
+        $assert(\LiteBBS\Application\NumericPageCursor::feed(PHP_INT_MAX, $pageSize) === '', 'An out-of-range page reached the index walk.');
         $statement = $pdo->prepare($boundarySql);
         $statement->execute(visible_category_ids());
         $boundaryRows = $statement->fetchAll();
@@ -196,17 +198,22 @@ try {
         $expected = $pdo->query('SELECT t.id FROM topics t JOIN categories c ON c.id=t.category_id WHERE t.status="normal" AND c.is_visible=1 ORDER BY t.is_pinned DESC,t.last_post_at DESC,t.id DESC LIMIT '.($pageSize + 1).' OFFSET '.(24 * $pageSize))->fetchAll(PDO::FETCH_COLUMN);
         $assert(array_map('intval', array_column($page25, 'id')) === array_map('intval', $expected), 'Page 25 does not match the reference ordering.');
         $assert(count($home) === $pageSize + 1 && count($category) === $pageSize + 1, 'A populated feed did not fill its page.');
+        foreach ([[$home, null], [$category, 1]] as [$rows, $categoryId]) {
+            $last = $rows[$pageSize - 1];
+            \LiteBBS\Application\NumericPageCursor::rememberNext($categoryId, 1, $pageSize, $last);
+            reset_request_scoped_cache();
+            $token = (new \LiteBBS\Application\FeedPage([], 2, $pageSize, $categoryId))->cursor;
+            $assert(empty(request_cache_state()['@sql-count']), 'Prefetched boundary required another SQL query.');
+            $assert($token === \LiteBBS\Application\FeedCursor::fromTopic($last, 2), 'Prefetched cursor mismatch.');
+        }
         return ['page_size'=>$pageSize, 'homepage_rows'=>count($home), 'category_rows'=>count($category), 'page_25_rows'=>count($page25), 'page_25_reference_matches'=>true, 'topic_first_diagnostic_matches'=>true];
     });
-    $check('notification_plans', static function () use ($pdo, $site, $assert, $explain): array {
+    $check('notification_plans', static function () use ($pdo, $site, $assert, $explain, $capture): array {
+        require_once $site.'/scripts/runtime-account.php';
+        [$sql, $rows, $ms] = $capture(static fn(): array => NotificationList::recent(1), 'SELECT n.id,n.actor_id,');
+        $plan = $explain('notification_list', $sql, [1], $rows, $ms);
+        $assert($plan[0]['key'] === 'ix_notifications_user_created' && !str_contains((string)$plan[0]['Extra'], 'filesort'), 'Notification list lost its ordered recipient index.');
         $core = file_get_contents($site.'/app/core.php')."\n".file_get_contents($site.'/scripts/runtime-account.php');
-        $sql = 'SELECT n.id,n.actor_id,n.topic_id,n.post_id,n.kind,n.read_at,n.created_at,u.username,t.title FROM notifications n JOIN users u ON u.id=n.actor_id LEFT JOIN topics t ON t.id=n.topic_id LEFT JOIN categories c ON c.id=t.category_id WHERE n.user_id=? AND (n.kind="message" OR (n.kind LIKE "plugin.%" AND (n.topic_id IS NULL OR (t.status="normal" AND c.is_visible=1))) OR (t.status="normal" AND c.is_visible=1)) ORDER BY n.created_at DESC,n.id DESC LIMIT 30';
-        $assert(str_contains($core, $sql), 'Notification SQL changed; update the audit query from production.');
-        $start = hrtime(true);
-        $statement = $pdo->prepare($sql);
-        $statement->execute([1]);
-        $rows = $statement->fetchAll();
-        $explain('notification_list', $sql, [1], $rows, (hrtime(true) - $start) / 1e6);
         $sql = 'SELECT (SELECT COUNT(*) FROM notifications WHERE user_id=? AND read_at IS NULL) notifications,(SELECT COUNT(*) FROM private_messages WHERE recipient_id=? AND read_at IS NULL) messages';
         $assert(str_contains($core, $sql), 'Unread-count SQL changed.');
         $start = hrtime(true);

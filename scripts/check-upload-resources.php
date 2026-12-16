@@ -13,6 +13,8 @@ namespace UploadResourceFixture {
     function current_user(): array { return ['id'=>1]; }
     function limit_action(mixed ...$args): void {}
     function extension_event_async(mixed ...$args): void { $GLOBALS['uploadEvents']++; }
+    function invalidate_user_cache(int $id): void { invalidate('unread-user:'.$id); }
+    function invalidate(string $key): void { $GLOBALS['uploadInvalidations'][] = $key; }
     function db(): \PDO { return \db(); }
     function h(string $sql, array $args = []): \PDOStatement { return \h($sql, $args); }
     function fail(int $status, string $message): never { throw new \RuntimeException($message, $status); }
@@ -217,6 +219,7 @@ namespace {
         upload_reset_avatar($database);
         $second = new UploadPdo($fixture.'/fixture.sqlite');
         $database->pauseAvatarRead = true;
+        $GLOBALS['uploadInvalidations'] = [];
         $firstRequest = new Fiber(static function () use ($database): void { $GLOBALS['uploadDatabase'] = $database; upload_avatar_request(); });
         $secondRequest = new Fiber(static function () use ($second): void { $GLOBALS['uploadDatabase'] = $second; upload_avatar_request(); });
         upload_check($firstRequest->start() === 'read', 'First avatar request did not reach its locked read.');
@@ -229,6 +232,7 @@ namespace {
         $finalAvatar = (string)$second->query('SELECT avatar_path FROM users WHERE id=1')->fetchColumn();
         upload_check($firstRequest->isTerminated() && $secondRequest->isTerminated() && $firstAvatar !== $finalAvatar, 'Concurrent avatar requests did not finish.');
         upload_check(array_map('basename', glob($fixture.'/uploads/avatars/*')) === [$finalAvatar], 'Concurrent avatar replacements left an orphan.');
+        upload_check(array_count_values($GLOBALS['uploadInvalidations']) === ['unread-user:1'=>2, 'profile-user:1'=>2], 'Committed avatars did not refresh both user caches.');
 
         foreach (['write-failure', 'throw-before', 'throw-after', 'false-after'] as $mode) {
             upload_reset_avatar($database);

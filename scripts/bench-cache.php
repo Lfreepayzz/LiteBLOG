@@ -33,15 +33,21 @@ foreach ([$fixture.'/app', $fixture.'/cache'] as $directory) {
 }
 $coreSource = $mode === 'baseline' ? $root.'/cache/performance-audit/cache-baseline/app/core.php' : $root.'/app/core.php';
 if (!is_file($coreSource)) throw new RuntimeException('Baseline core snapshot is missing; refusing to label current code as baseline.');
-foreach (['core.php', 'version.php', 'mirror.php'] as $file) {
+foreach (['core.php', 'version.php', 'mirror.php', 'plugin.php', 'template.php'] as $file) {
     $target = $fixture.'/app/'.$file;
-    if (!is_file($target) && !copy(dirname($coreSource).'/'.$file, $target)) throw new RuntimeException('Cannot snapshot '.$file);
+    $source = in_array($file, ['plugin.php', 'template.php'], true) ? $root.'/app/'.$file : dirname($coreSource).'/'.$file;
+    if ($source !== $target && !copy($source, $target)) throw new RuntimeException('Cannot snapshot '.$file);
 }
 require $fixture.'/app/core.php';
+// A timed-out reader renders a themed 503 before throwing ResponseHalt.
+require $fixture.'/app/plugin.php';
+require $fixture.'/app/template.php';
 require $root.'/404.php';
 define('LITEBBS_FRAMEWORK_DISPATCH', true);
 putenv('LITEBBS_REDIS_HOST');
-putenv('LITEBBS_PAGE_CACHE_WAIT_MS=15');
+$budget = filter_var($argv[3] ?? 15, FILTER_VALIDATE_INT, ['options'=>['min_range'=>0,'max_range'=>1000]]);
+if ($budget === false) throw new InvalidArgumentException('Wait budget must be 0..1000 ms.');
+putenv('LITEBBS_PAGE_CACHE_WAIT_MS='.$budget);
 
 function cache_benchmark_summary(array $values): array
 {
@@ -115,18 +121,14 @@ for ($sample = 0; $sample < 2000; $sample++) {
     $warm[] = (hrtime(true) - $started) / 1e6;
     if (strlen($value[0] ?? '') !== 16384) throw new RuntimeException('Warm cache content is invalid.');
 }
-$result = ['php'=>PHP_VERSION, 'backend'=>'file', 'opcache'=>false,
+$result = ['php'=>PHP_VERSION, 'backend'=>'file', 'opcache'=>function_exists('opcache_get_status') && opcache_get_status(false) !== false,
     'scope'=>'Cache microbenchmark and replay of legacy/current template algorithm; not whole application or HTTP/database latency.',
     'source_sha256'=>['core'=>hash_file('sha256', $fixture.'/app/core.php'), 'plugin'=>hash_file('sha256', $root.'/app/plugin.php'),
         'template'=>hash_file('sha256', $root.'/app/template.php'), 'benchmark'=>hash_file('sha256', __FILE__)],
-    'owner_requested_sleep_us'=>2000, 'wait_budget_ms'=>15, 'contended_read'=>cache_benchmark_summary($waits),
+    'owner_requested_sleep_us'=>2000, 'wait_budget_ms'=>$budget, 'contended_read'=>cache_benchmark_summary($waits),
     'contended_503_count'=>$timeouts, 'owner_delay_and_publish'=>cache_benchmark_summary($publishes),
     'warm_16k_read'=>cache_benchmark_summary($warm), 'peak_bytes'=>memory_get_peak_usage(true)];
 
-foreach (['plugin.php', 'template.php'] as $file) {
-    if (!copy($root.'/app/'.$file, $fixture.'/app/'.$file)) throw new RuntimeException('Cannot snapshot '.$file);
-    require $fixture.'/app/'.$file;
-}
 $directory = $root.'/templates/defaultbbs';
 $expected = hash_file('sha256', $directory.'/layout.php');
 $legacyVerify = static function (array $package, string $relative): ?string {

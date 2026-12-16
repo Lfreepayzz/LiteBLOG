@@ -1,0 +1,560 @@
+{
+  "browser": {
+    "method": "本机隔离 Chromium 游客按 /t/1、/c/1、/ 顺序循环 20 轮，单位毫秒。首访按首页、帖子、分区顺序各一次。FCP 是首次内容绘制，非整页完成。",
+    "firstVisitMs": [
+      [
+        "path",
+        "ttfb",
+        "fcp"
+      ],
+      [
+        "/",
+        257.5,
+        508
+      ],
+      [
+        "/t/1",
+        26.7,
+        100
+      ],
+      [
+        "/c/1",
+        50.6,
+        116
+      ]
+    ],
+    "warm": {
+      "/": {
+        "ttfbMs": [3.6,3,3.5,3,3.5,3,3,3.2,3.5,3.3,3.5,3.1,3.1,3.1,3.8,2.9,3.5,3.6,3.6,3],
+        "fcpMs": [88,76,76,76,76,76,80,76,76,80,96,76,76,80,76,76,92,76,80,84]
+      },
+      "/t/1": {
+        "ttfbMs": [4.4,3.3,4.3,3.2,3,3.1,3,2.9,3.2,3.2,3.4,3,3.2,3.1,3.3,3.3,3.7,3.2,3.1,3],
+        "fcpMs": [64,64,68,68,60,64,64,68,64,64,68,64,64,68,80,64,68,64,64,64]
+      },
+      "/c/1": {
+        "ttfbMs": [3,3.1,3.2,3.5,3.3,3.4,3,3.6,3.3,3.5,3.2,3.6,3.7,3.5,3.2,3.7,3.4,3.1,3.5,3.5],
+        "fcpMs": [152,72,72,76,88,72,80,92,76,76,76,72,76,76,72,72,72,72,76,76]
+      }
+    },
+    "checked200WithContent": 60
+  },
+  "date": "2026-12-14",
+  "environment": {
+    "server": "Windows PHP 8.3.37 CLI HTTP x4, OPcache, local file cache, loopback, one concurrent client per process",
+    "db": "MariaDB 10.11.14",
+    "topics": 10000,
+    "posts": 30000,
+    "notifications": 30000,
+    "users": 30,
+    "theme": "defaultbbs",
+    "plugins": [
+      "markdown",
+      "site-stats"
+    ],
+    "userMirror": false
+  },
+  "measurements": "预热后每路径 240 次，单位为毫秒和请求/秒。基线通知页用单独批次测量。avgSQL、db、connect 取自 Server-Timing，镜像快路径未发该头时记 0。预期 404 计为通过。",
+  "routes": {
+    "home": "/",
+    "topic": "/t/1",
+    "category": "/c/1",
+    "page25": "/forum-25",
+    "search": "/search?q=Audit",
+    "missing": "/t/9999999",
+    "memberHome": "/",
+    "memberTopic": "/t/1",
+    "memberCategory": "/c/1",
+    "memberPage25": "/forum-25",
+    "memberNotifications": "/me?tab=notifications"
+  },
+  "before": {
+    "home": {
+      "p50": 3.41,
+      "p95": 9.03,
+      "p99": 15.4,
+      "rps": 936,
+      "errors": 0,
+      "avgSQL": 0,
+      "db": 0,
+      "connect": 0,
+      "cache": {
+        "MIRROR": 240
+      }
+    },
+    "topic": {
+      "p50": 2.45,
+      "p95": 2.73,
+      "p99": 2.94,
+      "rps": 1593,
+      "errors": 0,
+      "avgSQL": 0,
+      "db": 0,
+      "connect": 0,
+      "cache": {
+        "MIRROR": 240
+      }
+    },
+    "category": {
+      "p50": 2.78,
+      "p95": 10.62,
+      "p99": 22.96,
+      "rps": 1113,
+      "errors": 0,
+      "avgSQL": 0,
+      "db": 0,
+      "connect": 0,
+      "cache": {
+        "MIRROR": 240
+      }
+    },
+    "page25": {
+      "p50": 2.63,
+      "p95": 2.9,
+      "p99": 3.25,
+      "rps": 1498,
+      "errors": 0,
+      "avgSQL": 0,
+      "db": 0,
+      "connect": 0,
+      "cache": {
+        "MIRROR": 240
+      }
+    },
+    "search": {
+      "p50": 2.14,
+      "p95": 3.13,
+      "p99": 11.78,
+      "rps": 1669,
+      "errors": 0,
+      "avgSQL": 0,
+      "db": 0,
+      "connect": 0,
+      "cache": {
+        "MIRROR": 240
+      }
+    },
+    "missing": {
+      "p50": 2.29,
+      "p95": 2.96,
+      "p99": 3.36,
+      "rps": 1643,
+      "errors": 0,
+      "avgSQL": 0,
+      "db": 0,
+      "connect": 0,
+      "cache": {
+        "NEGATIVE-404": 240
+      }
+    },
+    "memberHome": {
+      "p50": 8,
+      "p95": 9.91,
+      "p99": 19.68,
+      "rps": 475,
+      "errors": 0,
+      "avgSQL": 1,
+      "db": 0.258,
+      "connect": 0.219,
+      "cache": {
+        "BYPASS": 240
+      }
+    },
+    "memberTopic": {
+      "p50": 7.67,
+      "p95": 9.74,
+      "p99": 15.98,
+      "rps": 495,
+      "errors": 0,
+      "avgSQL": 4,
+      "db": 1.37,
+      "connect": 0.223,
+      "cache": {
+        "BYPASS": 240
+      }
+    },
+    "memberCategory": {
+      "p50": 7.79,
+      "p95": 8.49,
+      "p99": 9.84,
+      "rps": 503,
+      "errors": 0,
+      "avgSQL": 2,
+      "db": 0.456,
+      "connect": 0.214,
+      "cache": {
+        "BYPASS": 240
+      }
+    },
+    "memberPage25": {
+      "p50": 10.05,
+      "p95": 11.5,
+      "p99": 15.36,
+      "rps": 390,
+      "errors": 0,
+      "avgSQL": 3,
+      "db": 2.458,
+      "connect": 0.228,
+      "cache": {
+        "BYPASS": 240
+      }
+    },
+    "memberNotifications": {
+      "p50": 22.61,
+      "p95": 32.7,
+      "p99": 55.78,
+      "rps": 164,
+      "errors": 0,
+      "avgSQL": 2,
+      "db": 18.05,
+      "connect": 0.235,
+      "cache": {
+        "dynamic": 240
+      }
+    }
+  },
+  "after": {
+    "home": {
+      "p50": 3.21,
+      "p95": 8.15,
+      "p99": 12.88,
+      "rps": 1000,
+      "errors": 0,
+      "avgSQL": 0,
+      "db": 0,
+      "connect": 0,
+      "cache": {
+        "MIRROR": 240
+      }
+    },
+    "topic": {
+      "p50": 2.39,
+      "p95": 2.69,
+      "p99": 2.84,
+      "rps": 1630,
+      "errors": 0,
+      "avgSQL": 0,
+      "db": 0,
+      "connect": 0,
+      "cache": {
+        "MIRROR": 240
+      }
+    },
+    "category": {
+      "p50": 2.8,
+      "p95": 6.04,
+      "p99": 12.68,
+      "rps": 1183,
+      "errors": 0,
+      "avgSQL": 0,
+      "db": 0,
+      "connect": 0,
+      "cache": {
+        "MIRROR": 240
+      }
+    },
+    "page25": {
+      "p50": 2.46,
+      "p95": 2.68,
+      "p99": 2.94,
+      "rps": 1608,
+      "errors": 0,
+      "avgSQL": 0,
+      "db": 0,
+      "connect": 0,
+      "cache": {
+        "MIRROR": 240
+      }
+    },
+    "search": {
+      "p50": 1.97,
+      "p95": 4.39,
+      "p99": 6.35,
+      "rps": 1795,
+      "errors": 0,
+      "avgSQL": 0,
+      "db": 0,
+      "connect": 0,
+      "cache": {
+        "MIRROR": 240
+      }
+    },
+    "missing": {
+      "p50": 2.6,
+      "p95": 3.59,
+      "p99": 6.07,
+      "rps": 1459,
+      "errors": 0,
+      "avgSQL": 0,
+      "db": 0,
+      "connect": 0,
+      "cache": {
+        "NEGATIVE-404": 240
+      }
+    },
+    "memberHome": {
+      "p50": 7.74,
+      "p95": 8.92,
+      "p99": 13.47,
+      "rps": 497,
+      "errors": 0,
+      "avgSQL": 1,
+      "db": 0.251,
+      "connect": 0.22,
+      "cache": {
+        "BYPASS": 240
+      }
+    },
+    "memberTopic": {
+      "p50": 7.46,
+      "p95": 8.57,
+      "p99": 11.52,
+      "rps": 520,
+      "errors": 0,
+      "avgSQL": 4,
+      "db": 1.35,
+      "connect": 0.219,
+      "cache": {
+        "BYPASS": 240
+      }
+    },
+    "memberCategory": {
+      "p50": 7.85,
+      "p95": 8.77,
+      "p99": 15.66,
+      "rps": 492,
+      "errors": 0,
+      "avgSQL": 2,
+      "db": 0.459,
+      "connect": 0.215,
+      "cache": {
+        "BYPASS": 240
+      }
+    },
+    "memberPage25": {
+      "p50": 7.51,
+      "p95": 9.05,
+      "p99": 12.28,
+      "rps": 518,
+      "errors": 0,
+      "avgSQL": 1,
+      "db": 0.255,
+      "connect": 0.219,
+      "cache": {
+        "BYPASS": 240
+      }
+    },
+    "memberNotifications": {
+      "p50": 6.03,
+      "p95": 6.52,
+      "p99": 7.1,
+      "rps": 651,
+      "errors": 0,
+      "avgSQL": 2,
+      "db": 0.833,
+      "connect": 0.212,
+      "cache": {
+        "dynamic": 240
+      }
+    }
+  },
+  "notificationPlan": {
+    "before": {
+      "read_ms": 15.9479,
+      "analyze_ms": 14.26679425,
+      "row_count": 30,
+      "access": [
+        {
+          "table": "u",
+          "type": "index",
+          "key": "username",
+          "extra": "Using index; Using temporary; Using filesort"
+        },
+        {
+          "table": "n",
+          "type": "ref|filter",
+          "key": "actor_id|ix_notifications_user_id",
+          "extra": "Using where; Using rowid filter"
+        },
+        {
+          "table": "t",
+          "type": "eq_ref",
+          "key": "PRIMARY",
+          "extra": "Using where"
+        },
+        {
+          "table": "c",
+          "type": "eq_ref",
+          "key": "PRIMARY",
+          "extra": "Using where"
+        }
+      ]
+    },
+    "after": {
+      "read_ms": 0.6884,
+      "analyze_ms": 0.179579026,
+      "row_count": 30,
+      "access": [
+        {
+          "table": "n",
+          "type": "ref",
+          "key": "ix_notifications_user_created",
+          "extra": "Using where"
+        },
+        {
+          "table": "u",
+          "type": "eq_ref",
+          "key": "PRIMARY",
+          "extra": ""
+        },
+        {
+          "table": "t",
+          "type": "eq_ref",
+          "key": "PRIMARY",
+          "extra": "Using where"
+        },
+        {
+          "table": "c",
+          "type": "eq_ref",
+          "key": "PRIMARY",
+          "extra": "Using where"
+        }
+      ]
+    },
+    "matchedUsers": 30
+  },
+  "coldCache": {
+    "script": "scripts/bench-cache.php current LABEL WAIT_MS",
+    "samplesPerRun": 30,
+    "requestedDelayUs": 2000,
+    "comment": "模拟匿名页面锁竞争，显式覆盖等待时间。页面默认 500 ms 保持不变，Windows 普通数据缓存默认从 15 改为 50 ms。",
+    "runs": [
+      [
+        "version",
+        "budgetMs",
+        "503",
+        "p95Ms"
+      ],
+      [
+        "before",
+        15,
+        30,
+        31.7709
+      ],
+      [
+        "after",
+        15,
+        30,
+        31.1321
+      ],
+      [
+        "before",
+        50,
+        0,
+        47.0891
+      ],
+      [
+        "after",
+        50,
+        0,
+        46.7924
+      ]
+    ]
+  },
+  "mixedWithSearch": {
+    "seconds": 90.007,
+    "requests": 74483,
+    "invalid": 2057,
+    "note": "有 /search HTTP 429 日志，未按状态逐个记录，不能将全部错误归类为限流。"
+  },
+  "writes": {
+    "route": "/t/1/reply",
+    "concurrency": 4,
+    "distinctBodies": 120,
+    "committed": 120,
+    "unique303": 120,
+    "seconds": 0.98812,
+    "p95Ms": 52.149,
+    "tps": 121.44,
+    "replyCount": [
+      2,
+      122
+    ],
+    "finalMaxPostId": 30120,
+    "finalTopicPointer": 30120
+  },
+  "mixedWithoutSearch": {
+    "seconds": 135.006,
+    "requests": 111977,
+    "invalid": 0,
+    "rps": 829.42,
+    "p95Ms": 8.8312,
+    "p99Ms": 12.6336,
+    "appSqlPerSec": 829.73,
+    "cache": {
+      "MIRROR": 44759,
+      "NEGATIVE-404": 11194,
+      "BYPASS": 44792,
+      "dynamic": 11201,
+      "HIT-STALE": 26,
+      "MISS": 4,
+      "HIT": 1
+    },
+    "comment": "同一登录用户，10 条路径循环，含预期 404。应用 SQL 计数按 h() 统计，不含连接探测等语句。采样每约 5 秒，CPU 为累计秒数，内存为进程私有 MiB，连接数包含观察连接，PHP 进程退出后为 1。",
+    "samples": [
+      {"at":"22:27:50","phpMB":42.4,"cpu":4.14,"threads":20,"handles":700,"dbMB":466,"dbcpu":41.11,"dbthreads":14,"connections":5},
+      {"at":"22:27:56","phpMB":42.5,"cpu":18.7,"threads":20,"handles":698,"dbMB":466,"dbcpu":42.64,"dbthreads":14,"connections":5},
+      {"at":"22:28:01","phpMB":42.9,"cpu":33.58,"threads":20,"handles":701,"dbMB":465.9,"dbcpu":44.31,"dbthreads":12,"connections":5},
+      {"at":"22:28:06","phpMB":43.2,"cpu":47.81,"threads":20,"handles":700,"dbMB":465.9,"dbcpu":46.03,"dbthreads":12,"connections":5},
+      {"at":"22:28:11","phpMB":43.2,"cpu":62.28,"threads":20,"handles":700,"dbMB":465.9,"dbcpu":47.61,"dbthreads":12,"connections":5},
+      {"at":"22:28:16","phpMB":43.5,"cpu":77.52,"threads":20,"handles":702,"dbMB":466,"dbcpu":49.41,"dbthreads":13,"connections":5},
+      {"at":"22:28:21","phpMB":44,"cpu":92.42,"threads":27,"handles":704,"dbMB":466,"dbcpu":50.83,"dbthreads":13,"connections":5},
+      {"at":"22:28:26","phpMB":44.3,"cpu":107.8,"threads":27,"handles":704,"dbMB":466,"dbcpu":52.27,"dbthreads":13,"connections":5},
+      {"at":"22:28:32","phpMB":44.6,"cpu":123.66,"threads":27,"handles":705,"dbMB":466,"dbcpu":53.81,"dbthreads":13,"connections":5},
+      {"at":"22:28:37","phpMB":44.8,"cpu":138.78,"threads":27,"handles":704,"dbMB":466,"dbcpu":55.31,"dbthreads":13,"connections":5},
+      {"at":"22:28:42","phpMB":45,"cpu":153.34,"threads":27,"handles":703,"dbMB":466,"dbcpu":57.2,"dbthreads":13,"connections":5},
+      {"at":"22:28:47","phpMB":45.2,"cpu":168.47,"threads":27,"handles":703,"dbMB":466,"dbcpu":58.77,"dbthreads":13,"connections":5},
+      {"at":"22:28:52","phpMB":44.9,"cpu":183.58,"threads":16,"handles":704,"dbMB":466,"dbcpu":60.45,"dbthreads":13,"connections":5},
+      {"at":"22:28:57","phpMB":45.2,"cpu":199.88,"threads":16,"handles":703,"dbMB":466,"dbcpu":62.2,"dbthreads":13,"connections":5},
+      {"at":"22:29:02","phpMB":45.4,"cpu":215.33,"threads":16,"handles":703,"dbMB":466,"dbcpu":63.98,"dbthreads":13,"connections":5},
+      {"at":"22:29:08","phpMB":45.6,"cpu":231.47,"threads":16,"handles":704,"dbMB":466,"dbcpu":65.88,"dbthreads":13,"connections":5},
+      {"at":"22:29:13","phpMB":45.8,"cpu":247.06,"threads":16,"handles":702,"dbMB":466,"dbcpu":67.78,"dbthreads":13,"connections":5},
+      {"at":"22:29:18","phpMB":46.3,"cpu":262.95,"threads":16,"handles":704,"dbMB":466,"dbcpu":69.38,"dbthreads":13,"connections":5},
+      {"at":"22:29:23","phpMB":46.6,"cpu":278.52,"threads":16,"handles":703,"dbMB":466,"dbcpu":71.42,"dbthreads":13,"connections":5},
+      {"at":"22:29:28","phpMB":46.7,"cpu":294.62,"threads":16,"handles":707,"dbMB":466,"dbcpu":72.98,"dbthreads":13,"connections":5},
+      {"at":"22:29:33","phpMB":47,"cpu":310.53,"threads":16,"handles":704,"dbMB":466,"dbcpu":74.69,"dbthreads":13,"connections":5},
+      {"at":"22:29:39","phpMB":47.2,"cpu":326.58,"threads":16,"handles":704,"dbMB":466,"dbcpu":76.36,"dbthreads":13,"connections":5},
+      {"at":"22:29:44","phpMB":47.3,"cpu":342.84,"threads":16,"handles":706,"dbMB":466,"dbcpu":78.17,"dbthreads":13,"connections":5},
+      {"at":"22:29:49","phpMB":47.6,"cpu":358.16,"threads":16,"handles":702,"dbMB":466,"dbcpu":80.2,"dbthreads":13,"connections":5},
+      {"at":"22:29:54","phpMB":47.8,"cpu":374.14,"threads":16,"handles":705,"dbMB":466,"dbcpu":82.02,"dbthreads":13,"connections":5},
+      {"at":"22:29:59","phpMB":47.9,"cpu":390.34,"threads":16,"handles":704,"dbMB":466,"dbcpu":83.59,"dbthreads":13,"connections":5},
+      {"at":"22:30:04","phpMB":48.2,"cpu":405.56,"threads":8,"handles":692,"dbMB":466,"dbcpu":85.34,"dbthreads":13,"connections":5}
+    ]
+  },
+  "controls": {
+    "requestsPerMode": 10500,
+    "errors": 0,
+    "observedPrivateKiB": "首次采样与最后一次采样，单位 KiB，不能据此认定无泄漏。",
+    "empty": [
+      10420,
+      10852
+    ],
+    "mirror": [
+      10512,
+      11224
+    ],
+    "persistent": [
+      10704,
+      11224
+    ],
+    "freshConnection": [
+      10720,
+      11232
+    ]
+  },
+  "sha256": {
+    "oldCore": "46AB5DF8883863B1F3669685FE10F13FF4DAA8C6964ECE0B2E5801CECC166E9A",
+    "core": "9610DB633795E01D33C89DF1BEB5BA17766310FF353241B0A7C5B31A29A2E592",
+    "runtimeAccount": "7B5E6126A9AEE535555483D3C8A9C6535D60067B98E007CEA4E85A30B48EB6A2"
+  }
+}

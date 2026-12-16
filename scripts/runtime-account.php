@@ -5,6 +5,21 @@ use LiteBBS\Application\AccountRegistrationController;
 use LiteBBS\Application\DuplicateAccountIdentity;
 use LiteBBS\Application\PasswordPolicy;
 
+final class NotificationList
+{
+    public static function recent(int $userId): array
+    {
+        // Start with the recipient's ordered range. A small users table can
+        // otherwise drive the join and force a sort of the entire inbox.
+        return h('SELECT n.id,n.actor_id,n.topic_id,n.post_id,n.kind,n.read_at,n.created_at,u.username,t.title
+            FROM notifications n STRAIGHT_JOIN users u ON u.id=n.actor_id
+            LEFT JOIN topics t ON t.id=n.topic_id LEFT JOIN categories c ON c.id=t.category_id
+            WHERE n.user_id=? AND (n.kind="message" OR (n.kind LIKE "plugin.%" AND n.topic_id IS NULL)
+                OR (t.status="normal" AND c.is_visible=1))
+            ORDER BY n.created_at DESC,n.id DESC LIMIT 30', [$userId])->fetchAll();
+    }
+}
+
 final class LiteBBSAccountController
 {
     public static function dispatch(\LiteBBS\Framework\Request $request): void
@@ -26,27 +41,6 @@ final class LiteBBSAccountController
 
         if ($request->path === '/register' && in_array($request->method, ['GET', 'POST'], true)) {
             (new AccountRegistrationController())($request);
-            return;
-        }
-
-        if ($request->path === '/login' && in_array($request->method, ['GET', 'POST'], true)) {
-            $returnTo = (string)($post['return_to'] ?? $query['return_to'] ?? '');
-            if (!preg_match('#^/(?!/)[A-Za-z0-9._~!$&\'()*+,;=:@%/?-]{0,280}$#D', $returnTo)) $returnTo = '';
-            if ($request->method === 'POST') {
-                require_post();
-                $user = (new \LiteBBS\Application\AccountAuthenticator())->verify($request);
-                if ($user !== null) {
-                    $decision = extension_authentication_decision($user, ['ip'=>(string)($request->server['REMOTE_ADDR'] ?? ''), 'user_agent'=>(string)($request->server['HTTP_USER_AGENT'] ?? '')]);
-                    if ($decision->state === 'deny') fail(403, '认证被拒绝');
-                    login_user((int)$user['id']);
-                    redirect($returnTo !== '' ? $returnTo : '/');
-                }
-                $error = '账号或密码不正确。';
-            }
-            $loginFields = ($returnTo !== '' ? '<input type="hidden" name="return_to" value="'.e($returnTo).'">' : '').input('account', '用户名或邮箱').input('password', '密码', 'password');
-            $coreBody = '<p class="error">'.e($error ?? '欢迎回来。').'</p>'.form('/login', '登录', $loginFields.extension_slot('login.form.fields.after', []), '登录').extension_slot('login.form.after', []);
-            $body = theme_render_page('account.login', ['viewer'=>current_user(), 'content'=>ThemeTrustedHtml::fromCore($coreBody)], static fn(array $view): string => $coreBody);
-            page('登录', $body);
             return;
         }
 
@@ -129,7 +123,7 @@ final class LiteBBSAccountController
                 if ($activeNotificationTab !== null) {
                     $body .= MemberNavigation::renderTab($activeNotificationTab, 'notification', $user);
                 } else {
-                $rows = h('SELECT n.id,n.actor_id,n.topic_id,n.post_id,n.kind,n.read_at,n.created_at,u.username,t.title FROM notifications n JOIN users u ON u.id=n.actor_id LEFT JOIN topics t ON t.id=n.topic_id LEFT JOIN categories c ON c.id=t.category_id WHERE n.user_id=? AND (n.kind="message" OR (n.kind LIKE "plugin.%" AND (n.topic_id IS NULL OR (t.status="normal" AND c.is_visible=1))) OR (t.status="normal" AND c.is_visible=1)) ORDER BY n.created_at DESC,n.id DESC LIMIT 30', [$user['id']])->fetchAll();
+                $rows = NotificationList::recent((int)$user['id']);
                 extension_preload('notification.list', ['notifications'=>$rows, 'recipient'=>$user]);
                 $body .= '<div class="member-actions"><form method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="notifications-read"><button>全部标记为已读</button></form><form class="member-clear-notifications" method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="notifications-clear"><button>清空通知</button></form></div><div class="member-list">';
                 $renderedNotifications = 0;

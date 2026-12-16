@@ -71,14 +71,18 @@ try {
         $state['@page-lock:'.$key] = $owner;
     }
     unset($state['@page-lock:'.$key]);
-    $state[$key] = ['written'=>time()-16, 'expires'=>time()-1, 'value'=>['stale']];
+    $state['@entries'][$key] = ['written'=>time()-16, 'expires'=>time()-1, 'value'=>['stale']];
     $waitBefore = $state['@cache-wait-ms'] ?? 0;
     for ($i = 0; $i < 256; $i++) {
         check_performance(page_cache_read($key, 15, true, 60) === ['stale'], 'A stale contender missed the retained value.');
     }
     check_performance(page_cache_was_stale($key) && ($state['@cache-wait-ms'] ?? 0) === $waitBefore, 'A stale contender waited for the owner.');
     $state['@page-lock:'.$key] = $owner;
+    page_cache_release('@page-lock:'.$key);
+    define('LITEBBS_PUBLIC_MIRROR_MISS', true);
+    check_performance(page_cache_read($key, 15, true, 60) === null && isset($state['@page-lock:'.$key]), 'The first stale mirror reader did not take ownership.');
     page_cache_write($key, [''], 15);
+    check_performance(page_cache_read($key, 15) === [''] && !page_cache_was_stale($key), 'A refreshed page retained its stale marker.');
     reset_request_scoped_cache();
     check_performance(page_cache_read($key, 120) === [''], 'A negative cache entry was lost.');
     file_put_contents($files[1], json_encode(['written'=>time() - 16, 'expires'=>time() - 1, 'value'=>['expired']]));
@@ -86,6 +90,15 @@ try {
     check_performance(read_cache($expiredKey, 120) === null, 'A reader extended an expired cache entry.');
     file_put_contents($files[2], json_encode(['written'=>time() - 20, 'expires'=>time() + 60, 'value'=>['older']]));
     check_performance(read_cache($ageKey, 10) === null && read_cache($ageKey, 120) === ['older'], 'Cache reads ignored the requested maximum age.');
+    check_performance(read_cache_entry($ageKey, 10, 60)['fresh'] === false, 'A longer writer TTL hid stale data from a short-lived reader.');
+
+    cached($expiredKey, 120, static function () use ($expiredKey): array {
+        $inner = cached($expiredKey, 120, static fn(): array => ['inner']);
+        check_performance($inner === ['inner'] && isset(request_cache_state()['@page-lock:'.$expiredKey]), 'Nested load released the outer lock.');
+        return ['outer'];
+    });
+    reset_request_scoped_cache();
+    check_performance(read_cache($expiredKey, 120) === ['outer'], 'Nested load replaced the published result.');
 
     mkdir($themeFixture, 0700);
     mkdir($themeFixture.'/first', 0700);
@@ -101,11 +114,71 @@ try {
     check_performance(theme_verified_php_file($package, 'layout.php') === null, 'A changed theme file bypassed verification.');
 } finally {
     reset_request_scoped_cache();
-    foreach (array_merge($files, [$lockFile]) as $file) if (is_file($file)) unlink($file);
+    foreach (array_merge($files, [$lockFile, cache_lock_path($expiredKey)]) as $file) if (is_file($file)) unlink($file);
     if (is_dir($themeFixture)) remove_tree($themeFixture);
 }
 
 $regressions = [];
+$regressions['Extension TTL per call'] = static function (): void {
+    $dev = getenv('LITEBBS_EXT_DEV') === '1';
+    foreach ([300, 60, 1, 300] as $seconds) {
+        check_performance(extension_live_ttl($seconds) === ($dev ? 5 : max(5, $seconds)), 'Extension TTL leaked across calls.');
+    }
+};
+
+$regressions['Conditional responses'] = static function (): void {
+    $original = $_SERVER['HTTP_IF_NONE_MATCH'] ?? null;
+    try {
+        foreach (['*', '"old", W/"fresh"', '"fresh"'] as $header) {
+            $_SERVER['HTTP_IF_NONE_MATCH'] = $header;
+            check_performance(page_cache_not_modified('"fresh"'), 'HTML revalidation failed.');
+            $response = extension_asset_http_response('js', 'fresh', static fn() => throw new RuntimeException('Unexpected asset read.'));
+            check_performance($response->status === 304 && $response->body === '', 'Conditional asset returned a body.');
+        }
+        $_SERVER['HTTP_IF_NONE_MATCH'] = '"stale"';
+        check_performance(!page_cache_not_modified('"fresh"'), 'Unrelated ETag matched.');
+    } finally {
+        if ($original === null) unset($_SERVER['HTTP_IF_NONE_MATCH']);
+        else $_SERVER['HTTP_IF_NONE_MATCH'] = $original;
+    }
+};
+
+$regressions['Mirror scope and freshness'] = static function (): void {
+    check_performance(HtmlMirror::canonicalQuery('/search', ['q'=>' a b ']) === 'q=a%20b', 'Search key changed.');
+    check_performance(HtmlMirror::canonicalQuery('/me', ['tab'=>'profile']) === 'tab=profile', 'Member tab not recognized.');
+    check_performance(HtmlMirror::canonicalQuery('/messages', ['to'=>'alice']) === 'to=alice', 'Message query not recognized.');
+    foreach ([['q'=>[]], ['q'=>'a', 'page'=>'2'], ['tab'=>'profile']] as $query) {
+        check_performance(HtmlMirror::canonicalQuery('/search', $query) === null, 'Unexpected mirror query.');
+    }
+    $key = 'performance-mirror:'.bin2hex(random_bytes(16));
+    $file = HtmlMirror::path('/'.$key, '');
+    $path = LITEBBS_ROOT.'/cache/version-'.hash('sha256', $key);
+    try {
+        check_performance($file !== HtmlMirror::path('/'.$key, '', 'private'), 'Public and member mirrors overlap.');
+        $versions = cache_versions([$key]);
+        $expires = time() - 1;
+        mirror_write_file($file, '/'.$key, '"example"', 'body', $versions, 10, 'text/html', 'public', 120, expiresAt: $expires);
+        $metadata = json_decode(explode("\n", (string)file_get_contents($file), 2)[0], true);
+        check_performance(($metadata['until'] ?? null) === $expires, 'Restored mirror lost the page expiry.');
+        $returned = false;
+        register_shutdown_function(static function () use (&$returned): void {
+            check_performance($returned, 'Expired mirror was served after page expiry.');
+        });
+        HtmlMirror::serve($file, 'MIRROR', true, 120, 3600);
+        $returned = true;
+        $hint = HtmlMirror::guardHint($file);
+        check_performance($hint !== '' && $hint === HtmlMirror::guard(), 'Missing embedded mirror generation.');
+        $matches = new ReflectionMethod(HtmlMirror::class, 'versionsMatch');
+        advance_local_cache_version($key);
+        check_performance(!$matches->invoke(null, $file, $versions, $hint), 'Stale mirror reused after invalidation.');
+        check_performance(HtmlMirror::verifiedGuard($versions) === '', 'Stale render accepted for publication.');
+        check_performance($matches->invoke(null, $file, cache_versions([$key]), null), 'Current versions rejected.');
+        check_performance(!$matches->invoke(null, $file, $versions, null), 'Sidecar reused across different generations.');
+    } finally {
+        foreach ([$path, $file, $file.'.g'] as $item) if (is_file($item)) unlink($item);
+    }
+};
+
 foreach ([
     'optional trailing slash' => ['~^/demo/?$~', '/demo'],
     'trailing slash present' => ['~^/demo/?$~', '/demo/'],
@@ -186,11 +259,11 @@ $regressions['Cache version order and duplicates'] = static function (): void {
         check_performance(cache_versions([]) === [], 'An empty version batch returned entries.');
         check_performance(cache_version('') === 1, 'An empty version key must return the default generation.');
         $state =& request_cache_state();
-        $state['123'] = ['value'=>['numeric']];
+        $state['@entries']['123'] = ['value'=>['numeric']];
         forget_request_cache_entries(['unrelated']);
-        check_performance(isset($state['123']), 'Unrelated invalidation removed a numeric cache key.');
+        check_performance(isset($state['@entries']['123']), 'Unrelated invalidation removed a numeric cache key.');
         forget_request_cache_entries(['123']);
-        check_performance(!isset($state['123']), 'Numeric cache key was not invalidated.');
+        check_performance(!isset($state['@entries']['123']), 'Numeric cache key was not invalidated.');
         $state['456'] = ['value'=>['numeric']];
     } finally {
         reset_request_scoped_cache();
@@ -307,6 +380,19 @@ $regressions['Legacy non-UTF-8 cache values'] = static function (): void {
     } finally {
         reset_request_scoped_cache();
         if (is_file($path)) unlink($path);
+    }
+};
+
+$regressions['Cache value and generation isolation'] = static function (): void {
+    $name = 'test:'.bin2hex(random_bytes(12));
+    $key = '@version:'.$name;
+    $path = LITEBBS_ROOT.'/cache/'.hash('sha256', 'value:v2:'.$key).'.cache';
+    try {
+        $version = cache_version($name);
+        write_cache($key, ['value'], 60);
+        check_performance(cache_version($name) === $version && read_cache($key) === ['value'], 'Data collided with generation metadata.');
+    } finally {
+        @unlink($path);
     }
 };
 

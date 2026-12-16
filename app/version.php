@@ -20,8 +20,9 @@ const LITEBBS_SESSION_LIFETIME = 2592000;
  */
 function extension_live_ttl(int $seconds = 300): int
 {
-    static $ttl = null;
-    return $ttl ??= (getenv('LITEBBS_EXT_DEV') === '1' ? 5 : max(5, $seconds));
+    static $development = null;
+    $development ??= getenv('LITEBBS_EXT_DEV') === '1';
+    return $development ? 5 : max(5, $seconds);
 }
 
 /**

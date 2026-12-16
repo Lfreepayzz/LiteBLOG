@@ -28,7 +28,7 @@ function confirmation_page(string $title, string $message, string $action, array
     $token = confirmation_token($action, $subject);
     $inputs = '<input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="confirm_token" value="'.e($token).'">';
     foreach ($fields as $name=>$value) $inputs .= '<input type="hidden" name="'.e((string)$name).'" value="'.e((string)$value).'">';
-    $details = ['topic.delete'=>['/admin/content','确认永久删除'],'theme.delete'=>['/admin/themes','确认删除模板'],'plugin.purge'=>['/admin/plugins','确认删除插件'],'audit.clear'=>['/admin/audit','确认清空日志'],'user.delete'=>['/admin/users','确认删除用户']];
+    $details = ['topic.delete'=>['/admin/content','确认永久删除'],'theme.delete'=>['/admin/themes','确认删除模板'],'plugin.purge'=>['/admin/plugins','确认删除插件'],'plugin.orphan_tables.cleanup'=>['/admin/plugins','确认清理'],'audit.clear'=>['/admin/audit','确认清空日志'],'user.delete'=>['/admin/users','确认删除用户']];
     [$cancel, $buttonLabel] = $details[$action] ?? ['/admin','确认执行'];
     $body = '<section class="destructive-confirm"><div class="destructive-confirm-copy"><p>'.e($message).'</p><small>此操作不可撤销。</small></div><form method="post">'.$inputs.'<div class="destructive-confirm-actions"><a href="'.e($cancel).'">取消</a><button type="submit">'.e($buttonLabel).'</button></div></form></section>';
     ob_start();
@@ -169,9 +169,22 @@ function admin_database_upgrade_handle(\LiteBBS\Framework\Request $request): boo
 {
     if ($request->path !== '/admin/extensions' || $request->method !== 'POST') return false;
     $action = (string)($request->post['action'] ?? '');
-    if (!in_array($action, ['migrate_database', 'cleanup_legacy_database'], true)) return false;
+    if (!in_array($action, ['migrate_database', 'cleanup_legacy_database', 'cleanup_plugin_orphan_tables'], true)) return false;
     admin();
     require_post();
+    if ($action === 'cleanup_plugin_orphan_tables') {
+        if (empty($request->post['confirm_token'])) confirmation_page('确认清理旧插件遗留表', '将永久删除未被任何现有插件清单声明的旧插件数据表，并清理对应的失效插件登记。此操作不可恢复。', 'database.plugin_orphans.cleanup', ['action'=>'cleanup_plugin_orphan_tables'], 'plugin-orphan-tables');
+        require_confirmation('database.plugin_orphans.cleanup', 'plugin-orphan-tables', (string)($request->post['confirm_token'] ?? ''));
+        try {
+            $result = cleanup_plugin_orphan_tables();
+            audit('database.plugin_orphans.cleaned', 'schema', null, $result);
+            $message = $result['tables'] ? '已清理旧插件遗留表：'.implode('、', $result['tables']) : '没有可清理的旧插件遗留表。';
+            if ($result['registrations']) $message .= '；同时清理 '.$result['registrations'].' 条失效插件登记。';
+            redirect('/admin/extensions?database_result='.rawurlencode($message));
+        } catch (\LiteBBS\Framework\ResponseHalt $halt) {
+            throw $halt;
+        } catch (Throwable $error) { fail(503, '数据库维护失败：'.$error->getMessage()); }
+    }
     if ($action === 'cleanup_legacy_database') {
         if (empty($request->post['confirm_token'])) confirmation_page('确认清理残留数据库', '仅删除已完成迁移且新表数据不少于旧表的旧附件表。此操作不可恢复。', 'database.legacy.cleanup', ['action'=>'cleanup_legacy_database'], 'legacy-attachments');
         require_confirmation('database.legacy.cleanup', 'legacy-attachments', (string)($request->post['confirm_token'] ?? ''));
@@ -218,6 +231,8 @@ function admin_database_upgrade_panel(array $query): string
     $csrf = e(csrf());
     $content = $result.($report['ready'] ? '<p class="program-update-notice" data-state="success"><strong>检查完成</strong> · 当前升级检查所需的表、字段和索引均已存在（'.e($schemaFile).'）。</p>' : '<p class="program-update-notice" data-state="warning"><strong>待升级</strong> · 点击下方按钮自动检查 '.e($schemaFile).' 差异，并补齐缺失的表、字段和索引。</p><p>不会删除数据、字段或索引，也不会修改字段类型或重建现有表。</p>').'<ul class="database-maintenance-checks">'.$checks.'</ul><form method="post" class="database-upgrade-form"><input type="hidden" name="csrf" value="'.$csrf.'"><input type="hidden" name="action" value="migrate_database"><button class="primary" type="submit"'.($report['ready'] ? ' disabled' : '').'>检查并升级数据库结构</button></form>';
     if ($report['legacy_tables']) $content .= '<p>检测到已迁移的旧附件表：'.e(implode('、', $report['legacy_tables'])).'。</p><form method="post"><input type="hidden" name="csrf" value="'.$csrf.'"><input type="hidden" name="action" value="cleanup_legacy_database"><button type="submit">清理残留数据库表</button></form>';
+    $orphans = $report['plugin_orphan_tables'] ?? [];
+    if ($orphans) $content .= '<p>检测到未被任何现有插件声明的旧插件遗留表：'.e(implode('、', $orphans)).'。</p><form method="post"><input type="hidden" name="csrf" value="'.$csrf.'"><input type="hidden" name="action" value="cleanup_plugin_orphan_tables"><button type="submit">清理旧插件遗留表</button></form>';
     return '<section class="program-update-panel" aria-labelledby="database-upgrade-heading"><h2 id="database-upgrade-heading">数据库状态</h2><div class="program-update-panel-body">'.$content.'</div></section>';
 }
 
@@ -900,6 +915,19 @@ if ($method === 'POST') {
     require_post();
     $name = (string)($post['name'] ?? '');
     $action = (string)($post['action'] ?? '');
+    if ($section === 'plugins' && $action === 'cleanup_orphan_tables') {
+        if (empty($post['confirm_token'])) confirmation_page('确认清理旧插件遗留表', '将永久删除未被任何现有插件清单声明的旧插件数据表，并清理对应的失效插件登记。此操作不可恢复。', 'plugin.orphan_tables.cleanup', ['action'=>'cleanup_orphan_tables'], 'plugin-orphan-tables');
+        require_confirmation('plugin.orphan_tables.cleanup', 'plugin-orphan-tables', (string)($post['confirm_token'] ?? ''));
+        try {
+            $result = cleanup_plugin_orphan_tables();
+            audit('plugin.orphan_tables.cleaned', 'plugin', null, $result);
+            $message = $result['tables'] ? '已清理旧插件遗留表：'.implode('、', $result['tables']) : '没有可清理的旧插件遗留表。';
+            if ($result['registrations']) $message .= '；同时清理 '.$result['registrations'].' 条失效插件登记。';
+            redirect('/admin/plugins?plugin_cleanup='.rawurlencode($message));
+        } catch (\LiteBBS\Framework\ResponseHalt $halt) {
+            throw $halt;
+        } catch (Throwable $error) { extension_invalidate('plugins'); fail(409, '插件遗留表清理失败：'.$error->getMessage()); }
+    }
     if (!preg_match('/^[a-z][a-z0-9_-]{1,31}$/', $name)) fail(400, '扩展 ID 无效');
     if ($section === 'themes') {
         $useDefault = $action === 'use-default' && $name === 'default';
@@ -1060,6 +1088,14 @@ if ($section === 'themes') {
     }
 } else {
     $body .= '<div class="admin-list-toolbar catalog-toolbar"><p class="admin-intro">插件会执行 PHP 代码，请在启用前人工审查。未应用的插件迁移须由运维人员通过 CLI 执行。状态变更前会检查依赖、冲突和核心能力，卸载时可选择保留数据。</p></div>';
+    if (isset($query['plugin_cleanup']) && is_string($query['plugin_cleanup'])) {
+        $body .= '<section class="catalog-notice"><p>'.e($query['plugin_cleanup']).'</p></section>';
+    }
+    $orphanPluginTables = plugin_orphan_tables();
+    if ($orphanPluginTables) {
+        $body .= '<section class="catalog-notice"><h2>旧插件遗留表</h2><p>检测到未被任何现有插件声明的旧插件数据表：'.e(implode('、', $orphanPluginTables)).'。</p>'
+            .'<form method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="cleanup_orphan_tables"><button type="submit" class="catalog-row-action is-danger">清理旧插件遗留表</button></form></section>';
+    }
     $pluginRow = static function (string $title, string $name, string $actions, string $description, string $meta, string $state, string $stateClass): string {
         return '<tr role="row"><th scope="row" role="rowheader"><strong class="catalog-plugin-title">'.e($title).'</strong>'
             .($title !== $name ? '<span class="catalog-meta">'.e($name).'</span>' : '')
@@ -1158,31 +1194,6 @@ return;
 
 
 // ===== admin-users-settings.php =====
-function admin_tombstone_lookup(): int
-{
-    return (int)h('SELECT id FROM users WHERE email=? LIMIT 1', ['deleted-user@litebbs.invalid'])->fetchColumn();
-}
-
-function admin_tombstone_id(): int
-{
-    $id = admin_tombstone_lookup();
-    if ($id > 0) return $id;
-    for ($attempt = 0; $attempt < 3; ++$attempt) {
-        try {
-            h('INSERT INTO users(username,email,password_hash,role,status,bio,created_at) VALUES(?,?,?,"member","active","账号已注销。",UTC_TIMESTAMP(6))', [
-                $attempt === 0 ? '已注销用户' : '已注销用户_'.bin2hex(random_bytes(3)),
-                'deleted-user@litebbs.invalid',
-                password_hash(bin2hex(random_bytes(32)), defined('PASSWORD_ARGON2ID') ? PASSWORD_ARGON2ID : PASSWORD_BCRYPT),
-            ]);
-            return (int)db()->lastInsertId();
-        } catch (PDOException $error) {
-            $id = admin_tombstone_lookup();
-            if ($id > 0) return $id;
-        }
-    }
-    throw new RuntimeException('无法创建已注销用户占位账户');
-}
-
 function admin_invalidate_content_caches(array $topicIds, array $categoryIds, array $keys): void
 {
     // Topic pages expire within two minutes; bump the newest keys and let the
@@ -1214,7 +1225,6 @@ function admin_update_user(int $id, array $post, int $actorId): void
     (new AdminUserRoleService())->run(static function (array $activeAdmins) use ($id, $actorId, $username, $email, $role, $status, $developer, $points, $password, &$usernameChanged): void {
         $target = h('SELECT id,username,role,status,points FROM users WHERE id=? FOR UPDATE', [$id])->fetch();
         if (!$target) fail(404, '用户不存在');
-        if ((int)$target['id'] === admin_tombstone_lookup()) fail(400, '已注销占位账户不可编辑');
         $activeAdminCount = count($activeAdmins)
             - (int)($target['role'] === 'admin' && $target['status'] === 'active')
             + (int)($role === 'admin' && $status === 'active');
@@ -1248,66 +1258,157 @@ function admin_update_user(int $id, array $post, int $actorId): void
     admin_invalidate_content_caches($topicIds, $categoryIds, ['home-feed', 'topics', 'admin-dashboard']);
 }
 
-function admin_delete_user(int $id, int $actorId): void
+final class AdminUserDeletion
 {
-    $tombstone = 0;
-    $username = '';
-    $avatarPath = '';
-    $topicIds = [];
-    $categoryIds = [];
-    $attachmentFiles = [];
-    (new AdminUserRoleService())->run(static function (array $activeAdmins) use ($id, $actorId, &$tombstone, &$username, &$avatarPath, &$topicIds, &$categoryIds, &$attachmentFiles): void {
-        if ($id === $actorId) fail(400, '不能删除当前登录账户');
-        $target = h('SELECT id,username,role,status,avatar_path FROM users WHERE id=? FOR UPDATE', [$id])->fetch();
-        if (!$target) fail(404, '用户不存在');
-        if ((int)$target['id'] === admin_tombstone_lookup()) fail(400, '已注销占位账户不能删除');
-        if ($target['role'] === 'admin' && $target['status'] === 'active' && count($activeAdmins) < 2) fail(409, '至少必须保留一名启用中的管理员');
-        $username = (string)$target['username'];
-        $avatarPath = (string)($target['avatar_path'] ?? '');
-        $postTopicIds = array_map('intval', h('SELECT DISTINCT topic_id FROM posts WHERE user_id=?', [$id])->fetchAll(PDO::FETCH_COLUMN));
-        $topicIds = array_values(array_unique(array_merge(
-            array_map('intval', h('SELECT id FROM topics WHERE user_id=?', [$id])->fetchAll(PDO::FETCH_COLUMN)),
-            $postTopicIds
-        )));
-        $categoryIds = array_map('intval', h('SELECT id FROM categories')->fetchAll(PDO::FETCH_COLUMN));
-        $attachmentFiles = array_map('strval', h('SELECT storage_name FROM post_attachments WHERE user_id=? AND status<>"attached"', [$id])->fetchAll(PDO::FETCH_COLUMN));
-        $tombstone = admin_tombstone_id();
-        h('UPDATE topics SET user_id=? WHERE user_id=?', [$tombstone, $id]);
-        h('UPDATE posts SET user_id=? WHERE user_id=?', [$tombstone, $id]);
-        h('UPDATE post_revisions SET editor_id=? WHERE editor_id=?', [$tombstone, $id]);
-        h('UPDATE notifications SET actor_id=? WHERE actor_id=?', [$tombstone, $id]);
-        h('DELETE FROM notifications WHERE user_id=?', [$id]);
-        h('DELETE FROM notification_outbox WHERE actor_id=? AND processed_at IS NULL', [$id]);
-        h('UPDATE notification_outbox SET actor_id=? WHERE actor_id=?', [$tombstone, $id]);
-        h('UPDATE market_submissions SET user_id=? WHERE user_id=?', [$tombstone, $id]);
-        h('UPDATE market_submissions SET reviewer_id=NULL WHERE reviewer_id=?', [$id]);
-        h('UPDATE reports SET reporter_id=? WHERE reporter_id=?', [$tombstone, $id]);
+    private array $files = [];
+    private array $removed = [];
+    private array $categories = [];
+    private array $balances = [];
+    private array $tables = [];
+
+    public function __construct(private int $id, private int $actorId) {}
+
+    public function run(): void
+    {
+        if ($this->id === $this->actorId) fail(400, '不能删除当前登录账户');
+        (new AdminUserRoleService())->run(function (array $activeAdmins): void {
+            $user = h('SELECT username,role,status,avatar_path FROM users WHERE id=? FOR UPDATE', [$this->id])->fetch();
+            if (!$user) fail(404, '用户不存在');
+            if ($user['role'] === 'admin' && $user['status'] === 'active' && count($activeAdmins) < 2) fail(409, '至少必须保留一名启用中的管理员');
+            $this->tables = array_flip(h('SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name IN ("cmx_topic_tags","permalink_aliases","plg_zip_remote_attachments_files","plg_zip_remote_attachments_grants")')->fetchAll(PDO::FETCH_COLUMN));
+            $this->files['uploads/avatars'][] = (string)$user['avatar_path'];
+            $this->deleteContent();
+            $this->deleteAccount();
+            audit('user.deleted', 'user', $this->id);
+            extension_enqueue_async_event('user.deleted', ['user_id'=>$this->id,'actor_id'=>$this->actorId,'username'=>(string)$user['username']]);
+        });
+
+        // Invalidate the shared page generation even for accounts with thousands of threads.
+        admin_invalidate_content_caches([], array_keys($this->categories), ['home-feed','topics','site-stats','admin-dashboard','users','profile-user:'.$this->id,'page-shell','categories','sitemap','market','unread-user:'.$this->id]);
+        foreach (array_chunk($this->removed, 200) as $ids) search_remove_topics($ids);
+        foreach ($this->files as $directory => $names) {
+            foreach (array_unique($names) as $name) {
+                $name = basename((string)$name);
+                if ($name === '' || $name === '.' || $name === '..') continue;
+                $path = LITEBBS_ROOT.'/'.$directory.'/'.$name;
+                if (is_file($path) && !@unlink($path)) error_log('User deletion: file cleanup failed in '.$directory);
+            }
+        }
+    }
+
+    private function deleteContent(): void
+    {
+        $owned = h('SELECT id,category_id FROM topics WHERE user_id=? ORDER BY id FOR UPDATE', [$this->id])->fetchAll(PDO::FETCH_KEY_PAIR);
+        $this->removed = array_keys($owned);
+        $replied = h('SELECT DISTINCT topic_id FROM posts WHERE user_id=? FOR UPDATE', [$this->id])->fetchAll(PDO::FETCH_COLUMN);
+        $survivors = array_values(array_diff($replied, $this->removed));
+        foreach (array_chunk($survivors, 400) as $ids) {
+            $marks = implode(',', array_fill(0, count($ids), '?'));
+            $topics = h('SELECT id,category_id FROM topics WHERE id IN ('.$marks.') ORDER BY id FOR UPDATE', $ids)->fetchAll(PDO::FETCH_KEY_PAIR);
+            $this->deletePosts($topics, false);
+            $pointer = topic_last_post_pointer_available() ? ',last_post_id=(SELECT MAX(p.id) FROM posts p WHERE p.topic_id=topics.id AND p.status="normal")' : '';
+            h('UPDATE topics SET reply_count=GREATEST(1,(SELECT COUNT(*) FROM posts p WHERE p.topic_id=topics.id AND p.status="normal"))-1,
+                last_post_at=COALESCE((SELECT p.created_at FROM posts p WHERE p.topic_id=topics.id AND p.status="normal" ORDER BY p.id DESC LIMIT 1),created_at)'.$pointer.' WHERE id IN ('.$marks.')', $ids);
+        }
+        foreach (array_chunk($owned, 400, true) as $topics) {
+            $this->deletePosts($topics, true);
+            $ids = array_keys($topics);
+            $marks = implode(',', array_fill(0, count($ids), '?'));
+            $this->reversePoints('topic', $ids, $marks);
+            h('DELETE FROM notifications WHERE topic_id IN ('.$marks.')', $ids);
+            h('DELETE FROM reports WHERE target_type="topic" AND target_id IN ('.$marks.')', $ids);
+            if (isset($this->tables['cmx_topic_tags'])) h('DELETE FROM cmx_topic_tags WHERE topic_id IN ('.$marks.')', $ids);
+            if (isset($this->tables['permalink_aliases'])) h('DELETE FROM permalink_aliases WHERE kind="topic" AND target_id IN ('.$marks.')', $ids);
+            h('DELETE FROM topics WHERE id IN ('.$marks.')', $ids);
+        }
+        ksort($this->balances, SORT_NUMERIC);
+        foreach ($this->balances as $uid => $delta) h('UPDATE users SET points=points-? WHERE id=?', [$delta, $uid]);
+    }
+
+    private function deletePosts(array $topics, bool $whole): void
+    {
+        if (!$topics) return;
+        $ids = array_keys($topics);
+        $marks = implode(',', array_fill(0, count($ids), '?'));
+        $sql = 'SELECT topic_id,id FROM posts WHERE topic_id IN ('.$marks.')'.($whole ? '' : ' AND user_id=?').' ORDER BY topic_id,id FOR UPDATE';
+        $posts = h($sql, $whole ? $ids : [...$ids, $this->id])->fetchAll(PDO::FETCH_GROUP | PDO::FETCH_COLUMN);
+        $events = [];
+        $event = $whole ? 'topic.deleted' : 'post.deleted';
+        $queue = extension_has_listeners('event', $event);
+        foreach ($topics as $topic => $category) {
+            $this->categories[$category] = true;
+            $base = ['topic_id'=>(int)$topic, 'actor_id'=>$this->actorId];
+            if ($whole) {
+                $payload = $base + ['category_id'=>(int)$category, 'post_ids'=>array_map('intval', $posts[$topic] ?? [])];
+                extension_event_sync('topic.deleting', $payload);
+                extension_event_sync('topic.deleting.v2', $payload);
+                if ($queue) $events[] = $payload;
+            } else {
+                foreach ($posts[$topic] ?? [] as $post) {
+                    $payload = $base + ['post_id'=>(int)$post, 'reason'=>'user.delete'];
+                    extension_event_sync('post.deleting.v2', $payload + ['category_id'=>(int)$category]);
+                    if ($queue) $events[] = $payload;
+                }
+            }
+        }
+        extension_enqueue_async_events($event, $events);
+        foreach (array_chunk(array_merge(...array_values($posts)), 400) as $batch) {
+            $marks = implode(',', array_fill(0, count($batch), '?'));
+            $this->reversePoints('post', $batch, $marks);
+            $this->deleteAttachments('post_id IN ('.$marks.')', $batch);
+            h('DELETE FROM post_revisions WHERE post_id IN ('.$marks.')', $batch);
+            h('DELETE FROM notifications WHERE post_id IN ('.$marks.')', $batch);
+            h('DELETE FROM reports WHERE target_type="post" AND target_id IN ('.$marks.')', $batch);
+            h('DELETE FROM posts WHERE id IN ('.$marks.')', $batch);
+        }
+    }
+
+    private function reversePoints(string $type, array $ids, string $marks): void
+    {
+        $where = 'ref_type=? AND ref_id IN ('.$marks.')';
+        $args = [$type, ...$ids];
+        foreach (h('SELECT user_id,delta FROM point_ledger WHERE '.$where.' FOR UPDATE', $args) as $row) {
+            $uid = (int)$row['user_id'];
+            if ($uid !== $this->id) $this->balances[$uid] = ($this->balances[$uid] ?? 0) + (int)$row['delta'];
+        }
+        h('DELETE FROM point_ledger WHERE '.$where, $args);
+    }
+
+    private function deleteAttachments(string $where, array $args): void
+    {
+        $tables = ['post_attachments'=>'uploads/post-attachments'];
+        if (isset($this->tables['plg_zip_remote_attachments_files'])) $tables['plg_zip_remote_attachments_files'] = 'uploads/plugin-zip';
+        foreach ($tables as $table=>$directory) {
+            foreach (h('SELECT storage_name FROM '.$table.' WHERE '.$where.' FOR UPDATE', $args)->fetchAll(PDO::FETCH_COLUMN) as $name) {
+                if ($name) $this->files[$directory][] = $name;
+            }
+            h('DELETE FROM '.$table.' WHERE '.$where, $args);
+        }
+    }
+
+    private function deleteAccount(): void
+    {
+        $id = $this->id;
+        $this->deleteAttachments('user_id=?', [$id]);
+        if (isset($this->tables['plg_zip_remote_attachments_grants'])) h('DELETE FROM plg_zip_remote_attachments_grants WHERE user_id=?', [$id]);
+        if (isset($this->tables['permalink_aliases'])) h('DELETE FROM permalink_aliases WHERE kind IN ("user","profile") AND target_id=?', [$id]);
+        $this->files['market-packages'] = h('SELECT package_file FROM market_submissions WHERE user_id=? FOR UPDATE', [$id])->fetchAll(PDO::FETCH_COLUMN);
+        h('DELETE FROM market_submissions WHERE user_id=?', [$id]);
+        h('DELETE FROM post_revisions WHERE editor_id=?', [$id]);
+        h('DELETE FROM notifications WHERE user_id=? OR actor_id=?', [$id,$id]);
+        h('DELETE FROM notification_outbox WHERE actor_id=?', [$id]);
+        h('DELETE FROM reports WHERE reporter_id=? OR (target_type="user" AND target_id=?)', [$id,$id]);
         h('UPDATE reports SET reviewer_id=NULL WHERE reviewer_id=?', [$id]);
-        h('UPDATE audit_logs SET actor_id=NULL WHERE actor_id=?', [$id]);
-        h('UPDATE post_attachments SET user_id=? WHERE user_id=? AND status="attached"', [$tombstone, $id]);
-        h('UPDATE post_attachments SET user_id=?,post_id=NULL,status="deleted",deleted_at=UTC_TIMESTAMP(6) WHERE user_id=?', [$tombstone, $id]);
         h('DELETE FROM point_ledger WHERE user_id=?', [$id]);
-        h('DELETE FROM private_messages WHERE sender_id=? OR recipient_id=?', [$id, $id]);
-        h('DELETE FROM bookmarks WHERE user_id=?', [$id]);
-        h('DELETE FROM topic_subscriptions WHERE user_id=?', [$id]);
-        h('DELETE FROM reactions WHERE user_id=?', [$id]);
-        h('DELETE FROM user_blocks WHERE user_id=? OR blocked_user_id=?', [$id, $id]);
-        h('DELETE FROM topic_participants WHERE user_id=?', [$id]);
-        h('DELETE FROM plugin_user_field_values WHERE user_id=?', [$id]);
+        h('DELETE FROM private_messages WHERE sender_id=? OR recipient_id=?', [$id,$id]);
         h('DELETE FROM sessions WHERE user_id=?', [$id]);
         h('DELETE FROM users WHERE id=?', [$id]);
-        audit('user.deleted', 'user', $id, ['username'=>$username]);
-        extension_enqueue_async_event('user.deleted', ['user_id'=>$id,'actor_id'=>$actorId,'username'=>$username]);
-    });
-    admin_invalidate_content_caches($topicIds, $categoryIds, ['home-feed', 'topics', 'site-stats', 'admin-dashboard', 'users', 'profile-user:'.$id, 'profile-user:'.$tombstone]);
-    if ($avatarPath !== '') {
-        $avatarName = basename($avatarPath);
-        if ($avatarName !== '' && $avatarName !== '.' && $avatarName !== '..') @unlink(LITEBBS_ROOT.'/uploads/avatars/'.$avatarName);
     }
-    foreach ($attachmentFiles as $storage) {
-        $storageName = basename($storage);
-        if ($storageName !== '' && $storageName !== '.' && $storageName !== '..') @unlink(LITEBBS_ROOT.'/uploads/post-attachments/'.$storageName);
-    }
+}
+
+function admin_delete_user(int $id, int $actorId): void
+{
+    (new AdminUserDeletion($id, $actorId))->run();
 }
 
 function handle_admin_users_settings(\LiteBBS\Framework\Request $request): void
@@ -1417,12 +1518,13 @@ if ($method === 'POST') {
         if ($action === 'delete') {
             if (!$id) fail(400, '用户操作无效');
             if ($id === (int)$actor['id']) fail(400, '不能删除当前登录账户');
-            if ($id === admin_tombstone_lookup()) fail(400, '已注销占位账户不能删除');
             if (empty($post['confirm_token'])) {
                 $target = h('SELECT username FROM users WHERE id=?', [$id])->fetch();
                 if (!$target) fail(404, '用户不存在');
-                $counts = h('SELECT (SELECT COUNT(*) FROM topics WHERE user_id=?) topics,(SELECT COUNT(*) FROM posts WHERE user_id=?) posts,(SELECT COUNT(*) FROM private_messages WHERE sender_id=? OR recipient_id=?) messages', [$id, $id, $id, $id])->fetch() ?: [];
-                $message = '将永久删除用户“'.$target['username'].'”（'.(int)($counts['topics'] ?? 0).' 个主题、'.(int)($counts['posts'] ?? 0).' 条回复、'.(int)($counts['messages'] ?? 0).' 条私信）。会话、私信、收藏、通知与积分记录会被清除；已发布的主题和回复将保留，并归属为“已注销用户”。';
+                $counts = h('SELECT (SELECT COUNT(*) FROM topics WHERE user_id=?) topics,
+                    (SELECT COUNT(*) FROM posts p JOIN topics t ON t.id=p.topic_id WHERE p.user_id=? AND t.user_id<>?) replies,
+                    (SELECT COUNT(*) FROM private_messages WHERE sender_id=? OR recipient_id=?) messages', [$id,$id,$id,$id,$id])->fetch();
+                $message = '将永久删除用户“'.$target['username'].'”及其 '.$counts['topics'].' 个主题（含其他人的全部跟帖）、在其他主题下的 '.$counts['replies'].' 条回复和 '.$counts['messages'].' 条私信。头像、附件、市场投稿、收藏、通知与积分记录也会清除。此操作无法撤销。';
                 confirmation_page('确认删除用户', $message, 'user.delete', ['id'=>$id, 'action'=>'delete'], (string)$id);
             }
             require_confirmation('user.delete', (string)$id, (string)($post['confirm_token'] ?? ''));
@@ -1498,7 +1600,6 @@ if ($path === '/admin/users/edit') {
     $target = h('SELECT id,username,email,role,status,is_developer,points,created_at FROM users WHERE id=?', [$id])->fetch();
     if (!$target) fail(404, '用户不存在');
     if ($id === (int)$actor['id']) fail(400, '当前登录账户请通过个人中心修改');
-    if ($id === admin_tombstone_lookup()) fail(400, '已注销占位账户不可编辑');
     $stats = h('SELECT (SELECT COUNT(*) FROM topics WHERE user_id=?) topics,(SELECT COUNT(*) FROM posts WHERE user_id=?) posts,(SELECT COUNT(*) FROM private_messages WHERE sender_id=? OR recipient_id=?) messages', [$id, $id, $id, $id])->fetch() ?: [];
     $roles = ['member' => '成员', 'moderator' => '版主', 'admin' => '管理员'];
     $roleOptions = '';
@@ -1522,15 +1623,12 @@ if ($path === '/admin/users/edit') {
 }
 
 if ($path === '/admin/users') {
-    $tombstoneId = admin_tombstone_lookup();
-    $users = $tombstoneId > 0
-        ? h('SELECT id,username,email,role,status,is_developer,points FROM users WHERE id<>? ORDER BY id DESC LIMIT 100', [$tombstoneId])->fetchAll()
-        : h('SELECT id,username,email,role,status,is_developer,points FROM users ORDER BY id DESC LIMIT 100')->fetchAll();
+    $users = h('SELECT id,username,email,role,status,is_developer,points FROM users ORDER BY id DESC LIMIT 100')->fetchAll();
     $roles = ['member' => '成员', 'moderator' => '版主', 'admin' => '管理员'];
     $flash = '';
-    if (($request->query['deleted'] ?? '') !== '' && is_string($request->query['deleted'])) $flash = '<p class="admin-flash" data-state="success" role="status">用户已删除，历史发言已归属为“已注销用户”。</p>';
+    if (($request->query['deleted'] ?? '') !== '' && is_string($request->query['deleted'])) $flash = '<p class="admin-flash" data-state="success" role="status">用户及其内容、附件和个人数据已永久删除。</p>';
     elseif (($request->query['updated'] ?? '') !== '' && is_string($request->query['updated'])) $flash = '<p class="admin-flash" data-state="success" role="status">用户资料已更新。</p>';
-    $body = $flash.'<div class="admin-list-toolbar"><p>通过“编辑”调整资料、角色与状态；删除会清除个人数据，历史发言保留为“已注销用户”。</p><span>显示 '.count($users).' 位用户</span></div>'
+    $body = $flash.'<div class="admin-list-toolbar"><p>通过“编辑”调整资料、角色与状态；删除会永久清除用户、其主题/回复、附件及关联数据。</p><span>显示 '.count($users).' 位用户</span></div>'
         .'<div class="admin-table-scroll"><table class="admin-records admin-user-list" role="table" aria-label="用户列表"><thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">用户名</th><th scope="col" role="columnheader">电子邮箱</th><th scope="col" role="columnheader">积分</th><th scope="col" role="columnheader">账户权限</th><th scope="col" role="columnheader">操作</th></tr></thead><tbody role="rowgroup">';
     if (!$users) $body .= '<tr role="row"><td role="cell" colspan="5" class="admin-record-empty">目前还没有注册用户。</td></tr>';
     foreach ($users as $row) {

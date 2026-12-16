@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "id": "firewall",
+  "title": "防火墙",
+  "description": "LiteBBS 插件内置请求防火墙：SQLi/XSS/RCE/LFI 等规则、IP 名单、CC 限流与防御事件，全部在 PHP 内运行。",
+  "version": "1.8.0",
+  "requires": { "core": ">=1.2.6 <2.0" },
+  "capabilities": { "admin.plugin-pages": ">=1.0" },
+  "entry": "src/Plugin.php",
+  "class": "LiteWaf\\Plugin",
+  "autoload": { "LiteWaf\\": "src/" },
+  "permissions": ["security", "database", "views", "assets", "routes"],
+  "hooks": { "middleware": ["request.before"] },
+  "assets": [
+    {"path": "assets/admin.css", "pages": ["admin"]},
+    {"path": "assets/admin.js", "pages": ["admin"]}
+  ],
+  "database_tables": ["plg_firewall_events"],
+  "admin_path": "screen",
+  "public_route_prefix": "firewall-check"
+}

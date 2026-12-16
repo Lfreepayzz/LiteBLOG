@@ -64,9 +64,8 @@ final class LiteBBSPublishingController
                 extension_enqueue_async_event('topic.created.async', ['topic_id'=>$topicId, 'post_id'=>$postId, 'actor_id'=>(int)$user['id']]);
                 return [$topicId, $postId];
             });
-            invalidate('topic:'.$topicId);
+            invalidate_many(['topic:'.$topicId, 'site-stats']);
             invalidate_topic_listing_cache($category, true);
-            invalidate('site-stats');
             search_index_topics([$topicId]);
             redirect('/t/'.$topicId);
         }

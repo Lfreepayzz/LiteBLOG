@@ -62,14 +62,14 @@ Require-Text 'app/plugin.php' 'plugin_apply_migrations' 'Plugin migration runtim
 Require-Text 'app/plugin.php' 'Declarative migration guard' 'Plugin migrations must be declarative.'
 Require-Text 'app/plugin.php' 'extension_request_before' 'Plugin request middleware runtime is missing.'
 Require-Text 'app/plugin.php' 'extension_require_asset' 'Plugin conditional asset runtime is missing.'
-Require-Text 'app/plugin.php' 'ContentDraft' 'Plugin command draft runtime is missing.'
-Require-Text 'app/plugin.php' 'PostAction' 'Plugin post action runtime is missing.'
-Require-Text 'app/plugin.php' 'ProfileTab' 'Plugin profile tab runtime is missing.'
-Require-Text 'app/plugin.php' 'NotificationTab' 'Plugin notification tab runtime is missing.'
+Require-Text 'scripts/runtime-extension.php' 'ContentDraft' 'Plugin command draft runtime is missing.'
+Require-Text 'scripts/runtime-extension.php' 'PostAction' 'Plugin post action runtime is missing.'
+Require-Text 'scripts/runtime-extension.php' 'ProfileTab' 'Plugin profile tab runtime is missing.'
+Require-Text 'scripts/runtime-extension.php' 'NotificationTab' 'Plugin notification tab runtime is missing.'
 Require-Text 'app/plugin.php' 'NavigationLink' 'Plugin navigation link runtime is missing.'
 Require-Text 'app/plugin.php' 'extension_manifest_extension_flags' 'Plugin extension declaration validation is missing.'
 Require-Text 'app/plugin.php' 'extension_emit_signal' 'Plugin signal runtime is missing.'
-Require-Text 'app/plugin.php' 'PluginSignalRegistrar' 'Plugin signal registrar is missing.'
+Require-Text 'scripts/runtime-extension.php' 'PluginSignalRegistrar' 'Plugin signal registrar is missing.'
 Require-Text 'app/plugin.php' 'final class PluginServiceRegistrar' 'Plugin service registrar is missing.'
 Require-Text 'app/plugin.php' 'function extension_resolve_service' 'Lazy plugin service resolver is missing.'
 Require-Text 'app/plugin.php' 'final class PluginApiCapabilities' 'Plugin API capability declaration is missing.'
@@ -77,8 +77,8 @@ Require-Text 'app/plugin.php' 'function extension_create_notification' 'Plugin n
 Require-Text 'app/plugin.php' "'topic-view-counter'" 'Topic view counter service contract is missing.'
 Require-Text 'scripts/runtime-plugins.php' 'Pending migrations require administrator approval.' 'Plugin migrations must be approved by an administrator, not a CLI script.'
 Require-Text 'app/plugin.php' 'extension_apply_profile_command' 'Plugin profile command runtime is missing.'
-Require-Text 'app/plugin.php' 'PostUpdateDraft' 'Plugin post update command draft is missing.'
-Require-Text 'app/plugin.php' 'DeleteRequest' 'Plugin delete request contract is missing.'
+Require-Text 'scripts/runtime-extension.php' 'PostUpdateDraft' 'Plugin post update command draft is missing.'
+Require-Text 'scripts/runtime-extension.php' 'DeleteRequest' 'Plugin delete request contract is missing.'
 Require-Text 'app/plugin.php' 'PolicyContext' 'Plugin policy context is missing.'
 Require-Text 'app/plugin.php' 'PolicyDecision' 'Plugin policy decision contract is missing.'
 Require-Text 'app/plugin.php' 'extension_authorize' 'Plugin policy runtime is missing.'
@@ -87,18 +87,18 @@ Require-Text 'app/plugin.php' 'extension_profile_tabs' 'Plugin profile tab rende
 Require-Text 'app/plugin.php' 'extension_notification_tabs' 'Plugin notification tab renderer is missing.'
 Require-Text 'app/plugin.php' 'extension_has_active_slots' 'Plugin slot page-cache safety check is missing.'
 Require-Text 'app/plugin.php' "'category.view'" 'Category read policy is missing.'
-Require-Text 'app/plugin.php' "'attachment.download'" 'Attachment download policy is missing.'
-Require-Text 'app/plugin.php' "'topic.deleting.v2'" 'Strict topic deletion lifecycle event is missing.'
-Require-Text 'app/plugin.php' "'post.deleting.v2'" 'Strict post deletion lifecycle event is missing.'
+Require-Text 'scripts/runtime-extension.php' "'attachment.download'" 'Attachment download policy is missing.'
+Require-Text 'scripts/runtime-extension.php' "'topic.deleting.v2'" 'Strict topic deletion lifecycle event is missing.'
+Require-Text 'scripts/runtime-extension.php' "'post.deleting.v2'" 'Strict post deletion lifecycle event is missing.'
 Require-Text 'app/plugin.php' 'extension_permits' 'Non-throwing extension policy evaluation is missing.'
-Require-Text 'app/plugin.php' 'AvatarProvider' 'Avatar provider extension API is missing.'
+Require-Text 'scripts/runtime-extension.php' 'AvatarProvider' 'Avatar provider extension API is missing.'
 Require-Text 'app/plugin.php' 'extension_avatar_url' 'Avatar provider resolver is missing.'
-Require-Text 'app/plugin.php' 'SeoContribution' 'Structured SEO extension API is missing.'
+Require-Text 'scripts/runtime-extension.php' 'SeoContribution' 'Structured SEO extension API is missing.'
 Require-Text 'app/plugin.php' 'AuthenticationDecision' 'Authentication challenge extension API is missing.'
 Require-Text 'app/plugin.php' 'extension_authentication_pending' 'Authentication challenge state API is missing.'
 Require-Text 'app/plugin.php' 'extension_authentication_complete' 'Authentication challenge completion API is missing.'
-Require-Text 'app/plugin.php' 'PluginSeoRegistrar' 'Structured SEO provider registrar is missing.'
-Require-Text 'app/plugin.php' 'PluginAuthenticationRegistrar' 'Authentication provider registrar is missing.'
+Require-Text 'scripts/runtime-extension.php' 'PluginSeoRegistrar' 'Structured SEO provider registrar is missing.'
+Require-Text 'scripts/runtime-extension.php' 'PluginAuthenticationRegistrar' 'Authentication provider registrar is missing.'
 Require-Text 'app/template.php' 'core_page_assets' 'Core conditional asset runtime is missing.'
 Require-Text 'app/template.php' 'final class ThemeApiCapabilities' 'Theme API capability declaration is missing.'
 
@@ -110,14 +110,14 @@ Require-Text 'plugins/zip-remote-attachments/src/Plugin.php' 'zip_attachment_val
 Require-Text 'plugins/zip-remote-attachments/src/Plugin.php' 'zip_attachment_remote_url_valid' 'Attachment plugin remote URL validation is missing.'
 Require-Text 'plugins/zip-remote-attachments/src/Plugin.php' "'csrf'=>true" 'Attachment state-changing routes must require CSRF protection.'
 Require-Text 'app/plugin.php' 'extension_search' 'Plugin search aggregation is missing.'
-Require-Text 'app/plugin.php' 'login.form.fields.after' 'Login form extension slot is missing.'
-Require-Text 'app/plugin.php' 'register.form.fields.after' 'Registration form extension slot is missing.'
-Require-Text 'app/plugin.php' 'member.profile.form.after' 'Member profile extension slot is missing.'
-Require-Text 'app/plugin.php' 'CoreReadRepository' 'Plugin core read repository is missing.'
-Require-Text 'app/plugin.php' 'PluginUrlGenerator' 'Plugin URL generator is missing.'
+Require-Text 'scripts/runtime-extension.php' 'login.form.fields.after' 'Login form extension slot is missing.'
+Require-Text 'scripts/runtime-extension.php' 'register.form.fields.after' 'Registration form extension slot is missing.'
+Require-Text 'scripts/runtime-extension.php' 'member.profile.form.after' 'Member profile extension slot is missing.'
+Require-Text 'scripts/runtime-extension.php' 'CoreReadRepository' 'Plugin core read repository is missing.'
+Require-Text 'scripts/runtime-extension.php' 'PluginUrlGenerator' 'Plugin URL generator is missing.'
 Require-Text 'scripts/runtime-account.php' "extension_authorize('profile.view'" 'Public profile policy integration is missing.'
 Require-Text 'scripts/runtime-publishing.php' 'extension_apply_update_command' 'Post update command integration is missing.'
-Require-Text 'app/core.php' 'extension_apply_delete_command' 'Delete command integration is missing.'
+Require-Text 'scripts/runtime-community.php' 'extension_apply_delete_command' 'Delete command integration is missing.'
 Require-Text 'scripts/runtime-discussion.php' "extension_slot('topic.thread.before'" 'Topic thread-before extension slot is not rendered.'
 Require-Text 'scripts/runtime-jobs.php' 'final class LiteBBSQueueWorker' 'Queue implementation is missing.'
 Require-Text 'scripts/runtime-sqlite.php' 'final class DatabaseConnection' 'SQLite implementation is missing.'
@@ -142,10 +142,10 @@ foreach ($sourceFile in Get-ChildItem -LiteralPath $sourceRoots -Recurse -File -
     # Integration checks may compare bounded cursors to an independent SQL reference.
     if ($sourceFile.DirectoryName -eq $PSScriptRoot -and $sourceFile.Name -like 'check-*.php') { continue }
     $source = [System.IO.File]::ReadAllText($sourceFile.FullName)
-    if ($sourceFile.FullName -eq (Join-Path $app 'core.php')) {
+    if ($sourceFile.FullName -eq (Join-Path $PSScriptRoot 'runtime-pagination.php')) {
         # The compatibility cursor walks from either side of the listing; both
         # bounded lookups are hard-capped at two rows.
-        $source = [regex]::Replace($source, '(?s)final class NumericPageCursor\b.*?(?=\r?\nnamespace )', [System.Text.RegularExpressions.MatchEvaluator] {
+        $source = [regex]::Replace($source, '(?s)final class NumericPageCursor\b.*?(?=\r?\n\})', [System.Text.RegularExpressions.MatchEvaluator] {
             param($match)
             $match.Value.Replace('LIMIT 2 OFFSET ''.$offset', 'LIMIT 2').Replace('LIMIT 2 OFFSET ''.$tailStart', 'LIMIT 2')
         })

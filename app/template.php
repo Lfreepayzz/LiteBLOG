@@ -355,80 +355,47 @@ function theme_validate_package(string $directory, string $name): array
     if (!preg_match('/^[a-z][a-z0-9_-]{1,31}$/D', $name) || !is_dir($directory) || is_link($directory) || is_link(dirname($directory))) {
         throw new RuntimeException('Theme directory is invalid.');
     }
-    // Fast path: theme.json is the only signal that a package definition
-    // changed. When its stat is unchanged, reuse the validated manifest,
-    // settings and asset list instead of re-reading and re-validating them on
-    // every request. The key embeds the manifest stat, so the longer TTL is
-    // still exact: any theme.json edit produces a new key.
+    // A single warm lookup covers manifest validation, settings and PHP metadata.
     $manifestFile = extension_secure_runtime_file($directory, 'theme.json');
-    $manifestStat = $manifestFile === null ? false : @stat($manifestFile);
-    $preludeKey = is_array($manifestStat)
-        ? 'theme-prelude:v1:'.hash('sha256', $directory."\0".$name."\0".(int)$manifestStat['mtime']."\0".(int)$manifestStat['ctime']."\0".(int)$manifestStat['size'])
-        : null;
-    $manifest = null;
-    $settings = null;
-    $assets = null;
-    if ($preludeKey !== null) {
-        // One page validates the theme several times (layout, views, assets).
-        // Memoise the result for the request and go straight through read_cache,
-        // whose APCu tier already covers the cross-request fast path; a second
-        // raw APCu copy only doubled the probes and the cold-start misses.
-        static $memoizedPreludes = [];
-        $prelude = $memoizedPreludes[$preludeKey] ?? read_cache($preludeKey, extension_live_ttl());
-        if (is_array($prelude)
-            && is_array($prelude['manifest'] ?? null)
-            && is_array($prelude['settings'] ?? null)
-            && is_array($prelude['assets'] ?? null)) {
-            $memoizedPreludes[$preludeKey] = $prelude;
-            $manifest = $prelude['manifest'];
-            $settings = $prelude['settings'];
-            $assets = $prelude['assets'];
-        }
-    }
-    if ($manifest === null) {
-        $manifest = theme_read_manifest($directory);
-        if (!is_array($manifest) || ($manifest['name'] ?? null) !== $name
-            || !is_string($manifest['version'] ?? null) || !preg_match('/^\d+\.\d+\.\d+$/D', $manifest['version'])
-            || ($manifest['entry'] ?? 'layout.php') !== 'layout.php') {
-            throw new RuntimeException('Theme manifest must match the package name and declare a version and fixed entry.');
-        }
-        if (!is_string($manifest['requires'] ?? null) || !extension_supports_core($manifest['requires'])) {
-            throw new RuntimeException('Theme requires an incompatible core version.');
-        }
-        foreach (['title', 'author'] as $field) {
-            if (isset($manifest[$field]) && !is_string($manifest[$field])) throw new RuntimeException('Invalid theme metadata.');
-        }
-        extension_validate_theme_pagination($manifest);
-        $settings = theme_manifest_settings($manifest);
-        $assets = theme_manifest_assets($manifest);
-        foreach ($assets as $asset) {
-            if (extension_secure_runtime_file($directory, 'assets/'.$asset['path']) === null) throw new RuntimeException('Declared theme asset is unavailable: '.$asset['path']);
-        }
-        if ($preludeKey !== null) {
-            $prelude = ['manifest'=>$manifest, 'settings'=>$settings, 'assets'=>$assets];
-            write_cache($preludeKey, $prelude, extension_live_ttl());
-        }
-    }
+    $stat = $manifestFile === null ? false : @stat($manifestFile);
+    if (!$stat) throw new RuntimeException('Theme manifest is unavailable.');
+    $key = 'theme-validated:v2:'.hash('sha256', serialize([$directory, $name, $stat['mtime'], $stat['ctime'], $stat['size'], LITEBBS_VERSION]));
+    $ttl = extension_live_ttl(60);
+    $package = read_cache($key, $ttl);
+    if (($package['name'] ?? null) === $name && ($package['directory'] ?? null) === $directory
+        && is_array($package['manifest'] ?? null) && is_array($package['php'] ?? null)
+        && is_array($package['settings'] ?? null) && is_array($package['assets'] ?? null)
+        && is_string($package['signature'] ?? null)) return $package;
 
-    // A package version is immutable. Cache the expensive recursive scan and
-    // token parsing across requests; individual views are still hash-checked
-    // immediately before include, so stale metadata cannot execute changed PHP.
+    $manifest = theme_read_manifest($directory);
+    if (!is_array($manifest) || ($manifest['name'] ?? null) !== $name
+        || !is_string($manifest['version'] ?? null) || !preg_match('/^\d+\.\d+\.\d+$/D', $manifest['version'])
+        || ($manifest['entry'] ?? 'layout.php') !== 'layout.php') {
+        throw new RuntimeException('Theme manifest must match the package name and declare a version and fixed entry.');
+    }
+    if (!is_string($manifest['requires'] ?? null) || !extension_supports_core($manifest['requires'])) {
+        throw new RuntimeException('Theme requires an incompatible core version.');
+    }
+    foreach (['title', 'author'] as $field) {
+        if (isset($manifest[$field]) && !is_string($manifest[$field])) throw new RuntimeException('Invalid theme metadata.');
+    }
+    extension_validate_theme_pagination($manifest);
+    $settings = theme_manifest_settings($manifest);
+    $assets = theme_manifest_assets($manifest);
+    foreach ($assets as $asset) {
+        if (extension_secure_runtime_file($directory, 'assets/'.$asset['path']) === null) throw new RuntimeException('Declared theme asset is unavailable: '.$asset['path']);
+    }
     $manifestSignature = hash('sha256', serialize($manifest));
     $metadataKey = 'theme-package:v1:'.hash('sha256', $directory."\0".$name."\0".$manifestSignature);
-    $runtimePackage = null;
-    if (\LiteBBS\Framework\RuntimeCache::get('validated:'.$metadataKey, $runtimePackage)
-        && is_array($runtimePackage) && ($runtimePackage['name'] ?? null) === $name) {
-        return $runtimePackage;
-    }
-    // Short-lived shared cache of the fully validated package, so that without
-    // APCu the per-request stat sweep over every theme PHP file is skipped.
-    // Theme/plugin releases change theme.json, which changes the metadata key;
-    // disk-level view edits stay bounded by LITEBBS_EXT_DEV=1 (5s).
-    $validatedShort = read_cache('theme-validated:'.$metadataKey, extension_live_ttl(60));
-    if (isset($validatedShort[0]) && is_array($validatedShort[0]) && ($validatedShort[0]['name'] ?? null) === $name) {
-        \LiteBBS\Framework\RuntimeCache::put('validated:'.$metadataKey, $validatedShort[0], extension_live_ttl(60));
-        return $validatedShort[0];
-    }
+    [$php, $signature] = theme_php_metadata($directory, $manifest, $metadataKey);
+    $package = compact('name', 'directory', 'manifest', 'settings', 'assets', 'php', 'signature');
+    write_cache($key, $package, $ttl);
+    return $package;
+}
+
+/** Reuse parsed PHP only while the directory and file stats still match. */
+function theme_php_metadata(string $directory, array $manifest, string $metadataKey): array
+{
     $cachedMetadata = read_cache($metadataKey, 86400);
     if (is_array($cachedMetadata) && is_array($cachedMetadata[0] ?? null) && is_string($cachedMetadata[1] ?? null) && is_array($cachedMetadata[2] ?? null) && is_array($cachedMetadata[3] ?? null)) {
         $cachedPhp = $cachedMetadata[0];
@@ -455,13 +422,7 @@ function theme_validate_package(string $directory, string $name): array
                 break;
             }
         }
-        if ($valid) {
-            $package = ['name'=>$name, 'directory'=>$directory, 'manifest'=>$manifest, 'settings'=>$settings, 'assets'=>$assets,
-                'php'=>$cachedPhp, 'signature'=>(string)$cachedMetadata[1]];
-            write_cache('theme-validated:'.$metadataKey, [$package], extension_live_ttl(60));
-            \LiteBBS\Framework\RuntimeCache::put('validated:'.$metadataKey, $package, extension_live_ttl(60));
-            return $package;
-        }
+        if ($valid) return [$cachedPhp, $cachedMetadata[1]];
     }
 
     $files = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($directory, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::SELF_FIRST);
@@ -500,11 +461,7 @@ function theme_validate_package(string $directory, string $name): array
     ksort($directories);
     $signature = hash('sha256', serialize([$manifest, $php]));
     write_cache($metadataKey, [$php, $signature, $phpStats, $directories], 86400);
-    $package = ['name'=>$name, 'directory'=>$directory, 'manifest'=>$manifest, 'settings'=>$settings, 'assets'=>$assets,
-        'php'=>$php, 'signature'=>$signature];
-    write_cache('theme-validated:'.$metadataKey, [$package], extension_live_ttl(60));
-    \LiteBBS\Framework\RuntimeCache::put('validated:'.$metadataKey, $package, extension_live_ttl(60));
-    return $package;
+    return [$php, $signature];
 }
 
 function theme_package_view(?array $package, string $view): ?string
@@ -521,25 +478,16 @@ function theme_verified_php_file(array $package, string $relative): ?string
     if (!is_string($expected) || !is_string($signature)) return null;
     $file = extension_secure_runtime_file((string)$package['directory'], $relative);
     if ($file === null) return null;
-    // One page may include the layout, a view and the same partial several
-    // times; hashing each file again per include costs more than the template
-    // render itself. The result is cached against the file stat, so any content
-    // change updates mtime/ctime/size and forces a re-hash. The TTL only bounds
-    // a same-stat replacement; the 5s recent window below still re-hashes files
-    // touched since the last check, so live edits stay visible either way.
-    static $verified = [];
+    // Bind verification to the resolved file and stat, including the package root.
+    // Rehash recent edits because timestamps have second precision.
     $stat = @stat($file);
-    // A file touched within the cache window may have same-second, same-size
-    // content replacement that stat cannot distinguish; hash it again.
-    $recent = !is_array($stat) || (time() - (int)$stat['mtime']) < 5;
-    if (!$recent && ($verified[$file] ?? null) === $expected) return $file;
-    $cacheKey = is_array($stat) && !$recent
-        ? 'theme-verified:v1:'.hash('sha256', $relative."\0".$expected."\0".(int)$stat['mtime']."\0".(int)$stat['ctime']."\0".(int)$stat['size'])
-        : null;
-    if ($cacheKey !== null && read_cache($cacheKey, extension_live_ttl()) !== null) return $verified[$file] = $file;
+    if (!$stat) return null;
+    $key = 'theme-verified:v2:'.hash('sha256', serialize([$file, $expected, $stat['mtime'], $stat['ctime'], $stat['size']]));
+    $stable = time() - $stat['mtime'] >= 5;
+    if ($stable && (read_cache($key, extension_live_ttl())['verified'] ?? false) === true) return $file;
     if (!hash_equals($expected, (string)@hash_file('sha256', $file))) return null;
-    if ($cacheKey !== null) write_cache($cacheKey, ['verified'=>true], extension_live_ttl());
-    return $verified[$file] = $file;
+    if ($stable) write_cache($key, ['verified'=>true], extension_live_ttl());
+    return $file;
 }
 
 function theme_include_view(string $file, array $variables): string

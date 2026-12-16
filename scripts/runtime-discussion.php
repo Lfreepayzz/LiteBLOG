@@ -30,50 +30,25 @@ final class LiteBBSDiscussionController
             $canonical = '/'.$kind.'-'.$id.'-'.$numericPage;
             if ($path !== $canonical) redirect($canonical, 301);
         }
+        $theme = (string)(load_config()['theme'] ?? 'default');
+        $pageSize = theme_page_size($theme, $topicRoute ? 'topic' : 'category');
         if ($topicRoute) {
-            $config = load_config();
-            $theme = (string)($config['theme'] ?? 'default');
-            $pageSize = theme_page_size($theme, 'topic');
             // Cursor links carry the keyset boundary (post id) plus the display page;
             // numbered paths remain as the compatibility surface.
             $cursorToken = $query['after'] ?? null;
             $displayPage = $numericPage;
             $afterId = 0;
-            $topicItemCount = null;
             if ($cursorToken !== null) {
                 if (!is_string($cursorToken) || array_diff(array_keys($query), ['after', 'page']) !== [] || $numbered) fail(400, '分页参数无效');
                 $cursorAfterId = filter_var($cursorToken, FILTER_VALIDATE_INT, ['options'=>['min_range'=>1]]);
                 if ($cursorAfterId === false) fail(400, '分页游标无效');
                 $afterId = (int)$cursorAfterId;
                 $displayPage = min(1000000, max(2, (int)($query['page'] ?? 2)));
-            } elseif ($numericPage > 1) {
-                $replyCount = h('SELECT reply_count FROM topics WHERE id=? AND status="normal"', [$id])->fetchColumn();
-                if ($replyCount !== false) {
-                    $topicItemCount = (int)$replyCount + 1;
-                    if ($numericPage > \LiteBBS\Application\NumericPageCursor::pageCount($topicItemCount, $pageSize)) fail(404, '页面不存在');
-                }
-                $afterId = \LiteBBS\Application\NumericPageCursor::topicAfter($id, $numericPage, $pageSize, $topicItemCount);
-                if ($afterId === 0) fail(404, '页面不存在');
             }
             $topicViewer = empty($cookies[session_name()]) ? null : current_user();
-            $anonymous = $topicViewer === null;
-            // Numbered topic paths (/topic-N-M) are canonical URLs, so they cache like
-            // page 1; only cursor views (?after=) and sessions bypass the shared cache.
-            $cachePage = $anonymous && empty($cookies[session_name()]) && ($afterId === 0 || $numbered) && theme_effective_package($theme) !== null && !extension_dynamic_read_page('topic');
-            // Signed-in readers cannot use the shared page cache, so skip the version
-            // reads and asset-signature hashing that only the cache key needs.
-            $pageCacheKey = '';
-            if ($cachePage) {
-                $versions = cache_versions(['topic:'.$id,'extension-read-pages','categories','plugins','theme-settings:'.$theme,'page-shell','settings','permalink']);
-                $pageCacheKey = 'topic-page:v9:'.$pageSize.':'.$id.':'.$afterId.':'.hash('sha256', public_host_scope()."\0".request_raw_path()).':'.page_shell_signature($config, $theme, $versions).':'.(int)$versions['topic:'.$id].':'.(int)$versions['categories'].':'.(int)$versions['extension-read-pages'].':'.(int)$versions['plugins'].':'.(int)$versions['theme-settings:'.$theme];
-            } else {
-                page_cache_bypass($anonymous && empty($cookies[session_name()]) ? 'request' : 'session');
-            }
-            if ($cachePage && ($cachedPage = page_cache_read($pageCacheKey, 120, true, page_cache_stale_seconds())) !== null) {
-                $html = (string)($cachedPage[0] ?? '');
-                if (page_cache_respond($html, $versions, 'HIT', is_string($cachedPage[1] ?? null) ? $cachedPage[1] : null)) echo $html;
-                return;
-            }
+            [$key, $versions] = read_page_cache_context($request, 'topic', $theme, $pageSize, 'topic:'.$id,
+                $numbered ? 'page:'.$numericPage : (string)$afterId, $cursorToken === null);
+            if (serve_cached_page($key, $versions)) return;
 
             // Logged-in readers get the bookmark/subscription flags in the same row
             // as the topic, avoiding a dedicated preferences query per view.
@@ -84,17 +59,25 @@ final class LiteBBSDiscussionController
                 $topicArgs[] = (int)$topicViewer['id'];
                 $topicArgs[] = (int)$topicViewer['id'];
             }
+            if ($afterId > 0) {
+                $viewerFlags .= ',EXISTS(SELECT 1 FROM posts p WHERE p.id=? AND p.topic_id=t.id AND p.status="normal") AS cursor_valid';
+                $topicArgs[] = $afterId;
+            }
             $topicArgs[] = $id;
             $topic = h('SELECT t.*,c.id category_id,c.title category,c.slug category_slug,u.username,(SELECT MIN(p.id) FROM posts p WHERE p.topic_id=t.id AND p.status="normal") original_post_id'.$viewerFlags.' FROM topics t JOIN categories c ON c.id=t.category_id JOIN users u ON u.id=t.user_id WHERE t.id=? AND t.status="normal" AND c.is_visible=1', $topicArgs)->fetch();
             if (!$topic) fail(404, '主题不存在');
+            $validCursor = $afterId === 0 || !empty($topic['cursor_valid']);
+            unset($topic['cursor_valid']);
             if (!extension_permits('category.view', ['actor'=>$topicViewer, 'category'=>['id'=>(int)$topic['category_id'], 'title'=>(string)$topic['category']]]) || !extension_permits('topic.view', ['actor'=>$topicViewer, 'topic'=>$topic])) fail(404, '主题不存在');
 
-            $afterFloor = 0;
-            if ($afterId > 0) {
-                $cursorPost = h('SELECT id FROM posts WHERE id=? AND topic_id=? AND status="normal"', [$afterId, $id])->fetchColumn();
-                if (!$cursorPost) fail(404, '页面不存在');
-                $afterFloor = ($displayPage - 1) * $pageSize;
+            if (!$validCursor) fail(404, '页面不存在');
+            if ($numbered) {
+                $count = (int)$topic['reply_count'] + 1;
+                if ($numericPage > \LiteBBS\Application\NumericPageCursor::pageCount($count, $pageSize)) fail(404, '页面不存在');
+                $afterId = \LiteBBS\Application\NumericPageCursor::topicAfter($id, $numericPage, $pageSize, $count);
+                if (!$afterId) fail(404, '页面不存在');
             }
+            $afterFloor = ($displayPage - 1) * $pageSize;
             $user = $topicViewer;
             $originalId = (int)$topic['original_post_id'];
             // Providers return candidate IDs with one lookahead. Core hydrates only visible posts.
@@ -198,7 +181,9 @@ final class LiteBBSDiscussionController
                 $nextUrl = '';
                 if ($nextAfter > 0) {
                     $nextUrl = '/topic-'.$id.'-'.($displayPage + 1);
-                    \LiteBBS\Application\NumericPageCursor::rememberTopicNext($id, $currentPage, $pageSize, $nextAfter);
+                    if ($selection === null && $cursorToken === null) {
+                        \LiteBBS\Application\NumericPageCursor::rememberTopicNext($id, $currentPage, $pageSize, $nextAfter);
+                    }
                 }
                 $pagination = ['context'=>'topic','page_size'=>$pageSize,'first_url'=>topic_url($topic),'current_page'=>$currentPage,'has_more'=>$nextUrl !== '','next_url'=>$nextUrl];
                 $pagination += \LiteBBS\Application\Pagination::forView($currentPage, $selection === null ? (int)$topic['reply_count'] + 1 : null, $pageSize, topic_url($topic), '/topic-'.$id);
@@ -211,38 +196,17 @@ final class LiteBBSDiscussionController
                 $body = theme_render_page('topic', ['topic'=>$topic, 'posts'=>array_values($rows), 'viewer'=>$user, 'content'=>ThemeTrustedHtml::fromCore($coreBody), 'pagination'=>ThemeTrustedHtml::fromCore($paginationHtml)], static fn(array $view): string => $coreBody);
 
             $topicPageTitle = $topic['title'].($displayPage > 1 ? ' · 第 '.$displayPage.' 页' : '');
-            render_feed_page($topicPageTitle, $body, '讨论主题：'.$topic['title'], $cachePage ? $pageCacheKey : null,
-                $cachePage ? $versions : [], $user !== null, 'topic', 'topic:'.$id);
+            render_feed_page($topicPageTitle, $body, '讨论主题：'.$topic['title'], $key, $versions, $user !== null, 'topic', 'topic:'.$id);
         } else {
-            $config = load_config();
-            $theme = (string)($config['theme'] ?? 'default');
-            $pageSize = theme_page_size($theme, 'category');
             $feed = new \LiteBBS\Application\FeedPage($query, $numericPage, $pageSize, $id);
             $displayPage = $feed->number;
-            $categoryCursor = $feed->cursor;
             $viewer = empty($cookies[session_name()]) ? null : current_user();
-            $anonymous = $viewer === null;
-            $cachePage = $anonymous && empty($cookies[session_name()]) && theme_effective_package($theme) !== null && !extension_dynamic_read_page('category');
-            // Same rule as the topic route: only the shared page-cache key needs the
-            // plugin/theme generations and the asset signature; the feed object key does not.
-            $versions = cache_versions($cachePage
-                ? ['categories','category-feed:'.$id,'extension-read-pages','plugins','theme-settings:'.$theme,'page-shell','settings','permalink']
-                : ['categories','category-feed:'.$id,'extension-read-pages']);
-            $pageCacheKey = '';
-            if ($cachePage) {
-                $pageCacheKey = 'category-page:v10:'.$pageSize.':'.$id.':'.hash('sha256',public_host_scope()."\0".$categoryCursor."\0".request_raw_path()).':'.page_shell_signature($config, $theme, $versions).':'.(int)$versions['categories'].':'.(int)$versions['category-feed:'.$id].':'.(int)$versions['extension-read-pages'].':'.(int)$versions['plugins'].':'.(int)$versions['theme-settings:'.$theme];
-            } else {
-                page_cache_bypass($anonymous && empty($cookies[session_name()]) ? 'request' : 'session');
-            }
-            if ($cachePage && ($cachedPage = page_cache_read($pageCacheKey, 120, true, page_cache_stale_seconds())) !== null) {
-                $html = (string)($cachedPage[0] ?? '');
-                if (page_cache_respond($html, $versions, 'HIT', is_string($cachedPage[1] ?? null) ? $cachedPage[1] : null)) echo $html;
-                return;
-            }
+            [$key, $versions] = read_page_cache_context($request, 'category', $theme, $pageSize, 'category-feed:'.$id, $feed->cursor);
+            if (serve_cached_page($key, $versions)) return;
             $category = h('SELECT id,title,description FROM categories WHERE id=? AND is_visible=1', [$id])->fetch();
             if (!$category) fail(404, '分区不存在');
             if (!extension_permits('category.view', ['actor'=>$viewer, 'category'=>$category])) fail(404, '分区不存在');
-            [$rows, $hasMore, $standard] = $feed->load($viewer, $cachePage, $versions, $numbered);
+            [$rows, $hasMore, $standard] = $feed->load($viewer, $key !== null, $versions, $numbered);
             $categoryView=['category'=>$category,'topics'=>$rows,'viewer'=>$viewer,'next_page'=>$hasMore ? $displayPage + 1 : null];
             extension_preload('category.feed.items', $categoryView);
             $paginationHtml = $feed->pagination($hasMore, $standard);
@@ -252,8 +216,7 @@ final class LiteBBSDiscussionController
                 return $body.extension_slot('category.feed.after', $categoryView).$paginationHtml;
             });
             $title = $category['title'].($displayPage > 1 ? ' · 第 '.$displayPage.' 页' : '');
-            render_feed_page($title, $body, $category['description'], $cachePage ? $pageCacheKey : null,
-                $cachePage ? $versions : [], $viewer !== null, 'category', 'category-feed:'.$id);
+            render_feed_page($title, $body, $category['description'], $key, $versions, $viewer !== null, 'category', 'category-feed:'.$id);
             return;
         }
     }
