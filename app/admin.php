@@ -1297,13 +1297,15 @@ function admin_update_user(int $id, array $post, int $actorId): void
     $password = (string)($post['password'] ?? '');
     $self = $id === $actorId;
     if ($id < 1) fail(400, '用户操作无效');
-    if (text_length($username) < 3 || text_length($username) > 32 || ($displayName !== '' && preg_match('/\A[\pL\pN _-]{2,32}\z/u', $displayName) !== 1) || !filter_var($email, FILTER_VALIDATE_EMAIL) || $points === false || (!$self && (!in_array($role, ['member','moderator','admin'], true) || !in_array($status, ['active','disabled'], true)))) fail(400, '用户信息无效');
+    if (text_length($username) < 3 || text_length($username) > 32 || !filter_var($email, FILTER_VALIDATE_EMAIL) || $points === false || (!$self && (!in_array($role, ['member','moderator','admin'], true) || !in_array($status, ['active','disabled'], true)))) fail(400, '用户信息无效');
     if ($password !== '' && !\LiteBBS\Application\PasswordPolicy::accepts($password)) fail(400, '密码需为 6 至 12 个字符');
     $usernameChanged = false;
     $displayNameChanged = false;
     (new AdminUserRoleService())->run(static function (array $activeAdmins) use ($id, $actorId, $self, $username, $displayName, $email, $role, $status, $developer, $points, $password, &$usernameChanged, &$displayNameChanged): void {
         $target = h('SELECT id,username,display_name,role,status,points FROM users WHERE id=? FOR UPDATE', [$id])->fetch();
         if (!$target) fail(404, '用户不存在');
+        $currentDisplayName = trim((string)($target['display_name'] ?? ''));
+        if ($displayName !== '' && $displayName !== $currentDisplayName && preg_match('/\A[\pL\pN]{2,10}\z/u', $displayName) !== 1) fail(400, '用户名称需为 2 至 10 个中文、字母或数字，不能包含空格、下划线、短横线或其他符号');
         $accountChanged = (string)$target['username'] !== $username;
         if ($accountChanged && preg_match('/\A[A-Za-z0-9]{3,32}\z/', $username) !== 1) fail(400, '登录账号需为 3 至 32 位英文字母或数字，不能包含下划线、短横线等其他字符');
         // 自己的角色与状态始终沿用现值，避免把自己降权或停用后无法再进后台。
@@ -1315,7 +1317,7 @@ function admin_update_user(int $id, array $post, int $actorId): void
         if (h('SELECT id FROM users WHERE id<>? AND (username=? OR email=?) LIMIT 1', [$id, $username, $email])->fetch()) fail(409, '登录账号或邮箱已被使用');
         $delta = (int)$points - (int)$target['points'];
         $usernameChanged = $accountChanged;
-        $displayNameChanged = trim((string)($target['display_name'] ?? '')) !== $displayName;
+        $displayNameChanged = $currentDisplayName !== $displayName;
         $sql = 'UPDATE users SET username=?,display_name=?,email=?,role=?,status=?,is_developer=?,points=points+?'.($password !== '' ? ',password_hash=?' : '').' WHERE id=?';
         $params = [$username, $displayName, $email, $role, $status, $developer, $delta];
         if ($password !== '') $params[] = password_hash($password, defined('PASSWORD_ARGON2ID') ? PASSWORD_ARGON2ID : PASSWORD_BCRYPT);
@@ -1688,7 +1690,7 @@ if ($path === '/admin/users/edit') {
         .'<form class="admin-settings-form" method="post" action="/admin/users/edit"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="id" value="'.$id.'">'
         .'<section class="settings-section"><h2>账号资料</h2><div class="settings-grid">'
         .$avatarField
-        .'<label>用户名称<input name="display_name" maxlength="32" value="'.e((string)($target['display_name'] ?? '')).'"><small>2 至 32 个字符，可包含中文、字母、数字、空格、下划线或短横线；留空时显示登录账号。</small></label>'
+        .'<label>用户名称<input name="display_name" maxlength="10" value="'.e((string)($target['display_name'] ?? '')).'"><small>2 至 10 个中文、字母或数字，不能包含空格、下划线、短横线或其他符号；留空时显示登录账号。</small></label>'
         .'<label>登录账号<input name="username" value="'.e($target['username']).'" minlength="3" maxlength="32" required><small>3 至 32 位英文字母或数字，不能包含下划线、短横线等其他字符；用于登录和个人主页地址。</small></label>'
         .'<label>电子邮箱<input name="email" type="email" value="'.e($target['email']).'" maxlength="254" required></label>'
         .'<label>积分<input name="points" type="number" value="'.(int)$target['points'].'" min="-999999999" max="999999999" step="1" required><small>保存后会同时写入一条积分调整记录。</small></label>'
