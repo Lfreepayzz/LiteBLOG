@@ -179,11 +179,6 @@ html[data-theme="dark"] body.default .card-archives .archive-cell:nth-child(8n+5
 html[data-theme="dark"] body.default .card-archives .archive-cell:nth-child(8n+6) { --arc-bg: rgb(96 165 250 / 26%); --arc-fg: #bfdbfe; --arc-solid: linear-gradient(135deg, #2563eb, #60a5fa); --arc-on: #fff; }
 html[data-theme="dark"] body.default .card-archives .archive-cell:nth-child(8n+7) { --arc-bg: rgb(250 204 21 / 22%); --arc-fg: #fde68a; --arc-solid: linear-gradient(135deg, #ca8a04, #facc15); --arc-on: #2a1f00; }
 html[data-theme="dark"] body.default .card-archives .archive-cell:nth-child(8n) { --arc-bg: rgb(129 140 248 / 26%); --arc-fg: #c7d2fe; --arc-solid: linear-gradient(135deg, #4f46e5, #818cf8); --arc-on: #fff; }
-body.default .card-keywords .tag-cloud { display: flex; flex-wrap: wrap; gap: 4px; }
-body.default .card-keywords .tag-chip { padding: 2px 8px; border-radius: 8px; color: var(--default-fontcolor); font-size: 13px; line-height: 1.6; }
-body.default .card-keywords .tag-chip::before { content: '# '; color: var(--default-secondtext); }
-body.default .card-keywords .tag-chip:hover { background: var(--default-main); color: var(--default-on-main); }
-body.default .card-keywords .tag-chip:hover::before { color: inherit; }
 html.default-stable-layout { scrollbar-gutter: stable; }
 html.default-stable-layout[data-theme="dark"] { color-scheme: dark; background: #252d38; }
 body.default .card-webinfo .webinfo {
@@ -253,7 +248,6 @@ body.default #footer .footer-bar-link:hover { color: var(--default-main); }
   body.default #aside-content .card-weixin,
   body.default #aside-content .card-announcement,
   body.default #aside-content .card-archives,
-  body.default #aside-content .card-keywords,
   body.default #aside-content #forum-categories { display: none; }
   body.default #footer-wrap { padding: 0; }
 }

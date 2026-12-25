@@ -11,7 +11,7 @@ final class NotificationList
     {
         // Start with the recipient's ordered range. A small users table can
         // otherwise drive the join and force a sort of the entire inbox.
-        return h('SELECT n.id,n.actor_id,n.topic_id,n.post_id,n.kind,n.read_at,n.created_at,u.username,t.title
+        return h('SELECT n.id,n.actor_id,n.topic_id,n.post_id,n.kind,n.read_at,n.created_at,u.username,u.display_name,t.title
             FROM notifications n STRAIGHT_JOIN users u ON u.id=n.actor_id
             LEFT JOIN topics t ON t.id=n.topic_id LEFT JOIN categories c ON c.id=t.category_id
             WHERE n.user_id=? AND (n.kind="message" OR (n.kind LIKE "plugin.%" AND n.topic_id IS NULL)
@@ -68,12 +68,15 @@ final class LiteBBSAccountController
                     $email = trim((string)($post['email'] ?? ''));
                     $bio = trim((string)($post['bio'] ?? ''));
                     $locale = (string)($post['locale'] ?? 'zh-CN');
+                    $displayName = trim((string)($post['display_name'] ?? ''));
+                    if ($displayName !== '' && preg_match('/\A[\pL\pN _-]{2,32}\z/u', $displayName) !== 1) fail(400, '用户名称需为 2 至 32 个字符，可包含中文、字母、数字、空格、下划线或短横线');
                     $draft = extension_apply_profile_command(new UserProfileDraft($email, $bio, $locale), ['user'=>$user]);
                     $email = $draft->email;
                     $bio = $draft->bio;
                     $locale = $draft->locale;
                     if (!filter_var($email, FILTER_VALIDATE_EMAIL) || text_length($bio) > 500 || !in_array($locale, ['zh-CN', 'en-US'], true)) fail(400, '资料格式无效');
-                    try { h('UPDATE users SET email=?,bio=?,locale=? WHERE id=?', [$email, $bio, $locale, $user['id']]); }
+                    $displayNameChanged = trim((string)($user['display_name'] ?? '')) !== $displayName;
+                    try { h('UPDATE users SET display_name=?,email=?,bio=?,locale=? WHERE id=?', [$displayName, $email, $bio, $locale, $user['id']]); }
                     catch (PDOException $error) {
                         if (!DuplicateAccountIdentity::matches($error)) throw $error;
                         fail(409, '该邮箱已被使用');
@@ -81,6 +84,15 @@ final class LiteBBSAccountController
                     extension_event_async('user.profile.updated', ['user_id'=>(int)$user['id']]);
                     invalidate_user_cache((int)$user['id']);
                     invalidate('profile-user:'.$user['id']);
+                    if ($displayNameChanged) {
+                        invalidate('users');
+                        $topicIds = array_merge(
+                            array_map('intval', h('SELECT id FROM topics WHERE user_id=?', [$user['id']])->fetchAll(PDO::FETCH_COLUMN)),
+                            array_map('intval', h('SELECT DISTINCT topic_id FROM posts WHERE user_id=?', [$user['id']])->fetchAll(PDO::FETCH_COLUMN))
+                        );
+                        $categoryIds = array_map('intval', h('SELECT id FROM categories')->fetchAll(PDO::FETCH_COLUMN));
+                        invalidate_content_caches($topicIds, $categoryIds, ['home-feed', 'topics', 'site-stats', 'admin-dashboard']);
+                    }
                     redirect('/me?tab=profile');
                 }
                 if ($action === 'notifications-read') {
@@ -101,7 +113,7 @@ final class LiteBBSAccountController
             $tabs = MemberNavigation::labels($pluginTabs);
             $activePluginTab = MemberNavigation::find($pluginTabs, $tab);
             if (!isset($tabs[$tab])) fail(404, '会员中心标签不存在');
-            $themeViewer = ['id'=>(int)$user['id'],'username'=>(string)$user['username'],'role'=>(string)$user['role'],'points'=>(int)$user['points'],'locale'=>(string)$user['locale'],'created_at'=>(string)$user['created_at']];
+            $themeViewer = ['id'=>(int)$user['id'],'username'=>(string)$user['username'],'display_name'=>(string)($user['display_name'] ?? ''),'role'=>(string)$user['role'],'points'=>(int)$user['points'],'locale'=>(string)$user['locale'],'created_at'=>(string)$user['created_at']];
             $themeTabs = [];
             $themeOverview = ['unread_notifications'=>0,'unread_messages'=>0,'bookmark_count'=>0,'recent_posts'=>[]];
             $body = MemberNavigation::start($tab, $user, $tabs, $themeTabs);
@@ -110,7 +122,7 @@ final class LiteBBSAccountController
                 $body .= $themeMemberContent;
             } elseif ($activePluginTab !== null) {
                 $body .= MemberNavigation::renderTab($activePluginTab, 'profile', $user);
-            } elseif ($tab === 'profile') $body .= '<h2>个人资料</h2><form class="member-form" method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="profile"><label>用户名<input value="'.e($user['username']).'" disabled></label><label>邮箱<input type="email" name="email" maxlength="254" value="'.e($user['email']).'" required></label><label>个人介绍<textarea name="bio" maxlength="500" rows="5">'.e($user['bio']).'</textarea></label><label>界面语言<select name="locale"><option value="zh-CN"'.($user['locale'] === 'zh-CN' ? ' selected' : '').'>简体中文</option><option value="en-US"'.($user['locale'] === 'en-US' ? ' selected' : '').'>English</option></select></label>'.extension_slot('member.profile.form.after', ['user'=>$user]).'<button class="primary">保存资料</button></form><form id="avatar-form" class="member-form avatar-form" method="post" action="/avatar/upload" enctype="multipart/form-data"><input type="hidden" name="csrf" value="'.e(csrf()).'"><label>头像<input type="file" name="avatar" accept="image/jpeg,image/png,image/gif,image/webp" required></label><button>上传头像</button></form>';
+            } elseif ($tab === 'profile') $body .= '<h2>个人资料</h2><form class="member-form" method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="profile"><label>用户名称<input name="display_name" maxlength="32" value="'.e((string)($user['display_name'] ?? '')).'"><small>2 至 32 个字符，可包含中文、字母、数字、空格、下划线或短横线；留空时显示登录账号。</small></label><label>登录账号<input value="'.e($user['username']).'" disabled></label><label>邮箱<input type="email" name="email" maxlength="254" value="'.e($user['email']).'" required></label><label>个人介绍<textarea name="bio" maxlength="500" rows="5">'.e($user['bio']).'</textarea></label><label>界面语言<select name="locale"><option value="zh-CN"'.($user['locale'] === 'zh-CN' ? ' selected' : '').'>简体中文</option><option value="en-US"'.($user['locale'] === 'en-US' ? ' selected' : '').'>English</option></select></label>'.extension_slot('member.profile.form.after', ['user'=>$user]).'<button class="primary">保存资料</button></form><form id="avatar-form" class="member-form avatar-form" method="post" action="/avatar/upload" enctype="multipart/form-data"><input type="hidden" name="csrf" value="'.e(csrf()).'"><label>头像<input type="file" name="avatar" accept="image/jpeg,image/png,image/gif,image/webp" required></label><button>上传头像</button></form>';
             elseif ($tab === 'security') $body .= '<h2>修改密码</h2><form class="member-form" method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="password"><label>当前密码<input type="password" name="current_password" autocomplete="current-password" required></label><label>新密码<input type="password" name="new_password" minlength="'.PasswordPolicy::MIN_CHARACTERS.'" maxlength="'.PasswordPolicy::MAX_CHARACTERS.'" autocomplete="new-password" required><small>'.PasswordPolicy::MIN_CHARACTERS.' 至 '.PasswordPolicy::MAX_CHARACTERS.' 个字符。保存后会退出其他设备。</small></label><button class="primary">更新密码</button></form>';
             elseif ($tab === 'notifications') {
                 $notificationTabs = extension_notification_tabs();
@@ -131,7 +143,7 @@ final class LiteBBSAccountController
                     $presentation = str_starts_with((string)$row['kind'], 'plugin.') ? extension_notification_presentation($row, $user) : null;
                     if (str_starts_with((string)$row['kind'], 'plugin.') && $presentation === null) continue;
                     $href = $presentation?->href ?? ($row['kind'] === 'message' ? '/messages?to='.rawurlencode($row['username']) : topic_url(['topic_id'=>(int)$row['topic_id']]).'#p'.(int)$row['post_id']);
-                    $title = $presentation?->title ?? ((string)$row['username'].' '.($row['kind'] === 'message' ? '给你发送了私信' : '回复了你的主题'));
+                    $title = $presentation?->title ?? (user_display_name($row).' '.($row['kind'] === 'message' ? '给你发送了私信' : ($row['kind'] === 'mention' ? '在帖子中提及了你' : '回复了你的主题')));
                     $summary = $presentation?->summary ?? (string)($row['title'] ?? '');
                     $body .= '<a class="member-row" href="'.e($href).'"><span>'.e($title).'</span><span>'.e($summary).'</span><time>'.e(substr((string)$row['created_at'], 0, 16)).'</time></a>';
                     $renderedNotifications++;
@@ -146,9 +158,9 @@ final class LiteBBSAccountController
                 $body .= $rows ? '' : '<p class="empty-state">还没有收藏主题</p>';
                 $body .= '</div>';
             } elseif ($tab === 'blocks') {
-                $rows = h('SELECT u.id,u.username FROM user_blocks b JOIN users u ON u.id=b.blocked_user_id WHERE b.user_id=? ORDER BY b.created_at DESC', [$user['id']])->fetchAll();
+                $rows = h('SELECT u.id,u.username,u.display_name FROM user_blocks b JOIN users u ON u.id=b.blocked_user_id WHERE b.user_id=? ORDER BY b.created_at DESC', [$user['id']])->fetchAll();
                 $body .= '<h2>屏蔽用户</h2><div class="member-list">';
-                foreach ($rows as $row) $body .= '<div class="member-row"><a href="'.e(user_url((string)$row['username'])).'">'.e($row['username']).'</a><form method="post" action="/user/'.(int)$row['id'].'/unblock"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>取消屏蔽</button></form></div>';
+                foreach ($rows as $row) $body .= '<div class="member-row"><a href="'.e(user_url((string)$row['username'])).'">'.e(user_display_name($row)).'</a><form method="post" action="/user/'.(int)$row['id'].'/unblock"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>取消屏蔽</button></form></div>';
                 $body .= $rows ? '' : '<p class="empty-state">没有屏蔽用户</p>';
                 $body .= '</div>';
             } else {
@@ -170,13 +182,13 @@ final class LiteBBSAccountController
             }
             $coreBody = $body.'</div></section>';
             $body = theme_render_page('member', ['viewer'=>$themeViewer, 'tabs'=>$themeTabs, 'active_tab'=>['id'=>$tab,'label'=>(string)$tabs[$tab]], 'overview'=>$themeOverview, 'content'=>ThemeTrustedHtml::fromCore($coreBody)], static fn(array $view): string => $coreBody);
-            page_with_user_mirror('会员中心', $body, '轻量、开放的社区讨论', false, [], 'member');
+            page_with_user_mirror('会员中心', $body, '轻量、开放的社区讨论', false, ['users'], 'member');
             return;
         }
 
         if (preg_match('~^/u/([^/]+)(?:/tab-([a-z][a-z0-9_-]{0,63})-([2-9]|[1-9][0-9]+))?$~', $request->path, $match) && $request->method === 'GET') {
             $name = rawurldecode($match[1]);
-            $profile = h('SELECT id,username,points,bio,avatar_path,created_at FROM users WHERE username=? AND status="active"', [$name])->fetch();
+            $profile = h('SELECT id,username,display_name,points,bio,avatar_path,created_at FROM users WHERE username=? AND status="active"', [$name])->fetch();
             if (!$profile) fail(404, '用户不存在');
             $viewer = current_user();
             extension_authorize('profile.view', ['actor'=>$viewer, 'profile'=>$profile]);
@@ -195,8 +207,9 @@ final class LiteBBSAccountController
                 $profilePage = extension_public_profile_page($activeProfileTab, new PublicProfilePageRequest($profile, $viewer, $profilePageNumber, LITEBBS_EXTENSION_PROFILE_PAGE_SIZE));
             }
             $avatarUrl = extension_avatar_url($profile);
-            $avatar = $avatarUrl !== null ? '<img src="'.e($avatarUrl).'" alt="">' : e(text_slice($profile['username'], 0, 1));
-            $body = '<section class="member-center"><header class="member-hero"><span class="member-avatar">'.$avatar.'</span><div><h1>'.e($profile['username']).'</h1><p>积分 '.(int)$profile['points'].' · 加入于 '.e(substr((string)$profile['created_at'], 0, 10)).'</p></div></header>'.extension_slot('profile.header.after', ['profile'=>$profile, 'viewer'=>$viewer]).'<p class="public-bio">'.nl2br(e((string)$profile['bio'])).'</p>';
+            $profileName = user_display_name($profile);
+            $avatar = $avatarUrl !== null ? '<img src="'.e($avatarUrl).'" alt="">' : e(text_slice($profileName, 0, 1));
+            $body = '<section class="member-center"><header class="member-hero"><span class="member-avatar">'.$avatar.'</span><div><h1>'.e($profileName).'</h1><p>积分 '.(int)$profile['points'].' · 加入于 '.e(substr((string)$profile['created_at'], 0, 10)).'</p></div></header>'.extension_slot('profile.header.after', ['profile'=>$profile, 'viewer'=>$viewer]).'<p class="public-bio">'.nl2br(e((string)$profile['bio'])).'</p>';
             if ($viewer && (int)$viewer['id'] !== (int)$profile['id']) $body .= '<div class="topic-actions"><a href="/messages?to='.rawurlencode($profile['username']).'">发送私信</a><form method="post" action="/user/'.(int)$profile['id'].'/block"><input type="hidden" name="csrf" value="'.e(csrf()).'"><button>屏蔽用户</button></form><details class="report-control"><summary>举报用户</summary><form method="post" action="/report"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="target_type" value="user"><input type="hidden" name="target_id" value="'.(int)$profile['id'].'"><textarea name="reason" minlength="5" maxlength="1000" placeholder="请填写举报原因" required></textarea><button>提交举报</button></form></details></div>';
             $tabModels = [['id'=>'posts','label'=>'最近发布','active'=>$profileTab === 'posts']];
             if ($profileTabs) {
@@ -223,11 +236,11 @@ final class LiteBBSAccountController
             $body = theme_render_page('profile', ['profile'=>$profile, 'viewer'=>$viewer, 'tabs'=>$tabModels, 'active_tab'=>$activeProfileTab === null ? null : ['id'=>$activeProfileTab['tab']->id,'label'=>$activeProfileTab['tab']->label], 'posts'=>$posts, 'content'=>ThemeTrustedHtml::fromCore($coreBody)], static fn(array $view): string => $coreBody);
             if ($activeProfileTab === null) {
                 $profileMirrorTheme = (string)(load_config()['theme'] ?? 'default');
-                page_with_user_mirror($profile['username'], $body, '轻量、开放的社区讨论', false, ['topics', 'categories', 'profile-user:'.$profile['id'], 'page-shell', 'settings', 'theme-settings:'.$profileMirrorTheme, 'plugins', 'extension-read-pages'], 'profile');
+                page_with_user_mirror($profileName, $body, '轻量、开放的社区讨论', false, ['topics', 'categories', 'profile-user:'.$profile['id'], 'page-shell', 'settings', 'theme-settings:'.$profileMirrorTheme, 'plugins', 'extension-read-pages'], 'profile');
             } else {
                 // Plugin-rendered profile tabs are never mirrored: their content can
                 // change without a core cache generation.
-                page($profile['username'], $body, '轻量、开放的社区讨论', false);
+                page($profileName, $body, '轻量、开放的社区讨论', false);
             }
             return;
         }
@@ -396,22 +409,23 @@ final class LiteBBSAccountController
         $messages = [];
         $conversations = [];
         if ($recipientName !== '') {
-            $recipient = h('SELECT id,username FROM users WHERE username=? AND status="active"', [$recipientName])->fetch();
+            $recipient = h('SELECT id,username,display_name FROM users WHERE username=? AND status="active"', [$recipientName])->fetch();
             if (!$recipient) fail(404, '用户不存在');
             $recipientId = (int)$recipient['id'];
             if ($recipientId === $viewerId) fail(400, '不能查看与自己的私信');
+            $recipientDisplayName = user_display_name($recipient);
             $rows = array_reverse(PrivateMessageList::recent($viewerId, $recipientId));
-            $conversation = PrivateMessageList::participant($recipient['username']);
-            $body = member_center_start('messages', $user).'<a class="messages-back" href="/messages">返回私信列表</a><h2>与 '.e($recipient['username']).' 的私信</h2><div class="message-thread">';
+            $conversation = PrivateMessageList::participant($recipient['username'], $recipientDisplayName);
+            $body = member_center_start('messages', $user).'<a class="messages-back" href="/messages">返回私信列表</a><h2>与 '.e($recipientDisplayName).' 的私信</h2><div class="message-thread">';
             foreach ($rows as $message) {
                 $sent = (int)$message['sender_id'] === $viewerId;
                 $name = (string)$message['sender_name'];
-                $messages[] = ['id'=>(int)$message['message_id'], 'sender'=>['username'=>$name,'profile_href'=>'/u/'.rawurlencode($name)],
+                $messages[] = ['id'=>(int)$message['message_id'], 'sender'=>['username'=>$name,'display_name'=>(string)($message['sender_display_name'] ?? ''),'profile_href'=>'/u/'.rawurlencode($name)],
                     'body'=>(string)$message['body'], 'created_at'=>(string)$message['created_at'], 'sent_by_viewer'=>$sent];
-                $body .= '<article class="message'.($sent ? ' message-sent' : '').'"><strong>'.e($message['sender_name']).'</strong><p>'.nl2br(e($message['body'])).'</p><time>'.e(substr((string)$message['created_at'], 0, 16)).'</time></article>';
+                $body .= '<article class="message'.($sent ? ' message-sent' : '').'"><strong>'.e(user_display_name($message, 'sender_name', 'sender_display_name')).'</strong><p>'.nl2br(e($message['body'])).'</p><time>'.e(substr((string)$message['created_at'], 0, 16)).'</time></article>';
             }
             if (!$messages) $body .= '<p class="empty-state">还没有私信，发一条消息开始对话。</p>';
-            $body .= '</div><form method="post" action="/messages"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="mark_read"><input type="hidden" name="to" value="'.e($recipient['username']).'"><button type="submit">标记会话已读</button></form><form class="message-compose member-form" method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="send"><input type="hidden" name="to" value="'.e($recipient['username']).'"><label>发送给 '.e($recipient['username']).'<textarea name="body" maxlength="100" rows="4" required></textarea><small>最多 100 字</small></label><button class="primary">发送私信</button></form></div></section>';
+            $body .= '</div><form method="post" action="/messages"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="mark_read"><input type="hidden" name="to" value="'.e($recipient['username']).'"><button type="submit">标记会话已读</button></form><form class="message-compose member-form" method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="send"><input type="hidden" name="to" value="'.e($recipient['username']).'"><label>发送给 '.e($recipientDisplayName).'<textarea name="body" maxlength="100" rows="4" required></textarea><small>最多 100 字</small></label><button class="primary">发送私信</button></form></div></section>';
         } else {
             $conversation = null;
             $body = member_center_start('messages', $user).'<h2>私信</h2><div class="member-list">';
@@ -420,19 +434,20 @@ final class LiteBBSAccountController
                 $otherId = (int)$message[$sent ? 'recipient_id' : 'sender_id'];
                 if (isset($conversations[$otherId])) continue;
                 $name = (string)$message[$sent ? 'recipient_name' : 'sender_name'];
+                $displayName = user_display_name($message, $sent ? 'recipient_name' : 'sender_name', $sent ? 'recipient_display_name' : 'sender_display_name');
                 $unread = (int)$message['recipient_id'] === $viewerId && $message['read_at'] === null;
-                $item = PrivateMessageList::participant($name) + ['preview'=>text_slice((string)$message['body'], 0, 100), 'updated_at'=>(string)$message['created_at'], 'unread'=>$unread];
+                $item = PrivateMessageList::participant($name, $displayName) + ['preview'=>text_slice((string)$message['body'], 0, 100), 'updated_at'=>(string)$message['created_at'], 'unread'=>$unread];
                 $conversations[$otherId] = $item;
-                $body .= '<a class="member-row" href="'.$item['href'].'"><span><strong>'.e($name).'</strong>'.($unread ? ' <b class="message-unread">未读</b>' : '').'</span><span>'.e($item['preview']).'</span><time>'.e(substr($item['updated_at'], 0, 16)).'</time></a>';
+                $body .= '<a class="member-row" href="'.$item['href'].'"><span><strong>'.e($displayName).'</strong>'.($unread ? ' <b class="message-unread">未读</b>' : '').'</span><span>'.e($item['preview']).'</span><time>'.e(substr($item['updated_at'], 0, 16)).'</time></a>';
             }
             if (!$conversations) $body .= '<p class="empty-state">暂无私信。可在用户主页选择“发送私信”。</p>';
             $body .= '</div></div></section>';
         }
         $body = theme_render_page('messages', [
-            'viewer'=>['id'=>$viewerId,'username'=>(string)$user['username']], 'mode'=>$conversation === null ? 'inbox' : 'thread',
+            'viewer'=>['id'=>$viewerId,'username'=>(string)$user['username'],'display_name'=>(string)($user['display_name'] ?? '')], 'mode'=>$conversation === null ? 'inbox' : 'thread',
             'conversation'=>$conversation, 'conversations'=>array_values($conversations), 'messages'=>$messages,
             'content'=>ThemeTrustedHtml::fromCore($body),
         ], static fn(array $view): string => $body);
-        page_with_user_mirror('私信', $body, '轻量、开放的社区讨论', false, [], 'messages');
+        page_with_user_mirror('私信', $body, '轻量、开放的社区讨论', false, ['users'], 'messages');
     }
 }

@@ -42,9 +42,42 @@ final class LiteBBSMaintenance
             return true;
         });
     }
+    public static function user_display_name_available(?PDO $pdo=null): bool {
+        $column=($pdo ?? db())->prepare('SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name="users" AND column_name="display_name" LIMIT 1');
+        $column->execute();
+        return (bool)$column->fetchColumn();
+    }
+    public static function migrate_user_display_name(?PDO $pdo=null): bool {
+        return \LiteBBS\Database\Migration::run($pdo ?? db(), 'litebbs:user-display-name', static function (PDO $pdo): bool {
+            if (self::user_display_name_available($pdo)) return false;
+            $pdo->exec('ALTER TABLE users ADD COLUMN display_name VARCHAR(32) NOT NULL DEFAULT \'\'');
+            \LiteBBS\Database\Migration::record($pdo, '4.2.0-user-display-name');
+            return true;
+        });
+    }
+    public static function user_tracking_columns_available(?PDO $pdo=null): bool {
+        $statement=($pdo ?? db())->prepare('SELECT column_name FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name="users" AND column_name IN ("register_ip","last_login_at")');
+        $statement->execute();
+        $columns=array_map('strtolower',$statement->fetchAll(PDO::FETCH_COLUMN));
+        return count(array_intersect(['register_ip','last_login_at'],$columns))===2;
+    }
+    public static function migrate_user_tracking_columns(?PDO $pdo=null): bool {
+        return \LiteBBS\Database\Migration::run($pdo ?? db(), 'litebbs:user-tracking-columns', static function (PDO $pdo): bool {
+            $statement=$pdo->prepare('SELECT column_name FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name="users"');
+            $statement->execute();
+            $existing=array_map('strtolower',$statement->fetchAll(PDO::FETCH_COLUMN));
+            $changed=false;
+            if(!in_array('register_ip',$existing,true)){$pdo->exec('ALTER TABLE users ADD COLUMN register_ip VARCHAR(45) NOT NULL DEFAULT \'\'');$changed=true;}
+            if(!in_array('last_login_at',$existing,true)){$pdo->exec('ALTER TABLE users ADD COLUMN last_login_at DATETIME(6) NULL');$changed=true;}
+            if($changed)\LiteBBS\Database\Migration::record($pdo,'4.4.0-user-register-login');
+            return $changed;
+        });
+    }
     public static function migrate_performance_indexes(?PDO $pdo=null): array {
         $pdo=$pdo??db();
         $changed = [
+            'user_display_name'=>self::migrate_user_display_name($pdo),
+            'user_tracking_columns'=>self::migrate_user_tracking_columns($pdo),
             'last_post_pointer'=>migrate_topic_last_post_pointer($pdo),
             'private_messages_sender_index'=>migrate_private_messages_sender_index($pdo),
             'private_messages_conversation_reverse_index'=>migrate_private_messages_conversation_reverse_index($pdo),
@@ -63,6 +96,8 @@ final class LiteBBSMaintenance
     public static function database_maintenance_report(?PDO $pdo=null): array {
         $pdo=$pdo??db();
         $checks=[
+            '用户昵称字段'=>self::user_display_name_available($pdo),
+            '用户注册IP与最近登录字段'=>self::user_tracking_columns_available($pdo),
             '主题最后回复指针'=>topic_last_post_pointer_available($pdo),
             '用户状态索引'=>users_status_created_index_available($pdo),
             '私信发送者索引'=>private_messages_sender_index_available($pdo),

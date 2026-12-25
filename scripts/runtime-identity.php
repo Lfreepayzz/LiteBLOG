@@ -37,14 +37,16 @@ final class DuplicateAccountIdentity extends RuntimeException
 /** Owns the atomic persistence boundary for public account registration. */
 final class AccountRegistrationService
 {
-    public function register(string $username, string $email, string $password): int
+    public function register(string $username, string $email, string $password, string $registerIp = ''): int
     {
+        \ensure_user_tracking_columns();
+        $registerIp = filter_var($registerIp, FILTER_VALIDATE_IP) ? $registerIp : '';
         $hash = password_hash($password, defined('PASSWORD_ARGON2ID') ? PASSWORD_ARGON2ID : PASSWORD_BCRYPT);
-        return transaction_manager()->run(static function (PDO $database) use ($username, $email, $hash): int {
+        return transaction_manager()->run(static function (PDO $database) use ($username, $email, $hash, $registerIp): int {
             try {
                 \h(
-                    'INSERT INTO users(username,email,password_hash,created_at) VALUES(?,?,?,UTC_TIMESTAMP(6))',
-                    [$username, $email, $hash]
+                    'INSERT INTO users(username,email,password_hash,created_at,register_ip) VALUES(?,?,?,UTC_TIMESTAMP(6),?)',
+                    [$username, $email, $hash, $registerIp]
                 );
             } catch (PDOException $error) {
                 if (!DuplicateAccountIdentity::matches($error)) {
@@ -80,14 +82,14 @@ final class AccountRegistrationController
             $email = $request->post['email'] ?? null;
             $email = is_string($email) ? trim($email) : '';
             $password = $request->post['password'] ?? '';
-            if (!preg_match('/\A[\pL\pN_-]{3,32}\z/u', $username)
+            if (!preg_match('/\A[A-Za-z0-9_-]{3,32}\z/', $username)
                 || !filter_var($email, FILTER_VALIDATE_EMAIL)
                 || !is_string($password) || !PasswordPolicy::accepts($password)) {
-                $message = '请检查用户名、邮箱和密码。密码'.$passwordHint.'。';
+                $message = '登录账号需为 3 至 32 位英文字母、数字、下划线或短横线；请同时检查邮箱和密码（'.$passwordHint.'）。';
             } else {
                 try {
                     \extension_authorize('user.username_reserved', ['actor'=>null, 'username'=>$username, 'operation'=>'registration']);
-                    $registeredId = $this->registration->register($username, $email, $password);
+                    $registeredId = $this->registration->register($username, $email, $password, (string)($request->server['REMOTE_ADDR'] ?? ''));
                 } catch (DuplicateAccountIdentity) {
                     http_response_code(409);
                     $message = '用户名或邮箱已使用。';
@@ -102,7 +104,7 @@ final class AccountRegistrationController
             }
         }
 
-        $formFields = \input('username', '用户名（3-32 字符）', 'text', 'minlength="3" maxlength="32"')
+        $formFields = \input('username', '登录账号（3-32 位英文、数字、_ 或 -）', 'text', 'minlength="3" maxlength="32" autocomplete="username"')
             .\input('email', '邮箱', 'email', 'maxlength="254"')
             .\input('password', '密码（'.$passwordHint.'）', 'password', 'minlength="'.PasswordPolicy::MIN_CHARACTERS.'" maxlength="'.PasswordPolicy::MAX_CHARACTERS.'" autocomplete="new-password"');
         $coreBody = '<p class="error">'.\e($message).'</p>'.\form('/register', '创建账户',

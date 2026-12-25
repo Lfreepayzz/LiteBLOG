@@ -218,11 +218,11 @@ final class LiteBBSPublishingController
         $body=trim((string)($input['body']??''));
         $replyTo=(int)($input['reply_to_post']??0);
         if($replyTo){
-            $target=h('SELECT p.body_markdown,p.topic_id,u.username,t.id AS visible_topic_id,c.id AS visible_category_id,c.title AS visible_category FROM posts p JOIN topics t ON t.id=p.topic_id JOIN categories c ON c.id=t.category_id JOIN users u ON u.id=p.user_id WHERE p.id=? AND p.status="normal" AND t.status="normal" AND c.is_visible=1',[$replyTo])->fetch();
+            $target=h('SELECT p.body_markdown,p.topic_id,u.username,u.display_name,t.id AS visible_topic_id,c.id AS visible_category_id,c.title AS visible_category FROM posts p JOIN topics t ON t.id=p.topic_id JOIN categories c ON c.id=t.category_id JOIN users u ON u.id=p.user_id WHERE p.id=? AND p.status="normal" AND t.status="normal" AND c.is_visible=1',[$replyTo])->fetch();
             if(!$target||(int)$target['topic_id']!==$topicId)fail(400,'回复目标无效');
             if(!extension_permits('category.view',['actor'=>$user,'category'=>['id'=>(int)$target['visible_category_id'],'title'=>(string)$target['visible_category']]])||!extension_permits('topic.view',['actor'=>$user,'topic'=>['id'=>(int)$target['visible_topic_id'],'category_id'=>(int)$target['visible_category_id']]]))fail(404,'回复目标不存在');
             $quoted=preg_split('/\R/u',(string)$target['body_markdown'])?:[];
-            $body='回复 '.$target['username']."：\n> ".implode("\n> ",$quoted)."\n\n".$body;
+            $body='回复 '.user_display_name($target)."：\n> ".implode("\n> ",$quoted)."\n\n".$body;
         }
         if(text_length($body)<1||text_length($body)>LITEBBS_BODY_MAX_CHARS)fail(400,'回复长度无效');
         enforce_content_rate_limit('reply',(int)$user['id']);
@@ -230,6 +230,7 @@ final class LiteBBSPublishingController
         if(!$topic)fail(404,'主题不存在、分区已隐藏或主题已锁定');
         extension_authorize_speaking($user, 'topic.reply', ['topic'=>$topic]);
         extension_authorize('topic.reply', ['actor'=>$user, 'topic'=>$topic]);
+        theme_extension_reply_gate($user, $topic);
         $draft = extension_apply_command('reply.create', new ContentDraft('reply', '', $body, (int)$topic['category_id']), ['actor'=>$user, 'topic'=>$topic]);
         $body = $draft->body;
         if(text_length($body)<1||text_length($body)>LITEBBS_BODY_MAX_CHARS)fail(400,'回复长度无效');
@@ -259,6 +260,7 @@ final class LiteBBSPublishingController
             extension_enqueue_async_event('post.created.async', ['topic_id'=>$topicId, 'post_id'=>$postId, 'actor_id'=>(int)$user['id']]);
             return [$topic, $postId, $topicAuthorId];
         });
+        theme_extension_reply_saved($user, $topic, $postId);
         // Lists and numbered-page boundaries must observe the same ordering generation.
         // 'site-stats' intentionally stays out: reply totals converge through that
         // plugin's 60s TTL instead of re-running a full-table aggregate per reply.

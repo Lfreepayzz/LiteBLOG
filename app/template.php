@@ -38,7 +38,14 @@ function theme_page_size(string $theme, string $context): int
     static $cache = [];
     $key = $theme.':'.$context;
     if (array_key_exists($key, $cache)) return $cache[$key];
-    return $cache[$key] = theme_pagination_manifest($theme)['pagination'][$context] ?? $defaults[$context];
+    $manifest = theme_pagination_manifest($theme);
+    if ($context === 'home' && ($manifest['settings']['home_page_size']['type'] ?? '') === 'text') {
+        $configured = trim((string)(theme_settings($theme)['home_page_size'] ?? ''));
+        if (preg_match('/\A[1-9][0-9]{0,2}\z/', $configured) && (int)$configured >= 1 && (int)$configured <= 100) {
+            return $cache[$key] = (int)$configured;
+        }
+    }
+    return $cache[$key] = $manifest['pagination'][$context] ?? $defaults[$context];
 }
 
 function theme_manifest_settings(array $manifest): array
@@ -633,6 +640,12 @@ final class ThemeExtensionRegistry
     public array $topicFields = [];
     /** @var array<int, callable> */
     public array $topicSaves = [];
+    /** @var array<int, callable> */
+    public array $replyGates = [];
+    /** @var array<int, callable> */
+    public array $replySaves = [];
+    /** @var array<int, callable> */
+    public array $topicDeletes = [];
     /** @var array<string, array{title: string, renderer: callable, breadcrumbs: array, icon: string}> */
     public array $adminPages = [];
     public ?array $adminGroup = null;
@@ -647,6 +660,9 @@ final class ThemeExtensionRegistry
         $this->memberTabs = [];
         $this->topicFields = [];
         $this->topicSaves = [];
+        $this->replyGates = [];
+        $this->replySaves = [];
+        $this->topicDeletes = [];
         $this->adminPages = [];
         $this->adminGroup = null;
         $this->activation = [];
@@ -701,6 +717,21 @@ final class ThemeExtensionApi
     public function topicSave(callable $handler): void
     {
         $this->registry->topicSaves[] = $handler;
+    }
+
+    public function replyGate(callable $handler): void
+    {
+        $this->registry->replyGates[] = $handler;
+    }
+
+    public function replySaved(callable $handler): void
+    {
+        $this->registry->replySaves[] = $handler;
+    }
+
+    public function topicsDeleted(callable $handler): void
+    {
+        $this->registry->topicDeletes[] = $handler;
     }
 
     public function activate(callable $handler): void
@@ -901,6 +932,49 @@ function theme_extension_topic_save(string $mode, int $topicId, int $postId, arr
     $registry = theme_extension_registry();
     if ($registry->loadedTheme === null) return;
     foreach ($registry->topicSaves as $handler) $handler($mode, $topicId, $postId, $input, $user);
+}
+
+/**
+ * Themes may veto a reply before anything is written; a handler that throws
+ * (for example fail(403, ...)) aborts the submission.
+ */
+function theme_extension_reply_gate(array $user, array $topic): void
+{
+    $registry = theme_extension_registry();
+    if ($registry->loadedTheme === null) return;
+    foreach ($registry->replyGates as $handler) $handler($user, $topic);
+}
+
+/**
+ * Themes may react to a reply once it is committed. A failing handler is
+ * logged and never turns a saved reply into an error.
+ */
+function theme_extension_reply_saved(array $user, array $topic, int $postId): void
+{
+    $registry = theme_extension_registry();
+    if ($registry->loadedTheme === null) return;
+    foreach ($registry->replySaves as $handler) {
+        try {
+            $handler($user, $topic, $postId);
+        } catch (Throwable $error) {
+            error_log('theme reply saved handler failed: '.$error->getMessage());
+        }
+    }
+}
+
+function theme_extension_topics_deleted(array $topicIds): void
+{
+    $registry = theme_extension_registry();
+    if ($registry->loadedTheme === null || !$registry->topicDeletes) return;
+    $topicIds = array_values(array_unique(array_filter(array_map('intval', $topicIds), static fn(int $id): bool => $id > 0)));
+    if (!$topicIds) return;
+    foreach ($registry->topicDeletes as $handler) {
+        try {
+            $handler($topicIds);
+        } catch (Throwable $error) {
+            error_log('theme topics deleted handler failed: '.$error->getMessage());
+        }
+    }
 }
 
 function theme_extension_render_view(string $view, array $variables): string

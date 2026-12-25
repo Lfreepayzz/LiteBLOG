@@ -106,13 +106,13 @@ final class CoreReadRepository
     public function topic(int $id): ?array
     {
         if ($id < 1) return null;
-        $row = h('SELECT t.id,t.category_id,t.user_id,t.title,t.reply_count,t.view_count,t.created_at,t.last_post_at,c.title AS category,u.username FROM topics t JOIN categories c ON c.id=t.category_id JOIN users u ON u.id=t.user_id WHERE t.id=? AND t.status="normal" AND c.is_visible=1', [$id])->fetch();
+        $row = h('SELECT t.id,t.category_id,t.user_id,t.title,t.reply_count,t.view_count,t.created_at,t.last_post_at,c.title AS category,u.username,u.display_name FROM topics t JOIN categories c ON c.id=t.category_id JOIN users u ON u.id=t.user_id WHERE t.id=? AND t.status="normal" AND c.is_visible=1', [$id])->fetch();
         return is_array($row) ? $row : null;
     }
     public function topics(int $limit = 20, ?int $afterId = null): array
     {
         $limit = max(1, min(100, $limit));
-        $sql = 'SELECT t.id,t.category_id,t.user_id,t.title,t.reply_count,t.view_count,t.created_at,t.last_post_at,c.title AS category,u.username FROM topics t JOIN categories c ON c.id=t.category_id JOIN users u ON u.id=t.user_id WHERE t.status="normal" AND c.is_visible=1';
+        $sql = 'SELECT t.id,t.category_id,t.user_id,t.title,t.reply_count,t.view_count,t.created_at,t.last_post_at,c.title AS category,u.username,u.display_name FROM topics t JOIN categories c ON c.id=t.category_id JOIN users u ON u.id=t.user_id WHERE t.status="normal" AND c.is_visible=1';
         $args = [];
         if ($afterId !== null && $afterId > 0) { $sql .= ' AND t.id<?'; $args[] = $afterId; }
         return h($sql.' ORDER BY t.id DESC LIMIT '.$limit, $args)->fetchAll();
@@ -120,7 +120,7 @@ final class CoreReadRepository
     public function user(string $username): ?array
     {
         if ($username === '') return null;
-        $row = h('SELECT id,username,points,bio,avatar_path,created_at FROM users WHERE username=? AND status="active"', [$username])->fetch();
+        $row = h('SELECT id,username,display_name,points,bio,avatar_path,created_at FROM users WHERE username=? AND status="active"', [$username])->fetch();
         return is_array($row) ? $row : null;
     }
     public function category(int $id): ?array

@@ -346,7 +346,7 @@ $siteName = $c['site'] ?? 'LiteBBS';
     <a class="admin-back" href="/">访问主页</a>
     <?php if (($user['role'] ?? null) === 'admin'): ?>
         <details class="admin-account">
-            <summary><span>你好，<?=e($user['username'])?></span></summary>
+            <summary><span>你好，<?=e(user_display_name($user))?></span></summary>
             <div class="admin-account-menu">
                 <a href="/me">个人中心</a>
                 <form method="post" action="/logout">
@@ -461,7 +461,7 @@ if (is_dir(dirname($maintenance)) && (!is_file($maintenance) || filemtime($maint
 $stats = cached('admin:dashboard:stats:'.cache_version('admin-dashboard'), 30, static function (): array {
     return h('SELECT (SELECT COUNT(*) FROM users) users,(SELECT COUNT(*) FROM topics WHERE status="normal") topics,(SELECT COALESCE(SUM(reply_count),0) FROM topics WHERE status="normal") replies,(SELECT COUNT(*) FROM market_submissions WHERE status="pending") pending_extensions')->fetch() ?: [];
 });
-$recent = h('SELECT t.id,t.title,t.status,t.is_pinned,t.is_locked,t.last_post_at,u.username FROM topics t JOIN users u ON u.id=t.user_id WHERE t.status="normal" ORDER BY t.id DESC LIMIT 8')->fetchAll();
+$recent = h('SELECT t.id,t.title,t.status,t.is_pinned,t.is_locked,t.last_post_at,u.username,u.display_name FROM topics t JOIN users u ON u.id=t.user_id WHERE t.status="normal" ORDER BY t.id DESC LIMIT 8')->fetchAll();
 $cards = [
     '注册用户' => (int)$stats['users'],
     '公开主题' => (int)$stats['topics'],
@@ -475,7 +475,7 @@ if (!$recent) $body .= '<p class="admin-intro">目前还没有主题。请先在
 foreach ($recent as $topic) {
     $id = (int)$topic['id'];
     $status = $topic['status'] === 'normal' ? '公开' : '已删除';
-    $body .= '<article class="dashboard-topic"><div><a href="/t/'.$id.'">'.e($topic['title']).'</a><p>'.e($topic['username']).' · '.e($topic['last_post_at']).' · '.$status.($topic['is_pinned'] ? ' · 置顶' : '').($topic['is_locked'] ? ' · 已锁定' : '').'</p></div><div class="dashboard-actions">';
+    $body .= '<article class="dashboard-topic"><div><a href="/t/'.$id.'">'.e($topic['title']).'</a><p>'.e(user_display_name($topic)).' · '.e($topic['last_post_at']).' · '.$status.($topic['is_pinned'] ? ' · 置顶' : '').($topic['is_locked'] ? ' · 已锁定' : '').'</p></div><div class="dashboard-actions">';
     $actions = [
         [$topic['is_pinned'] ? 'unpin' : 'pin', $topic['is_pinned'] ? '取消置顶' : '置顶'],
         [$topic['is_locked'] ? 'unlock' : 'lock', $topic['is_locked'] ? '解锁' : '锁定'],
@@ -594,7 +594,7 @@ foreach ($rows as $row) {
     $meta = json_decode((string)$row['metadata_json'], true);
     $summary = is_array($meta) ? implode('、', array_map(static fn($key) => preg_match('/^[a-z_.-]{1,32}$/i', (string)$key) ? (string)$key : 'field', array_slice(array_keys($meta), 0, 8))) : '';
     $target = e($row['target_type']).((int)($row['target_id'] ?? 0) > 0 ? ' #'.(int)$row['target_id'] : '');
-    $body .= '<article class="audit-entry"><div class="audit-entry-id">#'.(int)$row['id'].'</div><div class="audit-entry-main"><strong>'.e($row['action']).'</strong><p>对象 '.$target.' <span>·</span> 操作人 #'.(int)($row['actor_id'] ?? 0).($summary !== '' ? ' <span>·</span> 字段 '.$summary : '').'</p></div><time datetime="'.e($row['created_at']).'">'.e($row['created_at']).'</time></article>';
+    $body .= '<article class="audit-entry"><div class="audit-entry-id">#'.(int)$row['id'].'</div><div class="audit-entry-main"><strong>'.e($row['action']).'</strong><p>对象 '.$target.' <span>·</span> 操作人 UID '.(int)($row['actor_id'] ?? 0).($summary !== '' ? ' <span>·</span> 字段 '.$summary : '').'</p></div><time datetime="'.e($row['created_at']).'">'.e($row['created_at']).'</time></article>';
 }
 $body .= '</section>';
 if (count($rows) === 100) $body .= '<p class="audit-more"><a href="/admin/audit?before='.(int)end($rows)['id'].'">加载更早的记录</a></p>';
@@ -742,7 +742,7 @@ $queues = ['open'=>'待处理','reviewed'=>'已处理','dismissed'=>'已驳回']
 $queue = $request->query['status'] ?? 'open';
 if (!is_string($queue) || !isset($queues[$queue])) fail(400, '举报状态无效');
 $before = admin_before_cursor($request->query);
-$rows = h('SELECT r.*,u.username reporter,p.topic_id target_topic_id,target_user.username target_username
+$rows = h('SELECT r.*,u.username reporter,u.display_name reporter_display_name,p.topic_id target_topic_id,target_user.username target_username
     FROM (SELECT id FROM reports WHERE status=?'.($before === null ? '' : ' AND id<CAST(? AS UNSIGNED)').' ORDER BY id DESC LIMIT 101) batch
     JOIN reports r ON r.id=batch.id
     JOIN users u ON u.id=r.reporter_id
@@ -754,7 +754,7 @@ $rows = h('SELECT r.*,u.username reporter,p.topic_id target_topic_id,target_user
 foreach ($rows as $row) {
     $targetPath=match($row['target_type']){'topic'=>'/t/'.(int)$row['target_id'],'post'=>((int)($row['target_topic_id']??0)?'/t/'.(int)$row['target_topic_id'].'#p'.(int)$row['target_id']:''),'user'=>((string)($row['target_username']??'')!==''?'/u/'.rawurlencode((string)$row['target_username']):''),default=>''};
     $targetLink=$targetPath!==''?' <a href="'.e($targetPath).'">查看目标</a>':'';
-    $body .= '<article class="adminrow"><strong>#'.(int)$row['id'].' '.e($row['target_type']).' #'.(int)$row['target_id'].'</strong><p>'.e($row['reason']).' · 举报人 '.e($row['reporter']).' · '.e($row['created_at']).' · 状态 '.e($row['status']).$targetLink.'</p><div class="dashboard-actions">';
+    $body .= '<article class="adminrow"><strong>#'.(int)$row['id'].' '.e($row['target_type']).' #'.(int)$row['target_id'].'</strong><p>'.e($row['reason']).' · 举报人 '.e(user_display_name($row, 'reporter', 'reporter_display_name')).' · '.e($row['created_at']).' · 状态 '.e($row['status']).$targetLink.'</p><div class="dashboard-actions">';
     if ($row['status'] === 'open') foreach (['reviewed'=>'标记已处理','dismissed'=>'驳回','remove_target'=>'移除违规目标'] as $status=>$label) $body .= '<form method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="id" value="'.(int)$row['id'].'"><input type="hidden" name="status" value="'.$status.'"><button>'.e($label).'</button></form>';
     $body .= '</div></article>';
 }
@@ -818,7 +818,7 @@ function handle_admin_market_review(\LiteBBS\Framework\Request $request): void
     if (!is_string($queue) || !isset($queues[$queue])) fail(400, '审核状态无效');
     $before = admin_before_cursor($query);
     $rows = h('SELECT m.id,m.title,m.kind,m.package_name,m.version,m.summary,m.manifest_json,m.sha256,
-        m.status,m.review_note,u.username,r.username AS reviewer_name
+        m.status,m.review_note,u.username,u.display_name,r.username AS reviewer_name,r.display_name AS reviewer_display_name
         FROM (SELECT id FROM market_submissions WHERE status=?'.($before === null ? '' : ' AND id<CAST(? AS UNSIGNED)').' ORDER BY id DESC LIMIT 101) batch
         JOIN market_submissions m ON m.id=batch.id
         JOIN users u ON u.id=m.user_id
@@ -829,7 +829,7 @@ function handle_admin_market_review(\LiteBBS\Framework\Request $request): void
     foreach ($rows as $r) {
         $manifest = json_decode((string)$r['manifest_json'], true);
         $basics = is_array($manifest) ? ' · 清单版本 '.e((string)($manifest['version'] ?? '')).' · 清单 ID '.e((string)($manifest['id'] ?? $manifest['name'] ?? '')) : '';
-        $body .= '<section class="market-review"><h2>'.e($r['title']).' <small>'.e($r['kind']).' · '.e($r['package_name']).' · '.e($r['version']).'</small></h2><p>'.e($r['summary']).$basics.' · 提交者 '.e($r['username']).' · SHA-256 <code>'.e($r['sha256']).'</code></p><p>状态：'.e($r['status']).' · 审核人：'.e((string)($r['reviewer_name'] ?? '')).' '.e($r['review_note']).'</p>';
+        $body .= '<section class="market-review"><h2>'.e($r['title']).' <small>'.e($r['kind']).' · '.e($r['package_name']).' · '.e($r['version']).'</small></h2><p>'.e($r['summary']).$basics.' · 提交者 '.e(user_display_name($r)).' · SHA-256 <code>'.e($r['sha256']).'</code></p><p>状态：'.e($r['status']).' · 审核人：'.e(user_display_name($r, 'reviewer_name', 'reviewer_display_name')).' '.e($r['review_note']).'</p>';
         foreach ((['pending'=>['approved'=>'审核通过', 'rejected'=>'拒绝'], 'approved'=>['revoked'=>'撤销公开']][$r['status']] ?? []) as $st=>$label) $body .= '<form method="post" class="inline"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="id" value="'.(int)$r['id'].'"><input type="hidden" name="status" value="'.$st.'"><input name="review_note" maxlength="500" placeholder="审核说明"><button>'.$label.'</button></form>';
         $body .= '</section>';
     }
@@ -1196,60 +1196,81 @@ return;
 // ===== admin-users-settings.php =====
 function admin_invalidate_content_caches(array $topicIds, array $categoryIds, array $keys): void
 {
-    // Topic pages expire within two minutes; bump the newest keys and let the
-    // long tail age out so bulk edits of prolific accounts stay fast.
-    $topicIds = array_values(array_unique(array_filter(array_map('intval', $topicIds), static fn(int $id): bool => $id > 0)));
-    rsort($topicIds);
-    foreach (array_slice($topicIds, 0, 200) as $topicId) $keys[] = 'topic:'.$topicId;
-    foreach (array_unique(array_map('intval', $categoryIds)) as $categoryId) {
-        if ($categoryId < 1) continue;
-        $keys[] = 'category-feed:'.$categoryId;
-        $keys[] = 'category-topics:'.$categoryId;
+    invalidate_content_caches($topicIds, $categoryIds, $keys);
+}
+
+function admin_delete_user_avatar(int $id, int $actorId): void
+{
+    if ($id < 1) fail(400, '用户操作无效');
+    $old = '';
+    \LiteBBS\Application\transaction_manager()->run(static function () use ($id, $actorId, &$old): void {
+        $current = h('SELECT avatar_path FROM users WHERE id=? FOR UPDATE', [$id])->fetchColumn();
+        if ($current === false) fail(404, '用户不存在');
+        $old = (string)$current;
+        if ($old === '') return;
+        h('UPDATE users SET avatar_path=NULL WHERE id=?', [$id]);
+        audit('user.avatar.deleted', 'user', $id, ['actor_id' => $actorId]);
+    });
+    if ($old !== '') {
+        $name = basename($old);
+        if ($name !== '' && $name !== '.' && $name !== '..') {
+            $path = LITEBBS_ROOT.'/uploads/avatars/'.$name;
+            if (is_file($path) && !@unlink($path)) error_log('Avatar deletion: file cleanup failed');
+        }
     }
-    invalidate_many($keys);
+    invalidate('users');
+    invalidate('profile-user:'.$id);
 }
 
 function admin_update_user(int $id, array $post, int $actorId): void
 {
     $username = trim((string)($post['username'] ?? ''));
+    $displayName = trim((string)($post['display_name'] ?? ''));
     $email = trim((string)($post['email'] ?? ''));
     $role = (string)($post['role'] ?? '');
     $status = (string)($post['status'] ?? '');
     $developer = (string)($post['is_developer'] ?? '0') === '1' ? 1 : 0;
     $points = filter_var((string)($post['points'] ?? ''), FILTER_VALIDATE_INT, ['options'=>['min_range'=>-999999999,'max_range'=>999999999]]);
     $password = (string)($post['password'] ?? '');
-    if ($id < 1 || $id === $actorId) fail(400, '用户操作无效');
-    if (preg_match('/\A[\pL\pN_-]{3,32}\z/u', $username) !== 1 || !filter_var($email, FILTER_VALIDATE_EMAIL) || $points === false || !in_array($role, ['member','moderator','admin'], true) || !in_array($status, ['active','disabled'], true)) fail(400, '用户信息无效');
+    $self = $id === $actorId;
+    if ($id < 1) fail(400, '用户操作无效');
+    if (text_length($username) < 3 || text_length($username) > 32 || ($displayName !== '' && preg_match('/\A[\pL\pN _-]{2,32}\z/u', $displayName) !== 1) || !filter_var($email, FILTER_VALIDATE_EMAIL) || $points === false || (!$self && (!in_array($role, ['member','moderator','admin'], true) || !in_array($status, ['active','disabled'], true)))) fail(400, '用户信息无效');
     if ($password !== '' && !\LiteBBS\Application\PasswordPolicy::accepts($password)) fail(400, '密码需为 6 至 12 个字符');
     $usernameChanged = false;
-    (new AdminUserRoleService())->run(static function (array $activeAdmins) use ($id, $actorId, $username, $email, $role, $status, $developer, $points, $password, &$usernameChanged): void {
-        $target = h('SELECT id,username,role,status,points FROM users WHERE id=? FOR UPDATE', [$id])->fetch();
+    $displayNameChanged = false;
+    (new AdminUserRoleService())->run(static function (array $activeAdmins) use ($id, $actorId, $self, $username, $displayName, $email, $role, $status, $developer, $points, $password, &$usernameChanged, &$displayNameChanged): void {
+        $target = h('SELECT id,username,display_name,role,status,points FROM users WHERE id=? FOR UPDATE', [$id])->fetch();
         if (!$target) fail(404, '用户不存在');
+        $accountChanged = (string)$target['username'] !== $username;
+        if ($accountChanged && preg_match('/\A[A-Za-z0-9_-]{3,32}\z/', $username) !== 1) fail(400, '登录账号需为 3 至 32 位英文字母、数字、下划线或短横线');
+        // 自己的角色与状态始终沿用现值，避免把自己降权或停用后无法再进后台。
+        if ($self) { $role = (string)$target['role']; $status = (string)$target['status']; }
         $activeAdminCount = count($activeAdmins)
             - (int)($target['role'] === 'admin' && $target['status'] === 'active')
             + (int)($role === 'admin' && $status === 'active');
         if ($activeAdminCount < 1) fail(409, '至少必须保留一名启用中的管理员');
-        if (h('SELECT id FROM users WHERE id<>? AND (username=? OR email=?) LIMIT 1', [$id, $username, $email])->fetch()) fail(409, '用户名或邮箱已被使用');
+        if (h('SELECT id FROM users WHERE id<>? AND (username=? OR email=?) LIMIT 1', [$id, $username, $email])->fetch()) fail(409, '登录账号或邮箱已被使用');
         $delta = (int)$points - (int)$target['points'];
-        $usernameChanged = (string)$target['username'] !== $username;
-        $sql = 'UPDATE users SET username=?,email=?,role=?,status=?,is_developer=?,points=points+?'.($password !== '' ? ',password_hash=?' : '').' WHERE id=?';
-        $params = [$username, $email, $role, $status, $developer, $delta];
+        $usernameChanged = $accountChanged;
+        $displayNameChanged = trim((string)($target['display_name'] ?? '')) !== $displayName;
+        $sql = 'UPDATE users SET username=?,display_name=?,email=?,role=?,status=?,is_developer=?,points=points+?'.($password !== '' ? ',password_hash=?' : '').' WHERE id=?';
+        $params = [$username, $displayName, $email, $role, $status, $developer, $delta];
         if ($password !== '') $params[] = password_hash($password, defined('PASSWORD_ARGON2ID') ? PASSWORD_ARGON2ID : PASSWORD_BCRYPT);
         $params[] = $id;
         try {
             h($sql, $params);
         } catch (PDOException $error) {
-            if (\LiteBBS\Application\DuplicateAccountIdentity::matches($error) || ($error->errorInfo[0] ?? '') === '23000') fail(409, '用户名或邮箱已被使用');
+            if (\LiteBBS\Application\DuplicateAccountIdentity::matches($error) || ($error->errorInfo[0] ?? '') === '23000') fail(409, '登录账号或邮箱已被使用');
             throw $error;
         }
         if ($delta !== 0) h('INSERT INTO point_ledger(user_id,delta,reason,ref_type,ref_id,event_key,created_at) VALUES(?,?,?,?,?,?,UTC_TIMESTAMP(6))', [$id, $delta, '管理员调整积分', 'admin', $actorId, 'admin:points:'.$id.':'.bin2hex(random_bytes(8))]);
-        h('DELETE FROM sessions WHERE user_id=?', [$id]);
-        audit('user.updated', 'user', $id, ['username'=>$username,'email'=>$email,'role'=>$role,'status'=>$status,'is_developer'=>$developer,'points_delta'=>$delta,'password_reset'=>$password !== '']);
+        if (!$self) h('DELETE FROM sessions WHERE user_id=?', [$id]);
+        audit('user.updated', 'user', $id, ['username'=>$username,'display_name'=>$displayName,'email'=>$email,'role'=>$role,'status'=>$status,'is_developer'=>$developer,'points_delta'=>$delta,'password_reset'=>$password !== '']);
         extension_enqueue_async_event('user.updated', ['user_id'=>$id,'actor_id'=>$actorId,'role'=>$role,'status'=>$status,'is_developer'=>$developer]);
     });
     invalidate('users');
     invalidate('profile-user:'.$id);
-    if (!$usernameChanged) return;
+    if (!$usernameChanged && !$displayNameChanged) return;
     $topicIds = array_merge(
         array_map('intval', h('SELECT id FROM topics WHERE user_id=?', [$id])->fetchAll(PDO::FETCH_COLUMN)),
         array_map('intval', h('SELECT DISTINCT topic_id FROM posts WHERE user_id=?', [$id])->fetchAll(PDO::FETCH_COLUMN))
@@ -1275,7 +1296,7 @@ final class AdminUserDeletion
             $user = h('SELECT username,role,status,avatar_path FROM users WHERE id=? FOR UPDATE', [$this->id])->fetch();
             if (!$user) fail(404, '用户不存在');
             if ($user['role'] === 'admin' && $user['status'] === 'active' && count($activeAdmins) < 2) fail(409, '至少必须保留一名启用中的管理员');
-            $this->tables = array_flip(h('SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name IN ("cmx_topic_tags","permalink_aliases","plg_zip_remote_attachments_files","plg_zip_remote_attachments_grants")')->fetchAll(PDO::FETCH_COLUMN));
+            $this->tables = array_flip(h('SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name IN ("permalink_aliases","plg_zip_remote_attachments_files","plg_zip_remote_attachments_grants")')->fetchAll(PDO::FETCH_COLUMN));
             $this->files['uploads/avatars'][] = (string)$user['avatar_path'];
             $this->deleteContent();
             $this->deleteAccount();
@@ -1317,9 +1338,9 @@ final class AdminUserDeletion
             $this->reversePoints('topic', $ids, $marks);
             h('DELETE FROM notifications WHERE topic_id IN ('.$marks.')', $ids);
             h('DELETE FROM reports WHERE target_type="topic" AND target_id IN ('.$marks.')', $ids);
-            if (isset($this->tables['cmx_topic_tags'])) h('DELETE FROM cmx_topic_tags WHERE topic_id IN ('.$marks.')', $ids);
             if (isset($this->tables['permalink_aliases'])) h('DELETE FROM permalink_aliases WHERE kind="topic" AND target_id IN ('.$marks.')', $ids);
             h('DELETE FROM topics WHERE id IN ('.$marks.')', $ids);
+            theme_extension_topics_deleted($ids);
         }
         ksort($this->balances, SORT_NUMERIC);
         foreach ($this->balances as $uid => $delta) h('UPDATE users SET points=points-? WHERE id=?', [$delta, $uid]);
@@ -1508,7 +1529,20 @@ if ($method === 'POST') {
     require_post();
 
     if ($path === '/admin/users/edit') {
-        admin_update_user((int)($post['id'] ?? 0), $post, (int)$actor['id']);
+        $id = (int)($post['id'] ?? 0);
+        if (($post['action'] ?? '') === 'delete_avatar') {
+            if (!$id) fail(400, '用户操作无效');
+            if (empty($post['confirm_token'])) {
+                $target = h('SELECT username,display_name,avatar_path FROM users WHERE id=?', [$id])->fetch();
+                if (!$target) fail(404, '用户不存在');
+                if ((string)($target['avatar_path'] ?? '') === '') fail(400, '该用户没有可删除的头像');
+                confirmation_page('确认删除头像', '将删除用户“'.user_display_name($target).'”的当前头像，删除后恢复为名称首字母，且无法撤销。', 'user.avatar.delete', ['id'=>$id, 'action'=>'delete_avatar'], (string)$id);
+            }
+            require_confirmation('user.avatar.delete', (string)$id, (string)($post['confirm_token'] ?? ''));
+            admin_delete_user_avatar($id, (int)$actor['id']);
+            redirect('/admin/users/edit?id='.$id.'&avatar_deleted=1');
+        }
+        admin_update_user($id, $post, (int)$actor['id']);
         redirect('/admin/users?updated=1');
     }
 
@@ -1519,12 +1553,12 @@ if ($method === 'POST') {
             if (!$id) fail(400, '用户操作无效');
             if ($id === (int)$actor['id']) fail(400, '不能删除当前登录账户');
             if (empty($post['confirm_token'])) {
-                $target = h('SELECT username FROM users WHERE id=?', [$id])->fetch();
+                $target = h('SELECT username,display_name FROM users WHERE id=?', [$id])->fetch();
                 if (!$target) fail(404, '用户不存在');
                 $counts = h('SELECT (SELECT COUNT(*) FROM topics WHERE user_id=?) topics,
                     (SELECT COUNT(*) FROM posts p JOIN topics t ON t.id=p.topic_id WHERE p.user_id=? AND t.user_id<>?) replies,
                     (SELECT COUNT(*) FROM private_messages WHERE sender_id=? OR recipient_id=?) messages', [$id,$id,$id,$id,$id])->fetch();
-                $message = '将永久删除用户“'.$target['username'].'”及其 '.$counts['topics'].' 个主题（含其他人的全部跟帖）、在其他主题下的 '.$counts['replies'].' 条回复和 '.$counts['messages'].' 条私信。头像、附件、市场投稿、收藏、通知与积分记录也会清除。此操作无法撤销。';
+                $message = '将永久删除用户“'.user_display_name($target).'”（登录账号 '.$target['username'].'）及其 '.$counts['topics'].' 个主题（含其他人的全部跟帖）、在其他主题下的 '.$counts['replies'].' 条回复和 '.$counts['messages'].' 条私信。头像、附件、市场投稿、收藏、通知与积分记录也会清除。此操作无法撤销。';
                 confirmation_page('确认删除用户', $message, 'user.delete', ['id'=>$id, 'action'=>'delete'], (string)$id);
             }
             require_confirmation('user.delete', (string)$id, (string)($post['confirm_token'] ?? ''));
@@ -1597,25 +1631,37 @@ if ($method === 'POST') {
 
 if ($path === '/admin/users/edit') {
     $id = (int)($request->query['id'] ?? 0);
-    $target = h('SELECT id,username,email,role,status,is_developer,points,created_at FROM users WHERE id=?', [$id])->fetch();
+    $target = h('SELECT id,username,display_name,email,role,status,is_developer,points,avatar_path,created_at FROM users WHERE id=?', [$id])->fetch();
     if (!$target) fail(404, '用户不存在');
-    if ($id === (int)$actor['id']) fail(400, '当前登录账户请通过个人中心修改');
+    $self = $id === (int)$actor['id'];
+    $selfLock = $self ? ' disabled' : '';
     $stats = h('SELECT (SELECT COUNT(*) FROM topics WHERE user_id=?) topics,(SELECT COUNT(*) FROM posts WHERE user_id=?) posts,(SELECT COUNT(*) FROM private_messages WHERE sender_id=? OR recipient_id=?) messages', [$id, $id, $id, $id])->fetch() ?: [];
     $roles = ['member' => '成员', 'moderator' => '版主', 'admin' => '管理员'];
     $roleOptions = '';
     foreach ($roles as $role => $label) $roleOptions .= '<option value="'.$role.'"'.($target['role'] === $role ? ' selected' : '').'>'.$label.'</option>';
-    $body = '<p class="admin-intro">#'.$id.' · 注册于 '.e((string)$target['created_at']).' · '.(int)($stats['topics'] ?? 0).' 个主题 · '.(int)($stats['posts'] ?? 0).' 条回复 · '.(int)($stats['messages'] ?? 0).' 条私信</p>'
+    $avatarPath = (string)($target['avatar_path'] ?? '');
+    $avatarUrl = $avatarPath !== '' ? '/avatar/'.$id.'?v='.rawurlencode($avatarPath) : null;
+    $avatarField = '<div class="settings-avatar-row"><span>头像</span><div class="settings-avatar-control">'
+        .'<span class="settings-avatar-visual" aria-hidden="true">'.($avatarUrl !== null ? '<img src="'.e($avatarUrl).'" alt="">' : e(strtoupper(text_slice(user_display_name($target), 0, 1)))).'</span>'
+        .'<div class="settings-avatar-meta">'
+        .($avatarPath !== '' ? '<form method="post" action="/admin/users/edit"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="id" value="'.$id.'"><input type="hidden" name="action" value="delete_avatar"><button class="is-danger" type="submit">删除头像</button></form>' : '')
+        .'<small>'.($avatarPath !== '' ? '删除后恢复为名称首字母，且无法撤销。' : '尚未上传头像，当前显示名称首字母。').'</small>'
+        .'</div></div></div>';
+    $flash = ($request->query['avatar_deleted'] ?? '') === '1' ? '<p class="admin-flash" data-state="success" role="status">头像已删除。</p>' : '';
+    $body = $flash.'<p class="admin-intro">UID '.$id.' · 注册于 '.e((string)$target['created_at']).' · '.(int)($stats['topics'] ?? 0).' 个主题 · '.(int)($stats['posts'] ?? 0).' 条回复 · '.(int)($stats['messages'] ?? 0).' 条私信</p>'
         .'<form class="admin-settings-form" method="post" action="/admin/users/edit"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="id" value="'.$id.'">'
         .'<section class="settings-section"><h2>账号资料</h2><div class="settings-grid">'
-        .'<label>用户名<input name="username" value="'.e($target['username']).'" minlength="3" maxlength="32" required><small>3 至 32 个字符，仅限文字、数字、下划线和短横线。</small></label>'
+        .$avatarField
+        .'<label>用户名称<input name="display_name" maxlength="32" value="'.e((string)($target['display_name'] ?? '')).'"><small>2 至 32 个字符，可包含中文、字母、数字、空格、下划线或短横线；留空时显示登录账号。</small></label>'
+        .'<label>登录账号<input name="username" value="'.e($target['username']).'" minlength="3" maxlength="32" required><small>3 至 32 位英文字母、数字、下划线或短横线；用于登录和个人主页地址。</small></label>'
         .'<label>电子邮箱<input name="email" type="email" value="'.e($target['email']).'" maxlength="254" required></label>'
         .'<label>积分<input name="points" type="number" value="'.(int)$target['points'].'" min="-999999999" max="999999999" step="1" required><small>保存后会同时写入一条积分调整记录。</small></label>'
         .'</div></section>'
         .'<section class="settings-section"><h2>权限与安全</h2><div class="settings-grid">'
-        .'<label>角色<select name="role">'.$roleOptions.'</select></label>'
-        .'<label>状态<select name="status"><option value="active"'.($target['status'] === 'active' ? ' selected' : '').'>正常</option><option value="disabled"'.($target['status'] !== 'active' ? ' selected' : '').'>停用</option></select></label>'
+        .'<label>角色<select name="role"'.$selfLock.'>'.$roleOptions.'</select>'.($self ? '<small>当前账户的角色不能在此修改。</small>' : '').'</label>'
+        .'<label>状态<select name="status"'.$selfLock.'><option value="active"'.($target['status'] === 'active' ? ' selected' : '').'>正常</option><option value="disabled"'.($target['status'] !== 'active' ? ' selected' : '').'>停用</option></select>'.($self ? '<small>当前账户的状态不能在此修改。</small>' : '').'</label>'
         .'<label>开发者<select name="is_developer"><option value="0"'.((int)$target['is_developer'] !== 1 ? ' selected' : '').'>否</option><option value="1"'.((int)$target['is_developer'] === 1 ? ' selected' : '').'>是</option></select></label>'
-        .'<label>重置密码<input name="password" type="password" minlength="6" maxlength="12" autocomplete="new-password" placeholder="留空则保持不变"><small>6 至 12 个字符；修改后该用户需要重新登录。</small></label>'
+        .'<label>重置密码<input name="password" type="password" minlength="6" maxlength="12" autocomplete="new-password" placeholder="留空则保持不变"><small>6 至 12 个字符；'.($self ? '修改后下次登录需使用新密码。' : '修改后该用户需要重新登录。').'</small></label>'
         .'</div></section>'
         .'<div class="settings-actions"><a href="/admin/users">返回用户列表</a><button class="primary" type="submit">保存修改</button></div></form>';
     admin_page('编辑用户', $body);
@@ -1623,34 +1669,114 @@ if ($path === '/admin/users/edit') {
 }
 
 if ($path === '/admin/users') {
-    $users = h('SELECT id,username,email,role,status,is_developer,points FROM users ORDER BY id DESC LIMIT 100')->fetchAll();
+    // Keyset pagination (no OFFSET): numbered links carry adjacent id cursors.
+    $before = admin_before_cursor($request->query);
+    $page = $before === null ? 1 : min(1000000, max(2, (int)($request->query['page'] ?? 2)));
+    $rawQuery = $request->query['q'] ?? '';
+    $usersQuery = is_string($rawQuery) ? text_slice(trim($rawQuery), 0, 64) : '';
+    $pageSize = 20;
+    $window = 5;
+    $searchSql = '';
+    $searchParams = [];
+    if ($usersQuery !== '') {
+        $like = '%'.str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $usersQuery).'%';
+        $idMatch = ctype_digit($usersQuery) && strlen($usersQuery) <= 18 ? (int)$usersQuery : 0;
+        if ($idMatch > 0) {
+            $searchSql = '(id=? OR username LIKE ? ESCAPE \'!\' OR display_name LIKE ? ESCAPE \'!\' OR email LIKE ? ESCAPE \'!\')';
+            $searchParams = [$idMatch, $like, $like, $like];
+        } else {
+            $searchSql = '(username LIKE ? ESCAPE \'!\' OR display_name LIKE ? ESCAPE \'!\' OR email LIKE ? ESCAPE \'!\')';
+            $searchParams = [$like, $like, $like];
+        }
+    }
+    $where = [];
+    $params = [];
+    if ($before !== null) {
+        $where[] = 'id<CAST(? AS UNSIGNED)';
+        $params[] = $before;
+    }
+    if ($searchSql !== '') {
+        $where[] = $searchSql;
+        array_push($params, ...$searchParams);
+    }
+    $users = h('SELECT id,username,display_name,email,role,status,is_developer,points,register_ip,last_login_at,created_at,'
+        .'(SELECT COUNT(*) FROM topics WHERE topics.user_id=users.id) AS topics_count,'
+        .'(SELECT COUNT(*) FROM posts WHERE posts.user_id=users.id) AS posts_count '
+        .'FROM users'.($where ? ' WHERE '.implode(' AND ', $where) : '').' ORDER BY id DESC LIMIT '.($pageSize + 1),
+        $params)->fetchAll();
+    $hasOlder = count($users) > $pageSize;
+    if ($hasOlder) array_pop($users);
+    $firstId = $users ? (int)$users[0]['id'] : 0;
+    $lastId = $users ? (int)$users[count($users) - 1]['id'] : 0;
+
+    $anchors = [1 => null];
+    if ($page > 1) $anchors[$page] = $before;
+    if ($page > 1 && $firstId > 0) {
+        $newer = h('SELECT id FROM users WHERE '.($searchSql !== '' ? $searchSql.' AND ' : '').'id>CAST(? AS UNSIGNED) ORDER BY id ASC LIMIT '.($pageSize * $window), [...$searchParams, $firstId])->fetchAll(PDO::FETCH_COLUMN);
+        foreach (array_chunk($newer, $pageSize) as $index => $chunk) {
+            $number = $page - 1 - $index;
+            if ($number < 2) break;
+            $anchors[$number] = (int)$chunk[count($chunk) - 1] + 1;
+        }
+    }
+    if ($hasOlder && $lastId > 0) {
+        $older = h('SELECT id FROM users WHERE '.($searchSql !== '' ? $searchSql.' AND ' : '').'id<CAST(? AS UNSIGNED) ORDER BY id DESC LIMIT '.($pageSize * $window), [...$searchParams, $lastId])->fetchAll(PDO::FETCH_COLUMN);
+        foreach (array_chunk($older, $pageSize) as $index => $chunk) {
+            $anchors[$page + 1 + $index] = (int)$chunk[0] + 1;
+        }
+    }
+    ksort($anchors);
+    $link = static fn(int $number, ?int $cursor): string => '/admin/users?'.($usersQuery !== '' ? 'q='.rawurlencode($usersQuery).'&amp;' : '').'page='.$number.($cursor === null ? '' : '&amp;before='.$cursor);
+    $pagination = '<nav class="dashboard-actions admin-user-pagination" aria-label="用户分页">';
+    if ($page > 1 && array_key_exists($page - 1, $anchors)) $pagination .= '<a rel="prev" href="'.$link($page - 1, $anchors[$page - 1]).'">上一页</a> ';
+    $previousNumber = 0;
+    foreach ($anchors as $number => $cursor) {
+        if ($previousNumber > 0 && $number > $previousNumber + 1) $pagination .= '<span aria-hidden="true">…</span> ';
+        $pagination .= $number === $page
+            ? '<span aria-current="page">'.$number.'</span> '
+            : '<a href="'.$link($number, $cursor).'">'.$number.'</a> ';
+        $previousNumber = $number;
+    }
+    if ($hasOlder && $lastId > 0) $pagination .= '<a rel="next" href="'.$link($page + 1, $lastId).'">下一页</a>';
+    $pagination .= '</nav>';
+
     $roles = ['member' => '成员', 'moderator' => '版主', 'admin' => '管理员'];
     $flash = '';
     if (($request->query['deleted'] ?? '') !== '' && is_string($request->query['deleted'])) $flash = '<p class="admin-flash" data-state="success" role="status">用户及其内容、附件和个人数据已永久删除。</p>';
     elseif (($request->query['updated'] ?? '') !== '' && is_string($request->query['updated'])) $flash = '<p class="admin-flash" data-state="success" role="status">用户资料已更新。</p>';
-    $body = $flash.'<div class="admin-list-toolbar"><p>通过“编辑”调整资料、角色与状态；删除会永久清除用户、其主题/回复、附件及关联数据。</p><span>显示 '.count($users).' 位用户</span></div>'
-        .'<div class="admin-table-scroll"><table class="admin-records admin-user-list" role="table" aria-label="用户列表"><thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">用户名</th><th scope="col" role="columnheader">电子邮箱</th><th scope="col" role="columnheader">积分</th><th scope="col" role="columnheader">账户权限</th><th scope="col" role="columnheader">操作</th></tr></thead><tbody role="rowgroup">';
-    if (!$users) $body .= '<tr role="row"><td role="cell" colspan="5" class="admin-record-empty">目前还没有注册用户。</td></tr>';
+    $searchBar = '<form class="admin-user-search" method="get" action="/admin/users"><input type="search" name="q" value="'.e($usersQuery).'" maxlength="64" placeholder="用户名 / 昵称 / 邮箱 / UID"><button type="submit">搜索</button>'.($usersQuery !== '' ? '<a href="/admin/users">清除搜索</a>' : '').'</form>';
+    $body = $flash.'<div class="admin-list-toolbar admin-user-toolbar"><p>通过“编辑”调整资料、角色与状态；删除会永久清除用户、其主题/回复、附件及关联数据。</p><div class="admin-user-toolbar-side">'.$searchBar.'<span>第 '.$page.' 页 · 显示 '.count($users).' 位用户</span></div></div>'
+        .'<div class="admin-table-scroll"><table class="admin-records admin-user-list" role="table" aria-label="用户列表"><thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">用户名</th><th scope="col" role="columnheader">电子邮箱</th><th scope="col" role="columnheader">积分</th><th scope="col" role="columnheader">注册IP</th><th scope="col" role="columnheader">注册时间</th><th scope="col" role="columnheader">最新登录时间</th><th scope="col" role="columnheader">文章数量</th><th scope="col" role="columnheader">回复数量</th><th scope="col" role="columnheader">账户权限</th><th scope="col" role="columnheader">操作</th></tr></thead><tbody role="rowgroup">';
+    if (!$users) $body .= '<tr role="row"><td role="cell" colspan="10" class="admin-record-empty">'.($usersQuery !== '' ? '没有找到匹配的用户。' : '目前还没有注册用户。').'</td></tr>';
     foreach ($users as $row) {
         $id = (int)$row['id'];
         $self = $id === (int)$actor['id'];
         $roleLabel = $roles[$row['role']] ?? '成员';
+        $registerIp = trim((string)($row['register_ip'] ?? ''));
+        $createdAt = (string)$row['created_at'];
+        $lastLoginAt = trim((string)($row['last_login_at'] ?? ''));
+        $topicsCount = (int)($row['topics_count'] ?? 0);
+        $repliesCount = max(0, (int)($row['posts_count'] ?? 0) - $topicsCount);
         $stateBadges = '<span class="admin-record-state'.($row['role'] === 'admin' ? ' is-blue' : '').'">'.$roleLabel.'</span>'
             .($row['status'] === 'active' ? '<span class="admin-record-state">正常</span>' : '<span class="admin-record-state is-off">已停用</span>')
             .((int)$row['is_developer'] === 1 ? '<span class="admin-record-state">开发者</span>' : '');
-        $body .= '<tr role="row"><th scope="row" role="rowheader"><div class="admin-user-identity"><span class="admin-user-avatar" aria-hidden="true">'.e(strtoupper(text_slice((string)$row['username'], 0, 1))).'</span><div class="admin-user-name"><a class="admin-record-title" href="/u/'.rawurlencode((string)$row['username']).'">'.e($row['username']).'</a><span class="admin-record-meta">#'.$id.($self ? ' · 当前账户' : '').'</span></div></div></th>'
+        $body .= '<tr role="row"><th scope="row" role="rowheader"><div class="admin-user-identity"><span class="admin-user-avatar" aria-hidden="true">'.e(strtoupper(text_slice(user_display_name($row), 0, 1))).'</span><div class="admin-user-name"><a class="admin-record-title" href="/u/'.rawurlencode((string)$row['username']).'">'.e(user_display_name($row)).'</a><span class="admin-record-meta">@'.e($row['username']).' · UID '.$id.($self ? ' · 当前账户' : '').'</span></div></div></th>'
             .'<td role="cell" class="admin-user-email" title="'.e($row['email']).'"><span class="admin-mobile-label">邮箱 </span>'.e($row['email']).'</td>'
             .'<td role="cell" class="admin-user-points"><span class="admin-mobile-label">积分 </span>'.(int)$row['points'].'</td>'
+            .'<td role="cell" class="admin-user-register-ip" title="'.e($registerIp !== '' ? $registerIp : '升级前注册的用户未记录注册 IP').'"><span class="admin-mobile-label">注册IP </span>'.($registerIp !== '' ? e($registerIp) : '—').'</td>'
+            .'<td role="cell" class="admin-user-registered" title="'.e($createdAt).'"><span class="admin-mobile-label">注册时间 </span>'.e($createdAt !== '' ? substr($createdAt, 0, 19) : '—').'</td>'
+            .'<td role="cell" class="admin-user-last-login" title="'.e($lastLoginAt !== '' ? $lastLoginAt : '升级后登录时记录').'"><span class="admin-mobile-label">最新登录时间 </span>'.e($lastLoginAt !== '' ? substr($lastLoginAt, 0, 19) : '—').'</td>'
+            .'<td role="cell" class="admin-user-topics"><span class="admin-mobile-label">文章数量 </span>'.$topicsCount.'</td>'
+            .'<td role="cell" class="admin-user-replies"><span class="admin-mobile-label">回复数量 </span>'.$repliesCount.'</td>'
             .'<td role="cell" class="admin-user-access">'.$stateBadges.'</td>'
             .'<td role="cell" class="admin-user-actions">';
-        if ($self) {
-            $body .= '<span class="admin-record-meta">当前账户</span>';
-        } else {
-            $body .= '<a class="admin-secondary" href="/admin/users/edit?id='.$id.'">编辑</a><form method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="id" value="'.$id.'"><input type="hidden" name="action" value="delete"><button class="is-danger" type="submit">删除</button></form>';
+        $body .= '<a class="admin-secondary" href="/admin/users/edit?id='.$id.'">编辑</a>';
+        if (!$self) {
+            $body .= '<form method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="id" value="'.$id.'"><input type="hidden" name="action" value="delete"><button class="is-danger" type="submit">删除</button></form>';
         }
         $body .= '</td></tr>';
     }
-    $body .= '</tbody></table></div>';
+    $body .= '</tbody></table></div>'.$pagination;
     admin_page('用户管理', $body);
     return;
 }

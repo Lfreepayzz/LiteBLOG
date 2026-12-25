@@ -8,12 +8,19 @@
 .admin-records tbody tr:hover { background: #fafbfd; }
 .admin-topic-list th:first-child { width: 65%; }
 .admin-table-scroll { overflow-x: auto; }
-.admin-user-list { table-layout: fixed; }
-.admin-user-list th:nth-child(1) { width: 230px; }
-.admin-user-list th:nth-child(2) { width: auto; }
-.admin-user-list th:nth-child(3) { width: 84px; }
-.admin-user-list th:nth-child(4) { width: 220px; }
-.admin-user-list th:last-child { width: 128px; }
+.admin-user-list { table-layout: fixed; min-width: 1276px; }
+.admin-user-list th:nth-child(1) { width: 190px; }
+.admin-user-list th:nth-child(2) { width: 150px; }
+.admin-user-list th:nth-child(3) { width: 58px; }
+.admin-user-list th:nth-child(4) { width: 112px; }
+.admin-user-list th:nth-child(5) { width: 158px; }
+.admin-user-list th:nth-child(6) { width: 158px; }
+.admin-user-list th:nth-child(7) { width: 76px; }
+.admin-user-list th:nth-child(8) { width: 76px; }
+.admin-user-list th:nth-child(9) { width: 176px; }
+.admin-user-list th:last-child { width: 120px; }
+.admin-user-list :is(.admin-user-register-ip, .admin-user-registered, .admin-user-last-login, .admin-user-topics, .admin-user-replies) { color: #55627a; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.admin-user-list :is(.admin-user-registered, .admin-user-last-login) { font-size: 12px; white-space: nowrap; }
 .admin-flash { margin: 0 0 14px; padding: 10px 14px; border: 1px solid #d9e1fb; border-radius: 10px; background: var(--accent-soft); color: var(--fg); font-size: 13px; }
 .admin-user-email { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .admin-user-actions { display: flex; align-items: center; flex-wrap: nowrap; gap: 6px; }
@@ -39,21 +46,37 @@
 .admin-user-name .admin-record-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .admin-user-identity .admin-record-meta { display: block; }
 .admin-user-avatar { display: grid; flex: 0 0 34px; place-items: center; height: 34px; border-radius: 50%; background: var(--accent-soft); color: var(--accent-dark); font-weight: 650; }
+.admin-user-toolbar { align-items: center; }
+.admin-user-toolbar p { flex: 1 1 320px; margin: 0; }
+.admin-user-toolbar-side { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px 12px; margin-left: auto; }
+.admin-user-search { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; margin: 0; }
+.admin-user-search input[type="search"] { flex: 0 1 240px; width: 240px; max-width: 100%; }
+.admin-user-search a { display: inline-flex; align-items: center; min-height: 38px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--link); font-size: 12.5px; text-decoration: none; }
+.admin-user-search a:hover { border-color: #a3b5ea; }
+.admin-user-pagination { align-items: center; justify-content: flex-end; margin-top: 12px; }
+.admin-user-pagination a, .admin-user-pagination span[aria-current] { display: inline-flex; align-items: center; justify-content: center; min-width: 32px; height: 32px; padding: 0 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--card); color: var(--fg); font-size: 12.5px; text-decoration: none; }
+.admin-user-pagination a:hover { border-color: #a3b5ea; color: var(--link); }
+.admin-user-pagination span[aria-current] { border-color: var(--accent); background: var(--accent); color: var(--afg); font-weight: 600; }
 .admin-mobile-label { display: none; }
 
 @media (max-width: 760px) {
     .admin-records, .admin-records tbody { display: block; }
+    .admin-user-list { min-width: 0; }
+    .admin-user-list :is(.admin-user-register-ip, .admin-user-registered, .admin-user-last-login, .admin-user-topics, .admin-user-replies) { display: none; }
     .admin-records thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
     .admin-records tbody tr { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; padding: 12px; }
     .admin-records tbody :is(th, td) { padding: 3px 0; }
     .admin-records tbody th:first-child { flex: 1 0 100%; width: auto; min-width: 0; }
     .admin-record-empty { width: 100%; }
     .admin-user-email { order: 1; flex: 1 0 100%; min-width: 0; white-space: normal; }
-    .admin-user-points { order: 2; width: auto; padding-top: 8px; }
-    .admin-user-access { order: 3; flex: 1 1 auto; padding-top: 8px; }
-    .admin-user-actions { order: 3; flex: 0 0 auto; width: auto; padding-top: 8px; }
+    .admin-user-points { order: 3; width: auto; padding-top: 8px; }
+    .admin-user-access { order: 4; flex: 1 1 auto; padding-top: 8px; }
+    .admin-user-actions { order: 4; flex: 0 0 auto; width: auto; padding-top: 8px; }
     .admin-mobile-label { display: inline; }
     .admin-user-name .admin-record-title { white-space: normal; }
+    .admin-user-toolbar-side { width: 100%; justify-content: flex-start; margin-left: 0; }
+    .admin-user-search { flex: 1 1 100%; flex-wrap: wrap; }
+    .admin-user-search input[type="search"] { flex: 1 1 200px; width: auto; }
     .admin-content .admin-record-actions button { min-height: 36px; }
     .admin-content .admin-user-actions .admin-secondary, .admin-content .admin-user-actions button { min-height: 38px; }
 }

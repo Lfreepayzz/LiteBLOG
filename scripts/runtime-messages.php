@@ -65,7 +65,8 @@ final class MemberNavigation
 
     public static function start(string $activeTab, array $user, array $tabs, ?array &$models = null): string
     {
-        $html = '<section class="member-center"><header class="member-hero"><span class="member-avatar">'.e(text_slice($user['username'], 0, 1)).'</span><div><p class="eyebrow">ACCOUNT CENTER</p><h1>'.e($user['username']).'</h1><p>'.e($user['email'] ?? '').' · 积分 '.(int)($user['points'] ?? 0).'</p></div><a href="/u/'.rawurlencode($user['username']).'">公开资料</a></header><nav class="member-tabs" aria-label="会员中心">';
+        $displayName = user_display_name($user);
+        $html = '<section class="member-center"><header class="member-hero"><span class="member-avatar">'.e(text_slice($displayName, 0, 1)).'</span><div><p class="eyebrow">ACCOUNT CENTER</p><h1>'.e($displayName).'</h1><p>'.e($user['email'] ?? '').' · 积分 '.(int)($user['points'] ?? 0).'</p></div><a href="/u/'.rawurlencode($user['username']).'">公开资料</a></header><nav class="member-tabs" aria-label="会员中心">';
         foreach ($tabs as $key=>$label) {
             $href = $key === 'messages' ? '/messages' : '/me?tab='.rawurlencode($key);
             $active = $activeTab === $key;
@@ -83,10 +84,11 @@ function member_center_start(string $activeTab, array $user): string
 
 final class PrivateMessageList
 {
-    public static function participant(string $name): array
+    public static function participant(string $name, string $displayName = ''): array
     {
         $encoded = rawurlencode($name);
-        return ['participant'=>['username'=>$name,'profile_href'=>'/u/'.$encoded], 'href'=>'/messages?to='.$encoded];
+        $display = trim($displayName) !== '' ? trim($displayName) : $name;
+        return ['participant'=>['username'=>$name,'display_name'=>$display,'profile_href'=>'/u/'.$encoded], 'href'=>'/messages?to='.$encoded];
     }
 
     public static function recent(int $viewer, ?int $peer = null): array
@@ -99,8 +101,8 @@ final class PrivateMessageList
         $ids = 'SELECT id FROM (SELECT id FROM private_messages WHERE '.$sent.' ORDER BY id DESC LIMIT 100) outgoing
             UNION ALL SELECT id FROM (SELECT id FROM private_messages WHERE '.$received.' ORDER BY id DESC LIMIT 100) incoming'
             .($thread ? ' ORDER BY id DESC LIMIT 100' : '');
-        $sql = 'SELECT m.id message_id,m.sender_id,m.recipient_id,m.body,m.created_at,s.username sender_name'
-            .($thread ? '' : ',m.read_at,r.username recipient_name')
+        $sql = 'SELECT m.id message_id,m.sender_id,m.recipient_id,m.body,m.created_at,s.username sender_name,s.display_name sender_display_name'
+            .($thread ? '' : ',m.read_at,r.username recipient_name,r.display_name recipient_display_name')
             .' FROM ('.$ids.') recent STRAIGHT_JOIN private_messages m ON m.id=recent.id'
             .' STRAIGHT_JOIN users s ON s.id=m.sender_id'
             .($thread ? '' : ' STRAIGHT_JOIN users r ON r.id=m.recipient_id')

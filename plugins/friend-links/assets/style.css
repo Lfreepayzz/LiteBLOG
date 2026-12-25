@@ -147,6 +147,59 @@ html[data-theme="dark"] .friend-links-application {
   line-height: 1.7;
 }
 
+.friend-links-application-header .friend-links-site-url {
+  display: inline-block;
+  box-sizing: border-box;
+  max-width: 100%;
+  margin: .65rem 0 0;
+  padding: .5rem .7rem;
+  border: 1px dashed var(--friend-links-line);
+  border-radius: .5rem;
+  background: var(--friend-links-soft);
+  color: var(--friend-links-muted);
+  font-size: .82rem;
+  line-height: 1.7;
+}
+
+.friend-links-application .friend-links-site-url .friend-links-copy-value {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--default-main, var(--accent, #315efb));
+  cursor: pointer;
+  font: inherit;
+  font-weight: 700;
+  text-align: left;
+  appearance: none;
+  overflow-wrap: anywhere;
+}
+
+.friend-links-application .friend-links-site-url .friend-links-copy-value:hover,
+.friend-links-application .friend-links-site-url .friend-links-copy-value:focus-visible {
+  text-decoration: underline;
+}
+
+.friend-links-copy-feedback {
+  display: inline-block;
+  margin-left: .35rem;
+  color: #15803d;
+  font-size: .78rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.friend-links-copy-feedback.is-error {
+  color: #b91c1c;
+}
+
+html[data-theme="dark"] .friend-links-copy-feedback {
+  color: #4ade80;
+}
+
+html[data-theme="dark"] .friend-links-copy-feedback.is-error {
+  color: #fca5a5;
+}
+
 .friend-links-steps {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

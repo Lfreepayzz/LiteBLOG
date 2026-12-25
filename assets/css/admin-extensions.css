@@ -1,8 +1,21 @@
 .program-update-page {
     display: grid;
+    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+    align-items: start;
     gap: 16px;
-    max-width: 880px;
+    max-width: 1100px;
     overflow-wrap: anywhere;
+}
+
+.program-update-side {
+    display: grid;
+    gap: 16px;
+    align-content: start;
+    min-width: 0;
+}
+
+@media (max-width: 1100px) {
+    .program-update-page { grid-template-columns: 1fr; }
 }
 
 .program-update-panel {
@@ -67,6 +80,31 @@
 .program-update-notice[data-state="warning"] { --notice-color: #996800; }
 .program-update-notice[data-state="error"] { --notice-color: #d63638; }
 .program-update-panel-body > .program-update-notice:last-child { margin-bottom: 0; }
+
+.program-update-notes {
+    margin: 0 0 14px;
+    padding: 12px 14px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--soft);
+}
+
+.program-update-notes[hidden] { display: none; }
+.program-update-notes-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.program-update-notes-head h3 { margin: 0; font-size: 13px; font-weight: 650; }
+.program-update-notes-head a { flex: 0 0 auto; color: var(--link); font-size: 12px; text-decoration: none; }
+.program-update-notes-head a:hover { text-decoration: underline; }
+.program-update-notes-body { max-height: 18rem; overflow: auto; color: var(--fg); font-size: 13px; line-height: 1.65; }
+.program-update-notes-body > :first-child { margin-top: 0; }
+.program-update-notes-body > :last-child { margin-bottom: 0; }
+.program-update-notes-body :is(h3, h4, h5, h6) { margin: 12px 0 6px; font-size: 13px; font-weight: 650; }
+.program-update-notes-body p { margin: 0 0 8px; }
+.program-update-notes-body :is(ul, ol) { margin: 0 0 8px; padding-left: 20px; }
+.program-update-notes-body li + li { margin-top: 3px; }
+.program-update-notes-body code { padding: 1px 5px; border-radius: 5px; background: var(--card); font: 12px/1.5 ui-monospace, Consolas, monospace; }
+.program-update-notes-body pre { margin: 0 0 8px; padding: 10px 12px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--card); }
+.program-update-notes-body pre code { padding: 0; background: transparent; white-space: pre; }
+.program-update-notes-body a { color: var(--link); }
 
 .program-update-page #program-update #program-update-progress {
     display: block;

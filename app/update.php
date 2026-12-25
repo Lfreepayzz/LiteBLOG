@@ -27,7 +27,7 @@ function handle_admin_program_update(\LiteBBS\Framework\Request $request): void
         try {
             $remote = program_update_remote();
             $changed = array_keys(program_update_changes($remote));
-            echo json_encode(['ok'=>true, 'version'=>$remote['version'], 'files'=>$changed], JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+            echo json_encode(['ok'=>true, 'version'=>$remote['version'], 'files'=>$changed, 'notes'=>program_update_notes($remote)], JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
         } catch (Throwable $error) {
             error_log('program update check failed: '.$error->getMessage());
             http_response_code(502);
@@ -69,7 +69,7 @@ function handle_admin_program_update(\LiteBBS\Framework\Request $request): void
     $cacheMaintenance = '<section class="program-update-panel" aria-labelledby="cache-maintenance-heading"><h2 id="cache-maintenance-heading">缓存维护</h2><div class="program-update-panel-body"><p>清理超过 48 小时的旧缓存锁文件，每次最多清理 200 个。</p>'.(isset($query['cache_locks_cleaned']) && is_string($query['cache_locks_cleaned']) && ctype_digit($query['cache_locks_cleaned']) ? '<p class="program-update-notice" data-state="success">已清理 '.(int)$query['cache_locks_cleaned'].' 个旧缓存锁文件。</p>' : '').'<form method="post"><input type="hidden" name="csrf" value="'.$csrf.'"><input type="hidden" name="action" value="cleanup_cache_locks"><button type="submit">清理旧缓存锁</button></form></div></section>';
     $updatedResult = isset($query['program_updated']) && is_string($query['program_updated']) && ctype_digit($query['program_updated']) ? '已安装 '.$query['program_updated'].' 个程序文件。' : '';
     $status = $updatedResult !== '' ? $updatedResult : '尚未检查更新。';
-    $body = '<div class="program-update-page"><section class="program-update-panel" aria-labelledby="program-update-heading"><header class="program-update-heading"><h2 id="program-update-heading">程序文件</h2><a class="program-feedback-link" href="'.e(program_feedback_url()).'" target="_blank" rel="noopener noreferrer">BUG反馈 <span aria-hidden="true">↗</span></a></header><div class="program-update-panel-body" id="program-update"><dl class="program-update-info"><div><dt>核心版本</dt><dd><code>'.e(LITEBBS_VERSION).'</code></dd></div><div><dt>更新源</dt><dd><a href="https://github.com/'.e(program_update_repository()).'">GitHub <code>'.e(program_update_repository()).'</code></a></dd></div></dl><p>在线更新会替换官方核心发布文件及 database/schema.sql、database/schema.sqlite.sql；不会替换 database/config.php、上传、缓存、插件或模板目录。</p><input type="hidden" id="program-update-csrf" value="'.$csrf.'"><p id="program-update-status" class="program-update-notice" data-state="'.($updatedResult !== '' ? 'success' : 'idle').'" role="status" aria-atomic="true">'.$status.'</p><progress id="program-update-progress" max="100" aria-label="程序更新进度" hidden></progress><div class="program-update-actions"><button type="button" class="primary" id="program-update-check">检查更新</button></div><div id="program-update-files"></div></div></section>'.$cacheMaintenance.admin_database_upgrade_panel($query).'</div><script src="/assets/js/admin-update.js?v='.asset_version(__DIR__.'/../assets/js/admin-update.js').'" defer></script>';
+    $body = '<div class="program-update-page"><section class="program-update-panel" aria-labelledby="program-update-heading"><header class="program-update-heading"><h2 id="program-update-heading">程序文件</h2><a class="program-feedback-link" href="'.e(program_feedback_url()).'" target="_blank" rel="noopener noreferrer">BUG反馈 <span aria-hidden="true">↗</span></a></header><div class="program-update-panel-body" id="program-update"><dl class="program-update-info"><div><dt>核心版本</dt><dd><code>'.e(LITEBBS_VERSION).'</code></dd></div><div><dt>更新源</dt><dd><a href="https://github.com/'.e(program_update_repository()).'">GitHub <code>'.e(program_update_repository()).'</code></a></dd></div></dl><p>在线更新会替换官方核心发布文件及 database/schema.sql、database/schema.sqlite.sql；不会替换 database/config.php、上传、缓存、插件或模板目录。</p><input type="hidden" id="program-update-csrf" value="'.$csrf.'"><p id="program-update-status" class="program-update-notice" data-state="'.($updatedResult !== '' ? 'success' : 'idle').'" role="status" aria-atomic="true">'.$status.'</p><div id="program-update-notes" class="program-update-notes" hidden></div><progress id="program-update-progress" max="100" aria-label="程序更新进度" hidden></progress><div class="program-update-actions"><button type="button" class="primary" id="program-update-check">检查更新</button></div><div id="program-update-files"></div></div></section><div class="program-update-side">'.$cacheMaintenance.admin_database_upgrade_panel($query).'</div></div><script src="/assets/js/admin-update.js?v='.asset_version(__DIR__.'/../assets/js/admin-update.js').'" defer></script>';
     admin_page('程序更新', $body);
 }
 
@@ -110,20 +110,40 @@ function program_update_path_allowed(string $path): bool {
     if (!preg_match('~^(?:index\.php|install\.php|\.htaccess|PLUGIN\.md|app/(?:admin|core|kernel|mirror|plugin|scanner|share|template|update|version)\.php|assets/(?:index\.svg|css/[A-Za-z0-9._-]+\.css|js/[A-Za-z0-9._-]+\.js)|database/schema(?:\.sqlite)?\.sql|scripts/[A-Za-z0-9._-]+\.(?:php|ps1))$~', $path)) return false;
     return true;
 }
+function program_update_notes_path(): string { return 'CHANGELOG.md'; }
 function program_update_remote(): array {
     $repository = program_update_repository();
     $tree = json_decode(program_update_http('https://api.github.com/repos/'.$repository.'/git/trees/main?recursive=1'), true);
     if (!is_array($tree) || !isset($tree['sha'], $tree['tree']) || !is_array($tree['tree'])) throw new RuntimeException('GitHub 更新清单无效');
     $files = [];
+    $notesPath = program_update_notes_path();
+    $notesSha = null;
     foreach ($tree['tree'] as $item) {
         $path = (string)($item['path'] ?? '');
-        if (($item['type'] ?? '') !== 'blob' || !program_update_path_allowed($path)) continue;
         $sha = (string)($item['sha'] ?? '');
+        if (($item['type'] ?? '') === 'blob' && $path === $notesPath && preg_match('/^[a-f0-9]{40}$/', $sha)) $notesSha = $sha;
+        if (($item['type'] ?? '') !== 'blob' || !program_update_path_allowed($path)) continue;
         if (!preg_match('/^[a-f0-9]{40}$/', $sha)) throw new RuntimeException('GitHub 文件哈希无效');
         $files[$path] = $sha;
     }
     if (!$files) throw new RuntimeException('GitHub 更新清单为空');
-    return ['version'=>(string)$tree['sha'], 'files'=>$files, 'raw_base'=>'https://raw.githubusercontent.com/'.$repository.'/'.rawurlencode((string)$tree['sha']).'/'];
+    return ['version'=>(string)$tree['sha'], 'files'=>$files, 'notes_path'=>$notesPath, 'notes_sha'=>$notesSha, 'raw_base'=>'https://raw.githubusercontent.com/'.$repository.'/'.rawurlencode((string)$tree['sha']).'/'];
+}
+function program_update_notes(array $remote): ?array {
+    $path = (string)($remote['notes_path'] ?? program_update_notes_path());
+    $sha = (string)($remote['notes_sha'] ?? '');
+    if ($sha === '') return null;
+    $encodedPath = implode('/', array_map('rawurlencode', explode('/', $path)));
+    try {
+        $raw = program_update_http((string)$remote['raw_base'].$encodedPath);
+        if (!hash_equals($sha, sha1('blob '.strlen($raw)."\0".$raw))) throw new RuntimeException('更新说明校验失败');
+        $markdown = str_replace(["\r\n", "\r"], "\n", $raw);
+        if (strlen($markdown) > 200000) $markdown = function_exists('mb_strcut') ? mb_strcut($markdown, 0, 200000, 'UTF-8') : substr($markdown, 0, 200000);
+    } catch (Throwable $error) {
+        error_log('program update notes failed: '.$error->getMessage());
+        return null;
+    }
+    return ['path'=>$path, 'markdown'=>$markdown, 'url'=>'https://github.com/'.program_update_repository().'/blob/main/'.$encodedPath];
 }
 function program_update_local_files(): array {
     $root = program_update_root();

@@ -566,7 +566,7 @@ function extension_view_html(string $surface, array $data): ?string
 
 function plugin_viewer_summary(?array $viewer): ?array
 {
-    return $viewer === null ? null : array_intersect_key($viewer, ['id'=>true, 'username'=>true, 'role'=>true]);
+    return $viewer === null ? null : array_intersect_key($viewer, ['id'=>true, 'username'=>true, 'display_name'=>true, 'role'=>true]);
 }
 
 function extension_dynamic_read_page(string $surface): bool

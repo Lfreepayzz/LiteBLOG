@@ -407,26 +407,6 @@ if ($hasPostHero) {
             </div>
           </section>
         <?php endif; ?>
-        <?php
-        $sidebarTags = [];
-        if (function_exists('cmx_topic_tags_cloud')) {
-            try {
-                $sidebarTags = cmx_topic_tags_cloud(20);
-            } catch (Throwable $error) {
-                $sidebarTags = [];
-            }
-        }
-        ?>
-        <?php if ($sidebarTags): ?>
-          <section class="card-widget card-keywords" id="aside-keywords" aria-labelledby="aside-keywords-title">
-            <h2 class="item-headline" id="aside-keywords-title">热门标签</h2>
-            <div class="tag-cloud">
-              <?php foreach ($sidebarTags as $tag): ?>
-                <span class="tag-chip" title="<?= (int)$tag['count'] ?> 个主题"><?= e($tag['label']) ?></span>
-              <?php endforeach; ?>
-            </div>
-          </section>
-        <?php endif; ?>
         <?php if ($siteDays !== null): ?>
           <section class="card-widget card-webinfo" id="aside-site-info" aria-labelledby="aside-site-info-title">
             <h2 class="item-headline" id="aside-site-info-title">站点统计</h2>

@@ -84,6 +84,26 @@ final class AccelerationInspector
         return $this->apcu['enabled'] ? 'APCu + 文件' : '文件';
     }
 
+    /** Count site-owned PHP files so a server-wide OPcache pool can be identified. */
+    private function applicationPhpFileCount(): int
+    {
+        $count = 0;
+        foreach (glob(LITEBBS_ROOT.'/*.php') ?: [] as $file) {
+            if (is_file($file)) $count++;
+        }
+        foreach (['app', 'scripts', 'plugins', 'templates'] as $directory) {
+            $path = LITEBBS_ROOT.'/'.$directory;
+            if (!is_dir($path)) continue;
+            try {
+                foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($path, FilesystemIterator::SKIP_DOTS)) as $file) {
+                    if ($file->isFile() && !$file->isLink() && strtolower($file->getExtension()) === 'php') $count++;
+                }
+            } catch (Throwable) {
+            }
+        }
+        return $count;
+    }
+
     private function inspectPhp(): void
     {
         $ok = version_compare(PHP_VERSION, '8.1.0', '>=');
@@ -185,6 +205,10 @@ final class AccelerationInspector
         $scripts = (int)($this->opcache['status']['opcache_statistics']['num_cached_scripts'] ?? 0);
         $this->metrics['opcache_scripts'] = $scripts;
         $this->metrics['opcache_max_files'] = $maxFiles;
+        $appScripts = $this->applicationPhpFileCount();
+        $sharedPool = $scripts > max(2000, $appScripts * 20);
+        $this->metrics['opcache_app_scripts'] = $appScripts;
+        $this->metrics['opcache_shared_pool'] = $sharedPool;
         $this->add(
             'opcache',
             $maxFiles > 0 && $maxFiles < 10000 ? 'warn' : 'pass',
@@ -213,6 +237,14 @@ final class AccelerationInspector
             $this->add('opcache', 'info', 'OPcache 等待重启', '已请求 OPcache 重置，将在下一次请求生效；随后需要重新预热。');
         } elseif ($rate === null) {
             $this->add('opcache', 'info', 'OPcache 运行统计', '还没有累计命中数据（服务可能刚重启）。访问几页后回到本页查看。');
+        } elseif ($sharedPool) {
+            $this->add(
+                'opcache',
+                $rate >= 99 ? 'pass' : 'info',
+                'OPcache 共享池（本站 '.$appScripts.' 个 PHP 文件）',
+                '当前 OPcache 池累计缓存 '.$scripts.' 个脚本，本站仅 '.$appScripts.' 个 PHP 文件；命中率 '.number_format($rate, 2).'%（命中 '.number_format($hits).' 次，未命中 '.number_format($misses).' 次）统计同一池内全部站点/部署的脚本，不能由本站代码单独提升到 99%。',
+                $rate >= 99 ? '' : '本站文件的未命中只发生在首次编译或重启后；若要让共享池整体达到 99%，请为本站分配独立 PHP-FPM 池与 OPcache，并设置 opcache.validate_timestamps=0，同时减少同池其他站点/部署的脚本变动与重启。'
+            );
         } elseif ($rate < 99) {
             $this->add(
                 'opcache',
@@ -309,6 +341,8 @@ final class AccelerationInspector
         $total = max(0, $segments * $segmentSize);
         $used = max(0, $total - $available);
         $this->metrics['apcu_hit_rate'] = $rate;
+        $this->metrics['apcu_hits'] = $hits;
+        $this->metrics['apcu_misses'] = $misses;
         $this->metrics['apcu_entries'] = $entries;
         $this->metrics['apcu_total_mb'] = $total > 0 ? round($total / 1048576, 1) : 0.0;
         $this->metrics['apcu_used_mb'] = $total > 0 ? round($used / 1048576, 1) : 0.0;
@@ -317,7 +351,7 @@ final class AccelerationInspector
             'cache',
             $pressure > 0.85 ? 'warn' : 'pass',
             'APCu 共享内存',
-            '当前 '.$entries.' 个条目'.($rate === null ? '。' : '，命中率 '.number_format($rate, 2).'%。')
+            '当前 '.$entries.' 个条目，命中 '.$hits.' / 未命中 '.$misses.($rate === null ? '。' : '（'.number_format($rate, 2).'%）。')
                 .($total > 0 ? ' 已使用 '.$this->metrics['apcu_used_mb'].' / '.$this->metrics['apcu_total_mb'].' MB。' : ''),
             $pressure > 0.85 ? '提高 apcu.shm_size（例如 64M 或 128M）后重启 PHP 服务；写满会回收条目并降低命中率。' : ''
         );
@@ -555,8 +589,11 @@ function acceleration_render(array $report): string
         .'<div><dt>检查时间</dt><dd>'.e($environment['time']).'</dd></div>'
         .'</dl></section>';
 
+    $opcacheDetail = (int)($metrics['opcache_scripts'] ?? 0).' 个脚本';
+    if (!empty($metrics['opcache_shared_pool'])) $opcacheDetail .= '（共享池，本站 '.(int)($metrics['opcache_app_scripts'] ?? 0).' 个）';
+    $opcacheDetail .= ' · '.e((string)($metrics['opcache_used_mb'] ?? 0)).' MB 已用';
     $html .= '<section class="accel-metrics" aria-label="加速指标">'
-        .'<article class="accel-metric"><span>OPcache 命中率</span><strong>'.e(acceleration_hit_rate($metrics['opcache_hit_rate'] ?? null)).'</strong><small>'.(int)($metrics['opcache_scripts'] ?? 0).' 个脚本 · '.e((string)($metrics['opcache_used_mb'] ?? 0)).' MB 已用</small></article>'
+        .'<article class="accel-metric"><span>OPcache 命中率</span><strong>'.e(acceleration_hit_rate($metrics['opcache_hit_rate'] ?? null)).'</strong><small>'.$opcacheDetail.'</small></article>'
         .'<article class="accel-metric"><span>共享缓存命中率</span><strong>'.e($sharedHit === null ? ($summary['shared_cache'] === '文件' ? '文件模式' : '等待样本') : acceleration_hit_rate($sharedHit)).'</strong><small>'.e($summary['shared_cache']).' · '.(int)($metrics['apcu_entries'] ?? 0).' 个 APCu 条目</small></article>'
         .'<article class="accel-metric"><span>缓存条目</span><strong>'.(int)($metrics['cache_files'] ?? 0).'</strong><small>'.e(acceleration_bytes((int)($metrics['cache_bytes'] ?? 0))).' · 负缓存 '.(int)($metrics['negative_files'] ?? 0).'</small></article>'
         .'<article class="accel-metric"><span>数据库</span><strong>'.(!empty($metrics['db_persistent']) ? '持久连接' : '每请求重建').'</strong><small>连接超时 '.(int)($metrics['db_timeout'] ?? 0).'s</small></article>'

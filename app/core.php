@@ -867,6 +867,22 @@ function h(string $sql, array $args = []): PDOStatement
         }
         $statement->execute($args);
         return $statement;
+    } catch (PDOException $error) {
+        $message = $error->getMessage();
+        $columnMissing = stripos($message, 'Unknown column') !== false || stripos($message, 'no such column') !== false || stripos($message, 'has no column') !== false;
+        $missingDisplayName = $columnMissing && str_contains($sql, 'display_name') && str_contains($message, 'display_name');
+        $missingUserTracking = $columnMissing && (str_contains($sql, 'register_ip') || str_contains($sql, 'last_login_at'))
+            && (str_contains($message, 'register_ip') || str_contains($message, 'last_login_at'));
+        if (!$missingDisplayName && !$missingUserTracking) throw $error;
+        unset($statements[$sql]);
+        try {
+            if ($missingDisplayName) migrate_user_display_name($pdo);
+            if ($missingUserTracking) migrate_user_tracking_columns($pdo);
+        } catch (Throwable) { throw $error; }
+        $statement = $pdo->prepare($sql);
+        if (count($statements) < 128) $statements[$sql] = $statement;
+        $statement->execute($args);
+        return $statement;
     } finally {
         $state =& request_cache_state();
         $state['@sql-count'] = (int)($state['@sql-count'] ?? 0) + 1;
@@ -945,7 +961,7 @@ function current_user(): ?array {
     if(!empty($_SESSION['csrf'])&&is_string($_SESSION['csrf']))$state['@csrf']=$_SESSION['csrf'];
     release_session();
 
-    $user=h('SELECT u.id,u.username,u.email,u.role,u.is_developer,u.points,u.locale,u.avatar_path,u.bio,u.created_at,s.user_agent_hash,s.last_seen_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=? AND s.user_id=? AND s.token_hash=? AND s.expires_at>UTC_TIMESTAMP(6) AND u.status="active"',[$sid,$uid,hash('sha256',$token)])->fetch()?:null;
+    $user=h('SELECT u.id,u.username,u.display_name,u.email,u.role,u.is_developer,u.points,u.locale,u.avatar_path,u.bio,u.created_at,s.user_agent_hash,s.last_seen_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=? AND s.user_id=? AND s.token_hash=? AND s.expires_at>UTC_TIMESTAMP(6) AND u.status="active"',[$sid,$uid,hash('sha256',$token)])->fetch()?:null;
     if(!$user){
         start_session();
         $_SESSION=[];
@@ -973,7 +989,7 @@ function current_user(): ?array {
     $state['@current-user:user'] = $user;
     return $user;
 }
-function login_user(int $id): void { start_session();if(!session_regenerate_id(true))throw new RuntimeException('PHP session ID regeneration failed');$_COOKIE[session_name()]=session_id();$cookie=session_get_cookie_params();setcookie(session_name(),session_id(),['expires'=>time()+LITEBBS_SESSION_LIFETIME,'path'=>(string)($cookie['path']??'/'),'secure'=>(bool)($cookie['secure']??false),'httponly'=>(bool)($cookie['httponly']??true),'samesite'=>(string)($cookie['samesite']??'Lax')]);$token=bin2hex(random_bytes(32));$ip=(string)($_SERVER['REMOTE_ADDR']??'');$prefix=strpos($ip,':')!==false?substr($ip,0,strrpos($ip,':')):$ip;h('INSERT INTO sessions(user_id,token_hash,expires_at,last_seen_at,user_agent_hash,ip_prefix_hash) VALUES(?,?,DATE_ADD(UTC_TIMESTAMP(6),INTERVAL '.LITEBBS_SESSION_LIFETIME.' SECOND),UTC_TIMESTAMP(6),?,?)',[$id,hash('sha256',$token),hash('sha256',substr((string)($_SERVER['HTTP_USER_AGENT']??''),0,200)),hash('sha256',$prefix)]);$_SESSION=['uid'=>$id,'sid'=>(int)db()->lastInsertId(),'token'=>$token,'csrf'=>bin2hex(random_bytes(32))];release_session(); }
+function login_user(int $id): void { start_session();if(!session_regenerate_id(true))throw new RuntimeException('PHP session ID regeneration failed');$_COOKIE[session_name()]=session_id();$cookie=session_get_cookie_params();setcookie(session_name(),session_id(),['expires'=>time()+LITEBBS_SESSION_LIFETIME,'path'=>(string)($cookie['path']??'/'),'secure'=>(bool)($cookie['secure']??false),'httponly'=>(bool)($cookie['httponly']??true),'samesite'=>(string)($cookie['samesite']??'Lax')]);$token=bin2hex(random_bytes(32));$ip=(string)($_SERVER['REMOTE_ADDR']??'');$prefix=strpos($ip,':')!==false?substr($ip,0,strrpos($ip,':')):$ip;h('INSERT INTO sessions(user_id,token_hash,expires_at,last_seen_at,user_agent_hash,ip_prefix_hash) VALUES(?,?,DATE_ADD(UTC_TIMESTAMP(6),INTERVAL '.LITEBBS_SESSION_LIFETIME.' SECOND),UTC_TIMESTAMP(6),?,?)',[$id,hash('sha256',$token),hash('sha256',substr((string)($_SERVER['HTTP_USER_AGENT']??''),0,200)),hash('sha256',$prefix)]);$sid=(int)db()->lastInsertId();h('UPDATE users SET last_login_at=UTC_TIMESTAMP(6) WHERE id=?',[$id]);$_SESSION=['uid'=>$id,'sid'=>$sid,'token'=>$token,'csrf'=>bin2hex(random_bytes(32))];release_session(); }
 function admin(): array { $u=current_user();if(!$u)redirect('/login');if($u['role']!=='admin')fail(403,'无权访问');return $u; }
 function enforce_post_interval(int $userId, bool $lockUser = false): void { $interval=(int)setting('post_interval','0');if($interval<=0)return;if($lockUser)h('SELECT id FROM users WHERE id=? FOR UPDATE',[$userId])->fetchColumn();$last=h('SELECT created_at FROM posts WHERE user_id=? ORDER BY created_at DESC,id DESC LIMIT 1',[$userId])->fetchColumn();if(!is_string($last)||$last==='')return;$remaining=$interval-(time()-(int)strtotime($last.' UTC'));if($remaining>0)fail(429,'发帖间隔尚未结束，请在 '.$remaining.' 秒后重试'); }
 function enforce_content_rate_limit(string $kind,int $userId): void { if(!in_array($kind,['topic','reply'],true))throw new InvalidArgumentException('Unknown content rate-limit kind.');$max=(int)setting($kind.'_rate_max','0');if($max<=0)return;$window=max(1,(int)setting($kind.'_rate_window','300'));$label=$kind==='topic'?'发布主题':'回复';limit_action($kind.'-create:configured:'.$max.':'.$window,$max,$window,'user:'.$userId,$label.'操作过于频繁，请稍后再试'); }
@@ -1020,6 +1036,7 @@ function permanently_delete_topic(int $id): void
         h('UPDATE post_attachments a JOIN posts p ON p.id=a.post_id SET a.post_id=NULL WHERE p.topic_id=?', [$id]);
         h('DELETE FROM posts WHERE topic_id=?', [$id]);
         h('DELETE FROM topics WHERE id=?', [$id]);
+        theme_extension_topics_deleted([$id]);
         audit('topic.permanently_deleted', 'topic', $id);
         extension_enqueue_async_event('topic.deleted', $payload);
     });
@@ -1172,9 +1189,10 @@ function cache_entry_published(array $entry, string $encoded): array
     $decoded = json_decode($encoded, true);
     return is_array($decoded) && is_array($decoded['value'] ?? null) ? $decoded : $entry;
 }
-function write_cache(string $key, array $data, int $ttl = 300): void
+function write_cache(string $key, array $data, int $ttl = 300, int $retainSeconds = 0): void
 {
     $ttl = max(1, $ttl);
+    $retainSeconds = max(0, $retainSeconds);
     $now = time();
     $entry = ['written'=>$now, 'expires'=>$now + $ttl, 'value'=>$data];
     $substituted = false;
@@ -1185,7 +1203,7 @@ function write_cache(string $key, array $data, int $ttl = 300): void
     $state['@entries'][$key] = $entry;
     if ($redis = redis_cache_client()) {
         try {
-            if ($redis->setex(shared_cache_key('value:v2:'.$key), $ttl, $encoded)) {
+            if ($redis->setex(shared_cache_key('value:v2:'.$key), $ttl + $retainSeconds, $encoded)) {
                 \LiteBBS\Framework\RuntimeCache::put('redis:value:v2:'.$key, $entry, min(2, $ttl));
                 return;
             }
@@ -1196,7 +1214,7 @@ function write_cache(string $key, array $data, int $ttl = 300): void
             cache_error('Redis write failed; using local cache: '.$error->getMessage());
         }
     }
-    \LiteBBS\Framework\RuntimeCache::put('value:v2:'.$key, $entry, $ttl);
+    \LiteBBS\Framework\RuntimeCache::put('value:v2:'.$key, $entry, max(1, $ttl + $retainSeconds));
     $dir = LITEBBS_ROOT.'/cache';
     if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) { cache_error('cannot create cache directory'); return; }
     maybe_clean_cache_files();
@@ -1267,9 +1285,12 @@ function read_cache_entry(string $key, int $ttl, int $staleTtl = 0): ?array
     $entry = is_string($raw) ? json_decode($raw, true) : null;
     if (!is_array($entry['value'] ?? null) || !is_int($entry['expires'] ?? null) || $entry['expires'] <= $now - $staleTtl
         || !is_int($entry['written'] ?? null) || $entry['written'] <= $oldest) return null;
-    // A local copy must never extend the lifetime chosen by the writer.
-    $remaining = $entry['expires'] - $now;
-    \LiteBBS\Framework\RuntimeCache::put($runtimeKey, $entry, max(1, $redis ? min(2, $remaining) : $remaining));
+    // Keep the local L1 copy alive for the reader's stale window instead of
+    // expiring it at the logical freshness boundary; otherwise stale-window
+    // requests miss APCu, hit the file and re-store a 1-second entry forever.
+    $retainUntil = max((int)$entry['expires'], (int)$entry['written'] + max(1, $ttl) + $staleTtl);
+    $remaining = max(1, $retainUntil - $now);
+    \LiteBBS\Framework\RuntimeCache::put($runtimeKey, $entry, $redis ? min(2, $remaining) : $remaining);
     $state['@entries'][$key] = $entry;
     return cache_read_result($entry, $ttl, $now);
 }
@@ -1674,7 +1695,7 @@ function page_cache_write(string $key, array $data, int $ttl, int $retainSeconds
                 unset($state[$stateKey]);
             }
         } else {
-            write_cache($key, $data, $ttl);
+            write_cache($key, $data, $ttl, $retainSeconds);
         }
     } catch (Throwable $error) {
         cache_error('Cache publish failed: '.$error->getMessage());
@@ -1777,7 +1798,7 @@ function read_page_cache_context(
     if ($surface === 'home') $keys[] = 'topics';
     $versions = cache_versions($keys);
     $scope = [public_host_scope(), request_raw_path(), $cursor, $size, $versions, page_shell_signature(load_config(), $theme, $versions)];
-    return [$surface.'-page:v14:'.hash('sha256', serialize($scope)), $versions];
+    return [$surface.'-page:v15:'.hash('sha256', serialize($scope)), $versions];
 }
 
 function serve_cached_page(?string $key, array $versions): bool
@@ -2000,6 +2021,25 @@ function migrate_message_review_indexes(PDO $pdo): bool {
 function users_status_created_index_available(?PDO $pdo=null): bool {
     return LiteBBSMaintenance::users_status_created_index_available($pdo);
 }
+function user_display_name_available(?PDO $pdo=null): bool {
+    return LiteBBSMaintenance::user_display_name_available($pdo);
+}
+function migrate_user_display_name(?PDO $pdo=null): bool {
+    return LiteBBSMaintenance::migrate_user_display_name($pdo);
+}
+function user_tracking_columns_available(?PDO $pdo=null): bool {
+    return LiteBBSMaintenance::user_tracking_columns_available($pdo);
+}
+function migrate_user_tracking_columns(?PDO $pdo=null): bool {
+    return LiteBBSMaintenance::migrate_user_tracking_columns($pdo);
+}
+function ensure_user_tracking_columns(): void {
+    $key='schema:users:tracking-columns';
+    $cached=read_cache($key,300);
+    if (is_array($cached)&&!empty($cached[0])) return;
+    if (!user_tracking_columns_available()) migrate_user_tracking_columns();
+    write_cache($key,[true],300);
+}
 function migrate_users_status_created_index(?PDO $pdo=null): bool {
     return LiteBBSMaintenance::migrate_users_status_created_index($pdo);
 }
@@ -2080,7 +2120,7 @@ function read_feed_rows(?array $cursor, int $pageSize, ?int $categoryId, ?array 
     // An explicit id list reads through the primary key instead; never force there.
     $hint = $categoryId === null ? ' FORCE INDEX (ix_topics_activity)' : ' FORCE INDEX (ix_topics_category_activity)';
     $joins = ' JOIN categories c ON c.id=t.category_id JOIN users u ON u.id=t.user_id '.topic_last_post_join_sql().' LEFT JOIN users ru ON ru.id=rp.user_id';
-    $fields = 't.id,t.title,t.reply_count,t.view_count,t.created_at,t.last_post_at,t.is_pinned,t.slug,c.id category_id,c.title category,c.slug category_slug,u.username,ru.username reply_username,rp.created_at reply_created_at';
+    $fields = 't.id,t.title,t.reply_count,t.view_count,t.created_at,t.last_post_at,t.is_pinned,t.slug,c.id category_id,c.title category,c.slug category_slug,u.username,u.display_name,ru.username reply_username,ru.display_name reply_display_name,rp.created_at reply_created_at';
     $topicFields = 't.id,t.title,t.reply_count,t.view_count,t.created_at,t.last_post_at,t.is_pinned,t.slug,t.category_id,t.user_id,t.last_post_id';
     $order = ' ORDER BY t.is_pinned DESC,t.last_post_at DESC,t.id DESC LIMIT '.($pageSize + 1);
     if ($selectedIds !== null) {
@@ -2145,19 +2185,19 @@ function topic_feed_rows_with_participants(array $rows): array
     // and keeps the SQL text stable per page size for statement reuse.
     $participants = [];
     $participantStmt = h(
-        'SELECT topic_id,user_id,username FROM ('
+        'SELECT topic_id,user_id,username,display_name FROM ('
         // STRAIGHT_JOIN: with a small users table MariaDB instead scans users
         // and probes the participants table, turning a 1ms index read into a
         // 12ms full scan (measured on 100k topics / 2 users). The IN-list is
         // always the selective side, so pin it first.
-        .'SELECT p.topic_id,p.user_id,u.username,ROW_NUMBER() OVER (PARTITION BY p.topic_id ORDER BY p.last_post_id DESC) rn '
+        .'SELECT p.topic_id,p.user_id,u.username,u.display_name,ROW_NUMBER() OVER (PARTITION BY p.topic_id ORDER BY p.last_post_id DESC) rn '
         .'FROM topic_participants p STRAIGHT_JOIN users u ON u.id=p.user_id '
         .'WHERE p.topic_id IN ('.implode(',', array_fill(0, count($ids), '?')).')'
         .') recent_participants WHERE rn<=11 ORDER BY topic_id,rn',
         $ids
     );
     foreach ($participantStmt->fetchAll() as $participant) {
-        $participants[(int)$participant['topic_id']][] = ['id'=>(int)$participant['user_id'], 'username'=>(string)$participant['username']];
+        $participants[(int)$participant['topic_id']][] = ['id'=>(int)$participant['user_id'], 'username'=>(string)$participant['username'], 'display_name'=>(string)($participant['display_name'] ?? '')];
     }
     foreach ($rows as &$row) $row['participants'] = $participants[(int)$row['id']] ?? [];
     unset($row);
@@ -2436,6 +2476,20 @@ function invalidate_user_caches(array $userIds, bool $allowTtlFallback=false): v
 function topic_listing_cache_keys(int $categoryId, bool $countChanged=false): array { $keys=['home-feed'];if($categoryId>0){$keys[]='category-feed:'.$categoryId;if($countChanged)$keys[]='category-topics:'.$categoryId;}if($countChanged)$keys[]='topics';return $keys; }
 function invalidate_topic_listing_cache(int $categoryId, bool $countChanged=false): void { invalidate_many(topic_listing_cache_keys($categoryId, $countChanged)); }
 function invalidate_topic_read_cache(int $topicId, ?int $categoryId = null, bool $invalidateListings = true, bool $invalidateSitemap = true): void { static $categoryCache = []; if ($categoryId === null) { if (isset($categoryCache[$topicId])) { $categoryId = $categoryCache[$topicId]; } else { $categoryId = (int)h('SELECT category_id FROM topics WHERE id=?', [$topicId])->fetchColumn(); $categoryCache[$topicId] = $categoryId; } } $keys=['topic:'.$topicId]; if ($invalidateSitemap) $keys[]='sitemap'; if ($invalidateListings) $keys=array_merge($keys, topic_listing_cache_keys($categoryId)); invalidate_many($keys); }
+function invalidate_content_caches(array $topicIds, array $categoryIds, array $keys): void
+{
+    // Topic pages expire within two minutes; bump the newest keys and let the
+    // long tail age out so bulk edits of prolific accounts stay fast.
+    $topicIds = array_values(array_unique(array_filter(array_map('intval', $topicIds), static fn(int $id): bool => $id > 0)));
+    rsort($topicIds);
+    foreach (array_slice($topicIds, 0, 200) as $topicId) $keys[] = 'topic:'.$topicId;
+    foreach (array_unique(array_map('intval', $categoryIds)) as $categoryId) {
+        if ($categoryId < 1) continue;
+        $keys[] = 'category-feed:'.$categoryId;
+        $keys[] = 'category-topics:'.$categoryId;
+    }
+    invalidate_many($keys);
+}
 function slug(string $s): string { $lower=function_exists('mb_strtolower')?mb_strtolower($s,'UTF-8'):strtolower($s);$s=trim((string)preg_replace('/[^\pL\pN]+/u','-',$lower),'-');return $s?:'topic'; }
 /** topic slug 是唯一键：同名标题或并发提交不能变成 500。 */
 function unique_topic_slug(string $title, ?int $topicId = null): string {
@@ -2955,22 +3009,25 @@ function topic_feed_item_html(array $topic, ?array $viewer, string $context, boo
         $avatars = '';
         foreach (array_slice($topic['participants'], 0, 10) as $participant) {
             $tone = ((int)$participant['id'] % 8) + 1;
-            $avatars .= '<span class="topic-participant tone-'.$tone.'" title="'.e((string)$participant['username']).'">'.e(text_slice((string)$participant['username'], 0, 1)).'</span>';
+            $participantName = user_display_name($participant);
+            $avatars .= '<span class="topic-participant tone-'.$tone.'" title="'.e($participantName).'">'.e(text_slice($participantName, 0, 1)).'</span>';
         }
         if (count($topic['participants']) > 10) $avatars .= '<span class="topic-participant-more" title="更多参与者">…</span>';
         $participants = '<div class="topic-participants" aria-hidden="true">'.$avatars.'</div>';
     }
+    $authorName = user_display_name($topic);
+    $replyAuthorName = user_display_name($topic, 'reply_username', 'reply_display_name');
     return '<article class="topic topic-feed-item'.($topic['is_pinned'] ? ' is-pinned' : '').'" data-topic-id="'.(int)$topic['id'].'">'
-        .'<span class="topic-avatar" aria-hidden="true">'.e(text_slice($topic['username'], 0, 1)).'</span>'
+        .'<span class="topic-avatar" aria-hidden="true">'.e(text_slice($authorName, 0, 1)).'</span>'
         .'<div class="topic-feed-main"><h2><a href="'.e($topicHref).'">'.e($topic['title']).'</a>'.extension_topic_title_suffix($item).'</h2>'
         .'<div class="topic-feed-meta">'
         .($withCategory ? '<a class="topic-category" href="'.e(category_url(['id'=>(int)$topic['category_id'],'slug'=>(string)($topic['category_slug'] ?? '')])).'">'.e($topic['category']).'</a>' : '')
         .($topic['is_pinned'] ? '<span class="topic-pinned">置顶</span>' : '')
-        .'<a class="topic-author" href="'.e(user_url((string)$topic['username'])).'">'.e($topic['username']).'</a>'
+        .'<a class="topic-author" href="'.e(user_url((string)$topic['username'])).'">'.e($authorName).'</a>'
         .'<span class="topic-views" aria-label="'.(int)$topic['view_count'].' 次浏览"><i aria-hidden="true"></i>'.(int)$topic['view_count'].'</span>'
         .'<time class="topic-created aurora-time-ready" datetime="'.e(str_replace(' ', 'T', substr($created, 0, 19))).'" title="'.e(substr($created, 0, 16)).'">'.e(relative_time_label($created)).'</time>'
         .((int)$topic['reply_count'] > 0
-            ? '<a class="topic-reply-author" href="'.e(user_url((string)$topic['reply_username'])).'">'.e((string)$topic['reply_username']).'</a><span class="topic-activity">回复</span><time class="topic-replied aurora-time-ready" datetime="'.e(str_replace(' ', 'T', substr($replied, 0, 19))).'" title="'.e(substr($replied, 0, 16)).'">'.e(relative_time_label($replied)).'</time>'
+            ? '<a class="topic-reply-author" href="'.e(user_url((string)$topic['reply_username'])).'">'.e($replyAuthorName).'</a><span class="topic-activity">回复</span><time class="topic-replied aurora-time-ready" datetime="'.e(str_replace(' ', 'T', substr($replied, 0, 19))).'" title="'.e(substr($replied, 0, 16)).'">'.e(relative_time_label($replied)).'</time>'
             : '')
         .extension_topic_list_columns($item).$participants.'</div></div><a class="topic-replies" href="'.e($topicHref).'#replies" aria-label="'.(int)$topic['reply_count'].' 条回复"><strong>'.(int)$topic['reply_count'].'</strong><span>回复</span></a></article>';
 }
@@ -3141,7 +3198,7 @@ final class FeedPage
         $standard = $selection === null && !$policies && ($numbered || $this->boundary === null);
         if ($standard) {
             $generation = $this->category === null ? 'home-feed' : 'category-feed:'.$this->category;
-            $prefix = $this->surface.':v9:'.$this->size.':'.($this->category ?? 0).':'.(int)\theme_manifest_capability('feed_participants').':';
+            $prefix = $this->surface.':v10:'.$this->size.':'.($this->category ?? 0).':'.(int)\theme_manifest_capability('feed_participants').':';
             $key = $prefix.hash('sha256', $this->cursor).':'.$versions[$generation].':'.$versions['categories'].':'.$versions['extension-read-pages'];
             $rows = \cached($key, 120, $load);
         } else {
@@ -3427,6 +3484,12 @@ function category_url(array $category): string {
 function user_url(string $username): string {
     if (\LiteBBS\Application\Permalink::isDefault('user')) return '/u/'.rawurlencode($username);
     return \LiteBBS\Application\Permalink::url('user', ['author' => $username]);
+}
+
+/** Display label for a user row: nickname when set, otherwise the login account. */
+function user_display_name(array $row, string $usernameKey = 'username', string $displayKey = 'display_name'): string {
+    $display = trim((string)($row[$displayKey] ?? ''));
+    return $display !== '' ? $display : (string)($row[$usernameKey] ?? '');
 }
 
 /** Build a home feed page URL. Page 1 is always the root, matching current behavior. */
