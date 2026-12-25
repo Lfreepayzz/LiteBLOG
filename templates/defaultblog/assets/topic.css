@@ -402,3 +402,119 @@ body.default .post-copyright__notice { margin: 0; color: var(--default-secondtex
   body.default .default-main :where(.topic-page-heading, .topic-thread > .post, .reply-composer),
   body.default .default-main .topic-thread > .post-reply { padding: 1rem; }
 }
+
+/* 正文图片灯箱：点击放大，多图可左右切换。 */
+body.default .topic-thread .post .body img.default-zoomable { cursor: zoom-in; }
+body.default .topic-thread .post .body img.default-zoomable:focus-visible { outline: 2px solid var(--default-main); outline-offset: 3px; }
+body.default.default-viewer-open { overflow: hidden; }
+body.default .default-image-viewer {
+  position: fixed;
+  inset: 0;
+  z-index: 1000000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3.5rem 4.5rem;
+  background: rgb(12 16 24 / 88%);
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity .2s ease, visibility .2s ease;
+}
+body.default .default-image-viewer.is-open { opacity: 1; visibility: visible; }
+body.default .default-image-viewer figure {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: .7rem;
+  max-width: 100%;
+  max-height: 100%;
+  margin: 0;
+}
+body.default .default-image-viewer figure img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: min(1280px, calc(100vw - 9rem));
+  max-height: calc(100vh - 8rem);
+  margin: 0;
+  border-radius: 10px;
+  background: var(--default-card-bg);
+  box-shadow: 0 18px 48px rgb(0 0 0 / 45%);
+  object-fit: contain;
+  cursor: default;
+  user-select: none;
+}
+body.default .default-image-viewer figcaption {
+  max-width: min(60rem, 86vw);
+  color: rgb(255 255 255 / 80%);
+  font-size: .84rem;
+  line-height: 1.6;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+body.default .default-image-viewer figcaption[hidden] { display: none; }
+body.default .default-image-viewer-count {
+  position: absolute;
+  top: 1.05rem;
+  left: 50%;
+  padding: .15rem .8rem;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 14%);
+  color: #fff;
+  font-size: .82rem;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .04em;
+  transform: translateX(-50%);
+}
+body.default .default-image-viewer.is-single .default-image-viewer-count,
+body.default .default-image-viewer.is-single .default-image-viewer-nav { display: none; }
+body.default .default-image-viewer-close,
+body.default .default-image-viewer-nav {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid rgb(255 255 255 / 26%);
+  border-radius: 50%;
+  background: rgb(255 255 255 / 10%);
+  color: #fff;
+  cursor: pointer;
+  transition: background .2s ease, border-color .2s ease;
+}
+body.default .default-image-viewer-close:hover,
+body.default .default-image-viewer-nav:hover { background: rgb(255 255 255 / 22%); border-color: rgb(255 255 255 / 48%); }
+body.default .default-image-viewer-close:focus-visible,
+body.default .default-image-viewer-nav:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+body.default .default-image-viewer-close {
+  top: 1rem;
+  right: 1rem;
+  width: 40px;
+  height: 40px;
+}
+body.default .default-image-viewer-nav {
+  top: 50%;
+  width: 44px;
+  height: 44px;
+  transform: translateY(-50%);
+}
+body.default .default-image-viewer-nav.is-prev { left: 1rem; }
+body.default .default-image-viewer-nav.is-next { right: 1rem; }
+body.default .default-image-viewer-close svg { width: 18px; height: 18px; }
+body.default .default-image-viewer-nav svg { width: 20px; height: 20px; }
+@media (max-width: 768px) {
+  body.default .default-image-viewer { padding: 3.5rem .75rem 4rem; }
+  body.default .default-image-viewer figure img { max-width: calc(100vw - 1.5rem); max-height: calc(100vh - 9rem); }
+  body.default .default-image-viewer-nav { top: auto; bottom: 1rem; width: 40px; height: 40px; transform: none; }
+  body.default .default-image-viewer-nav.is-prev { left: calc(50% - 56px); }
+  body.default .default-image-viewer-nav.is-next { right: calc(50% - 56px); }
+}
+
+/* 图片灯箱缩放 */
+body.default .default-image-viewer { overflow: hidden; }
+body.default .default-image-viewer figure img { transform-origin: center center; -webkit-user-drag: none; }
+body.default .default-image-viewer.is-zoomed figure img { cursor: grab; touch-action: none; }
+body.default .default-image-viewer.is-dragging figure img { cursor: grabbing; }
+body.default .default-image-viewer figcaption { position: relative; z-index: 2; }
+body.default .default-image-viewer-count,
+body.default .default-image-viewer-close,
+body.default .default-image-viewer-nav { z-index: 2; }

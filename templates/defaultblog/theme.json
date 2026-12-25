@@ -1,7 +1,7 @@
 {
   "name": "defaultblog",
   "title": "官方博客主题",
-  "version": "1.0.0",
+  "version": "1.0.4",
   "requires": ">=1.1 <2.0",
   "entry": "layout.php",
   "pagination": { "home": 12, "category": 12, "topic": 20 },

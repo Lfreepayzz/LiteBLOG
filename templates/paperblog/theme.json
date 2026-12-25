@@ -1,0 +1,6 @@
+{
+  "name": "paperblog", "title": "山笺 · 博客", "version": "1.0.4",
+  "requires": ">=1.2.6 <2.0", "entry": "layout.php",
+  "pagination": {"home": 12, "category": 12},
+  "assets": [{"path":"main.css","pages":["all"]},{"path":"thread.js","pages":["topic.view"]}]
+}
