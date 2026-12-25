@@ -789,7 +789,7 @@ $page = $before === null ? 1 : min(1000000, max(2, (int)($request->query['page']
 $pageSize = 100;
 $window = 5;
 $rows = h('SELECT r.*,u.username reporter,u.display_name reporter_display_name,p.topic_id target_topic_id,target_user.username target_username
-    FROM (SELECT id FROM reports WHERE status=?'.($before === null ? '' : ' AND id<CAST(? AS UNSIGNED)').' ORDER BY id DESC LIMIT '.($pageSize + 1)) batch
+    FROM (SELECT id FROM reports WHERE status=?'.($before === null ? '' : ' AND id<CAST(? AS UNSIGNED)').' ORDER BY id DESC LIMIT '.($pageSize + 1).') batch
     JOIN reports r ON r.id=batch.id
     JOIN users u ON u.id=r.reporter_id
     LEFT JOIN posts p ON r.target_type="post" AND p.id=r.target_id
@@ -875,7 +875,7 @@ function handle_admin_market_review(\LiteBBS\Framework\Request $request): void
     $window = 5;
     $rows = h('SELECT m.id,m.title,m.kind,m.package_name,m.version,m.summary,m.manifest_json,m.sha256,
         m.status,m.review_note,u.username,u.display_name,r.username AS reviewer_name,r.display_name AS reviewer_display_name
-        FROM (SELECT id FROM market_submissions WHERE status=?'.($before === null ? '' : ' AND id<CAST(? AS UNSIGNED)').' ORDER BY id DESC LIMIT '.($pageSize + 1)) batch
+        FROM (SELECT id FROM market_submissions WHERE status=?'.($before === null ? '' : ' AND id<CAST(? AS UNSIGNED)').' ORDER BY id DESC LIMIT '.($pageSize + 1).') batch
         JOIN market_submissions m ON m.id=batch.id
         JOIN users u ON u.id=m.user_id
         LEFT JOIN users r ON r.id=m.reviewer_id
