@@ -95,8 +95,12 @@ final class Firewall
             Events::log($c, $ip, $rule, $decision, $status, $request->method, $request->path, self::detail($request, $rule));
         }
         if (!$block) return null;
-        $response = (new Response($status === 429 ? '请求过于频繁，请稍后重试。' : '请求未通过站点安全检查。', $status))
-            ->header('Content-Type', 'text/plain; charset=utf-8')->header('Cache-Control', 'private, no-store')
+        $response = (new Response(BlockPage::render($status, $status === 429 ? $retry : 0, (string)($request->server['HTTP_HOST'] ?? ''), $rule), $status))
+            ->header('Content-Type', 'text/html; charset=utf-8')
+            ->header('Cache-Control', 'private, no-store')
+            ->header('X-Content-Type-Options', 'nosniff')
+            ->header('Referrer-Policy', 'no-referrer')
+            ->header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'")
             ->header('X-Firewall-Rule', $rule);
         if ($retry && $status !== 503) $response->header('Retry-After', (string)$retry);
         if ($status === 405) $response->header('Allow', 'GET, HEAD, POST, OPTIONS');

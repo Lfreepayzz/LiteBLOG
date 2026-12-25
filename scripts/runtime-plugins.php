@@ -195,6 +195,31 @@ final class LiteBBSPluginLifecycle
         }
         if ($dependents) throw new RuntimeException('以下插件仍依赖它：'.implode('、', $dependents));
         plugin_set_enabled_state(db(), $id, false);
+        self::runDisableCleanup($id);
+    }
+
+    private static function runDisableCleanup(string $id): void
+    {
+
+        $directory = LITEBBS_ROOT.'/plugins/'.$id;
+        if (!is_dir($directory)) return;
+        try {
+            $manifest = extension_plugin_manifest($id);
+            if (!is_array($manifest) || ($manifest['schema'] ?? null) !== 1 || ($manifest['id'] ?? '') !== $id) return;
+            $entryFile = extension_v2_entry_file($directory, (string)($manifest['entry'] ?? ''));
+            $class = (string)($manifest['class'] ?? '');
+            if ($entryFile === null || !extension_class_name_valid($class)) return;
+            extension_register_plugin_autoloader($id, $directory, $manifest);
+            require_once $entryFile;
+            if (!class_exists($class, false)) return;
+            $plugin = new $class();
+            if (!$plugin instanceof LiteBBSPlugin || !method_exists($plugin, 'onDisable')) return;
+            $method = new ReflectionMethod($plugin, 'onDisable');
+            if (!$method->isPublic() || $method->isStatic() || $method->getNumberOfRequiredParameters() > 0) return;
+            $plugin->onDisable();
+        } catch (Throwable $error) {
+            error_log('plugin '.$id.' disable cleanup failed: '.$error->getMessage());
+        }
     }
 
     public static function tablesForPurge(string $id, ?string $installedVersion): array
@@ -251,6 +276,7 @@ final class LiteBBSPluginLifecycle
             if ($requireDisabled && !empty($record['enabled'])) throw new RuntimeException('Uninstall requires the plugin to be disabled first.');
             $tables = extension_plugin_tables_for_purge($id, $record['version'] ?? null);
             if (!empty($record['enabled'])) extension_disable_plugin($id);
+            elseif ($record) self::runDisableCleanup($id);
             if ($tables) h('DROP TABLE '.implode(', ', array_map(static fn(string $table): string => '`'.$table.'`', $tables)));
             extension_remove_plugin_storage($id);
             if ($deleteDirectory) {

@@ -34,7 +34,6 @@ final class Plugin implements \LiteBBSPlugin
         $config = array_replace(self::DEFAULTS, $stored);
         foreach (['deny','allow'] as $key) $config[$key] = Networks::compile($config[$key]);
         $config['counter'] = Counter::resolve((string)$config['counter']);
-
         $probe = is_string($stored['probe'] ?? null) ? $stored['probe'] : '';
         if (!preg_match('/^[a-f0-9]{32}$/D', $probe)) {
             $probe = bin2hex(random_bytes(16));
@@ -60,18 +59,61 @@ final class Plugin implements \LiteBBSPlugin
                 ->header('X-Firewall-Probe', 'passed');
         });
         $context->requests()->before(static function (Request $request) use ($config): ?Response {
-            if ($config['mode'] === 'off') return null;
-            try {
-                return Firewall::check($request, $config);
-            } catch (\Throwable) {
-                return null;
+            $response = null;
+            if ($config['mode'] !== 'off') {
+                try {
+                    $response = Firewall::check($request, $config);
+                } catch (\Throwable) {
+                    $response = null;
+                }
             }
+            if ($response === null && $request->method === 'POST'
+                && rtrim((string)$request->path, '/') === '/admin/plugins'
+                && ($request->post['action'] ?? '') === 'disable'
+                && ($request->post['name'] ?? '') === 'firewall'
+                && function_exists('current_user') && function_exists('verify_csrf_token')) {
+                $user = current_user();
+                if (is_array($user) && ($user['role'] ?? '') === 'admin'
+                    && verify_csrf_token((string)($request->post['csrf'] ?? ''))) {
+                    try {
+                        (new self())->onDisable();
+                    } catch (\Throwable) {
+                    }
+                }
+            }
+            return $response;
         }, 900);
         $context->assets()->css('assets/admin.css', ['admin']);
         $context->assets()->js('assets/admin.js', ['admin']);
         foreach (self::PAGES as $page=>$label) {
             $context->admin()->page($page, $label, static fn(Request $request): array =>
                 Admin::page($request, $context, $page), ['default'=>$page === 'screen']);
+        }
+    }
+
+    public function onDisable(): void
+    {
+        $ini = self::userIniPath();
+        if (is_file($ini) || is_link($ini)) {
+            $current = @file_get_contents($ini);
+            if (is_string($current)) {
+                $begin = '; FIREWALL-MANAGED-BEGIN';
+                $end = '; FIREWALL-MANAGED-END';
+                if (str_contains($current, $begin) && str_contains($current, $end)) {
+                    $remaining = (string)preg_replace('~'.preg_quote($begin, '~').'.*?'.preg_quote($end, '~').'~s', '', $current, 1);
+                    $remaining = (string)preg_replace('/^; [^\r\n]*PHP 独立配置（自动生成）[ \t]*\R?/m', '', $remaining);
+                    $remaining = trim($remaining);
+                    if ($remaining === '') {
+                        if (!@unlink($ini)) error_log('firewall cleanup failed: '.$ini);
+                    } elseif (@file_put_contents($ini, $remaining."\n", LOCK_EX) === false) {
+                        error_log('firewall cleanup failed: '.$ini);
+                    }
+                }
+            }
+        }
+        foreach ([self::earlyScriptPath(), self::nginxConfigPath(), self::earlySnapshotPath(), self::rootPath().'/cache/firewall-early.stamp'] as $file) {
+            if (!is_file($file) && !is_link($file)) continue;
+            if (!@unlink($file)) error_log('firewall cleanup failed: '.$file);
         }
     }
 
@@ -339,12 +381,21 @@ declare(strict_types=1);
         }
         if (!headers_sent()) {
             http_response_code($status);
-            header('Content-Type: text/plain; charset=utf-8');
+            header('Content-Type: text/html; charset=utf-8');
             header('Cache-Control: private, no-store');
+            header('X-Content-Type-Options: nosniff');
+            header('Referrer-Policy: no-referrer');
+            header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'");
             header('X-Firewall-Rule: '.$rule);
             if ($status === 405) header('Allow: GET, HEAD, POST, OPTIONS');
         }
-        echo '请求未通过站点安全检查。';
+        if ($method !== 'HEAD') {
+            $pageFile = __DIR__.'/plugins/firewall/src/BlockPage.php';
+            if (!class_exists(\LiteWaf\BlockPage::class, false) && is_file($pageFile)) require_once $pageFile;
+            echo class_exists(\LiteWaf\BlockPage::class, false)
+                ? \LiteWaf\BlockPage::render($status, 0, (string)($_SERVER['HTTP_HOST'] ?? ''), $rule)
+                : '请求未通过站点安全检查。';
+        }
         exit;
     };
 
