@@ -20,13 +20,13 @@ function site_stats_render_sidebar(): string
         $visible = 't.category_id IN ('.implode(',', array_fill(0, count($ids), '?')).')';
         $stats = h('SELECT COUNT(*) AS topics, COALESCE(SUM(t.reply_count),0) AS replies FROM topics t WHERE t.status="normal" AND '.$visible, $ids)->fetch();
         return [(int)($stats['topics'] ?? 0), (int)($stats['replies'] ?? 0)];
-    });
+    }, 3600);
     $userKey = 'plugin:site-stats:users:v2:'.(int)$versions['users'];
     $userStats = cached($userKey, 60, static function (): array {
         $users = h('SELECT COUNT(*) FROM users WHERE status="active"')->fetchColumn();
         $latest = h('SELECT username,display_name FROM users WHERE status="active" ORDER BY created_at DESC,id DESC LIMIT 10')->fetchAll();
         return [(int)$users, array_values($latest)];
-    });
+    }, 3600);
     $stats = ['topics'=>(int)($topicStats[0] ?? 0), 'replies'=>(int)($topicStats[1] ?? 0), 'users'=>(int)($userStats[0] ?? 0)];
     $users = is_array($userStats[1] ?? null) ? $userStats[1] : [];
     $html = '<aside class="site-stats-sidebar"><div class="site-stats-heading"><h2>站点统计</h2></div><dl class="site-stats-summary">';

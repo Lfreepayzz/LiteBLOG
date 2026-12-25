@@ -113,7 +113,7 @@ function theme_settings(string $theme): array
         $json = h('SELECT config_json FROM themes WHERE name=?', [$theme])->fetchColumn();
         $values = is_string($json) ? json_decode($json, true) : [];
         return [is_array($values) ? $values : []];
-    });
+    }, 3600);
     $stored = is_array($cached[0] ?? null) ? $cached[0] : [];
     $values = [];
     foreach ($definitions as $key=>$definition) {

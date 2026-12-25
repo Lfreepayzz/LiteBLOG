@@ -8,9 +8,10 @@
         var progress = document.getElementById('program-update-progress');
         var filePanel = document.getElementById('program-update-files');
         var notesPanel = document.getElementById('program-update-notes');
-        var csrf = document.getElementById('program-update-csrf');
+        var form = document.getElementById('program-update-form');
+        var mode = 'check';
 
-        if (!update || !checkButton || !status || !progress || !filePanel || !notesPanel || !csrf) return;
+        if (!update || !checkButton || !status || !progress || !filePanel || !notesPanel || !form) return;
 
         function setStatus(state, message) {
             status.dataset.state = state;
@@ -166,6 +167,11 @@
             notesPanel.hidden = false;
         }
 
+        function setMode(next) {
+            mode = next;
+            checkButton.textContent = next === 'update' ? '在线更新' : '检查更新';
+        }
+
         function renderUpdateFiles(names) {
             var details = document.createElement('details');
             details.className = 'update-file-list';
@@ -176,31 +182,12 @@
             var list = document.createElement('pre');
             list.textContent = names.join('\n');
             details.append(summary, list);
-
-            var form = document.createElement('form');
-            form.method = 'post';
-
-            var token = document.createElement('input');
-            token.type = 'hidden';
-            token.name = 'csrf';
-            token.value = csrf.value;
-
-            var action = document.createElement('input');
-            action.type = 'hidden';
-            action.name = 'action';
-            action.value = 'download';
-
-            var button = document.createElement('button');
-            button.className = 'primary';
-            button.type = 'submit';
-            form.id = 'program-update-download';
-            button.textContent = '立即在线更新';
-            form.append(token, action, button);
-            filePanel.replaceChildren(details, form);
+            filePanel.replaceChildren(details);
         }
 
         function checkUpdates() {
             checkButton.disabled = true;
+            filePanel.replaceChildren();
             notesPanel.hidden = true;
             notesPanel.replaceChildren();
             setStatus('busy', '正在读取 GitHub 文件清单与更新说明…');
@@ -226,13 +213,16 @@
                     var revision = data.version ? '（GitHub 文件树 ' + String(data.version).slice(0, 12) + '）' : '';
                     if (!Array.isArray(data.files) || data.files.length === 0) {
                         filePanel.replaceChildren();
+                        setMode('check');
                         setStatus('success', '未发现需要更新的程序文件' + revision + '。');
                         return;
                     }
                     renderUpdateFiles(data.files);
+                    setMode('update');
                     setStatus('available', '发现 ' + data.files.length + ' 个有差异的文件' + revision + '。');
                 })
                 .catch(function (error) {
+                    setMode('check');
                     setStatus('error', error && error.message ? error.message : '检查更新失败。');
                 })
                 .finally(function () {
@@ -240,20 +230,19 @@
                 });
         }
 
-        checkButton.addEventListener('click', checkUpdates);
+        checkButton.addEventListener('click', function (event) {
+            if (mode === 'update') return;
+            event.preventDefault();
+            checkUpdates();
+        });
 
         update.addEventListener('submit', function (event) {
-            var form = event.target;
-            var message;
-            if (form.id === 'program-update-download') {
-                message = '正在从 GitHub 下载、校验并覆盖差异文件，请不要关闭页面…';
-            } else {
+            if (event.target !== form || mode !== 'update') {
+                event.preventDefault();
                 return;
             }
-
-            var button = form.querySelector('button[type="submit"], button');
-            if (button) button.disabled = true;
-            setStatus('busy', message);
+            checkButton.disabled = true;
+            setStatus('busy', '正在从 GitHub 下载、校验并覆盖差异文件，请不要关闭页面…');
         });
     }
 

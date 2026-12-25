@@ -573,13 +573,9 @@ function extension_dynamic_read_page(string $surface): bool
 {
     $versions = cache_versions(['plugins', 'extension-read-pages']);
     $key = 'extension-dynamic-page:v3:'.$versions['plugins'].':'.$versions['extension-read-pages'].':'.$surface;
-    // read_cache already checks request memory and APCu before shared storage.
     $ttl = extension_live_ttl();
-    $cached = read_cache($key, $ttl);
-    if (is_bool($cached[0] ?? null)) return $cached[0];
-    $dynamic = extension_dynamic_read_page_compute($surface);
-    write_cache($key, [$dynamic], $ttl);
-    return $dynamic;
+    $cached = cached($key, $ttl, static fn(): array => [extension_dynamic_read_page_compute($surface)], extension_live_ttl(3600));
+    return is_bool($cached[0] ?? null) ? $cached[0] : extension_dynamic_read_page_compute($surface);
 }
 
 /** Uncached source of truth for {@see extension_dynamic_read_page()}. */
@@ -1417,7 +1413,7 @@ function extension_enabled_plugins(): array
 {
     return cached('extensions:v1:'.cache_version('plugins'), 60, static function (): array {
         return h('SELECT name,version,config_json FROM plugins WHERE enabled=1')->fetchAll();
-    });
+    }, 3600);
 }
 
 function extension_runtime_plugins(): array

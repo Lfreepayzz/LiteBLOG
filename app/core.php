@@ -273,6 +273,10 @@ final class Container {
 /** Optional process-shared L1 cache; callers keep their Redis/file fallback. */
 final class RuntimeCache
 {
+    private static int $hits = 0;
+    private static int $misses = 0;
+    private static bool $statsRegistered = false;
+
     private static function available(): bool
     {
         static $available;
@@ -288,11 +292,51 @@ final class RuntimeCache
         return $prefix.hash('sha256', $key);
     }
 
+    private static function record(bool $hit): void
+    {
+        if ($hit) self::$hits++; else self::$misses++;
+        if (!self::$statsRegistered) {
+            self::$statsRegistered = true;
+            register_shutdown_function([self::class, 'flushStats']);
+        }
+    }
+
+    private static function addCounter(string $name, int $delta): void
+    {
+        if ($delta <= 0 || !function_exists('apcu_add') || !function_exists('apcu_inc')) return;
+        $key = self::key($name);
+        if (@apcu_inc($key, $delta) !== false) return;
+        if (!@apcu_add($key, $delta, 0)) @apcu_inc($key, $delta);
+    }
+
+    public static function flushStats(): void
+    {
+        if (!self::available()) return;
+        $hits = self::$hits;
+        $misses = self::$misses;
+        self::$hits = 0;
+        self::$misses = 0;
+        self::addCounter('@site-stats:hits', $hits);
+        self::addCounter('@site-stats:misses', $misses);
+    }
+
+    public static function siteStats(): array
+    {
+        if (!self::available()) return ['hits'=>0, 'misses'=>0];
+        $hits = apcu_fetch(self::key('@site-stats:hits'));
+        $misses = apcu_fetch(self::key('@site-stats:misses'));
+        return [
+            'hits'=>(is_int($hits) ? $hits : 0) + self::$hits,
+            'misses'=>(is_int($misses) ? $misses : 0) + self::$misses,
+        ];
+    }
+
     public static function get(string $key, mixed &$value): bool
     {
         if (!self::available()) return false;
         $success = false;
         $cached = apcu_fetch(self::key($key), $success);
+        self::record($success);
         if (!$success) return false;
         $value = $cached;
         return true;
@@ -908,7 +952,7 @@ function confirmation_token(string $action,string $subject): string {
     } finally { release_session(); }
 }
 function require_confirmation(string $action,string $subject,string $token): void { start_session();$item=$_SESSION['confirmations'][$token]??null;unset($_SESSION['confirmations'][$token]);release_session();if(!is_array($item)||($item['expires']??0)<time()||!hash_equals((string)($item['action']??''),$action)||!hash_equals((string)($item['subject']??''),$subject))fail(403,'确认令牌无效或已过期'); }
-function setting(string $key, string $default=''): string { $state=&request_cache_state();$current=cache_version('settings');$memo=$state['@settings']??null;if(!is_array($memo)||($memo['version']??null)!==$current){$values=cached('settings:all:'.$current,60,static function(): array {$out=[];foreach(h('SELECT setting_key,setting_value FROM settings')->fetchAll() as $row)$out[$row['setting_key']]=$row['setting_value'];return $out;});$memo=['version'=>$current,'values'=>$values];$state['@settings']=$memo;}return (string)($memo['values'][$key]??$default); }
+function setting(string $key, string $default=''): string { $state=&request_cache_state();$current=cache_version('settings');$memo=$state['@settings']??null;if(!is_array($memo)||($memo['version']??null)!==$current){$values=cached('settings:all:'.$current,60,static function(): array {$out=[];foreach(h('SELECT setting_key,setting_value FROM settings')->fetchAll() as $row)$out[$row['setting_key']]=$row['setting_value'];return $out;},3600);$memo=['version'=>$current,'values'=>$values];$state['@settings']=$memo;}return (string)($memo['values'][$key]??$default); }
 function install_token(): string { start_session();$token=time().'.'.bin2hex(random_bytes(16));$_SESSION['install_token']=$token;release_session();return $token; }
 function verify_install_token(string $token): bool { start_session();$valid=isset($_SESSION['install_token']) && hash_equals($_SESSION['install_token'],$token) && abs(time()-(int)explode('.',$token)[0])<3600;release_session();return $valid; }
 function request_url_parts(string $url): ?array { if($url===''||preg_match('/[\x00-\x20\\\\@]/',$url))return null;$parts=parse_url($url);if(!is_array($parts)||isset($parts['user'])||isset($parts['pass'])||strtolower((string)($parts['scheme']??''))!=='https'||!isset($parts['host']))return null;$host=strtolower((string)$parts['host']);if($host===''||strlen($host)>253)return null;$port=(int)($parts['port']??443);if($port<1||$port>65535)return null;return ['scheme'=>'https','host'=>$host,'port'=>$port]; }
@@ -994,7 +1038,7 @@ function admin(): array { $u=current_user();if(!$u)redirect('/login');if($u['rol
 function enforce_post_interval(int $userId, bool $lockUser = false): void { $interval=(int)setting('post_interval','0');if($interval<=0)return;if($lockUser)h('SELECT id FROM users WHERE id=? FOR UPDATE',[$userId])->fetchColumn();$last=h('SELECT created_at FROM posts WHERE user_id=? ORDER BY created_at DESC,id DESC LIMIT 1',[$userId])->fetchColumn();if(!is_string($last)||$last==='')return;$remaining=$interval-(time()-(int)strtotime($last.' UTC'));if($remaining>0)fail(429,'发帖间隔尚未结束，请在 '.$remaining.' 秒后重试'); }
 function enforce_content_rate_limit(string $kind,int $userId): void { if(!in_array($kind,['topic','reply'],true))throw new InvalidArgumentException('Unknown content rate-limit kind.');$max=(int)setting($kind.'_rate_max','0');if($max<=0)return;$window=max(1,(int)setting($kind.'_rate_window','300'));$label=$kind==='topic'?'发布主题':'回复';limit_action($kind.'-create:configured:'.$max.':'.$window,$max,$window,'user:'.$userId,$label.'操作过于频繁，请稍后再试'); }
 function limit_action(string $action,int $max,int $seconds,string $identity,string $message='操作过于频繁，请稍后再试'): void { $max=max(1,min(1000000,$max));$seconds=max(1,min(86400,$seconds));$bucket=hash('sha256',$action.'|'.$identity);$redis=redis_cache_client();if($redis){try{$key=shared_cache_key('rate:'.$bucket);$count=(int)$redis->eval("local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('EXPIRE',KEYS[1],ARGV[1]); end; return n",[$key,(string)$seconds],1);if($count>$max)fail(429,$message);return;}catch(\LiteBBS\Framework\ResponseHalt $halt){throw $halt;}catch(Throwable $error){cache_error('Redis rate limit failed: '.$error->getMessage());if((getenv('LITEBBS_REDIS_HOST')?:'')!=='')throw new RuntimeException('Shared Redis rate limiting is unavailable',0,$error);}}elseif((getenv('LITEBBS_REDIS_HOST')?:'')!=='')throw new RuntimeException('Shared Redis rate limiting is unavailable');$pdo=db();$ownsTransaction=!$pdo->inTransaction();if($ownsTransaction)$pdo->beginTransaction();try{h('INSERT INTO rate_limits(bucket,counter,reset_at) VALUES(?,1,DATE_ADD(UTC_TIMESTAMP(6),INTERVAL '.$seconds.' SECOND)) ON DUPLICATE KEY UPDATE counter=IF(reset_at<=UTC_TIMESTAMP(6),1,counter+1),reset_at=IF(reset_at<=UTC_TIMESTAMP(6),DATE_ADD(UTC_TIMESTAMP(6),INTERVAL '.$seconds.' SECOND),reset_at)',[$bucket]);$count=(int)h('SELECT counter FROM rate_limits WHERE bucket=? FOR UPDATE',[$bucket])->fetchColumn();if($ownsTransaction)$pdo->commit();}catch(Throwable $error){if($ownsTransaction&&$pdo->inTransaction())$pdo->rollBack();throw $error;}if($count>$max)fail(429,$message); }
-function unread_counts(int $userId): array { return cached('unread:v1:'.$userId.':'.cache_version('unread-user:'.$userId),60,static function()use($userId):array{$counts=h('SELECT (SELECT COUNT(*) FROM notifications WHERE user_id=? AND read_at IS NULL) notifications,(SELECT COUNT(*) FROM private_messages WHERE recipient_id=? AND read_at IS NULL) messages',[$userId,$userId])->fetch()?:[];return [(int)($counts['notifications']??0),(int)($counts['messages']??0)];}); }
+function unread_counts(int $userId): array { return cached('unread:v1:'.$userId.':'.cache_version('unread-user:'.$userId),60,static function()use($userId):array{$counts=h('SELECT (SELECT COUNT(*) FROM notifications WHERE user_id=? AND read_at IS NULL) notifications,(SELECT COUNT(*) FROM private_messages WHERE recipient_id=? AND read_at IS NULL) messages',[$userId,$userId])->fetch()?:[];return [(int)($counts['notifications']??0),(int)($counts['messages']??0)];},300); }
 function render_md(string $text): string { $lines=preg_split('/\R/u',$text)?:[];$html='';$quote=[];$flush=function()use(&$html,&$quote):void{if($quote){$html.='<blockquote>'.nl2br(e(implode("\n",$quote)),false).'</blockquote>';$quote=[];}};foreach($lines as $index=>$line){if(str_starts_with($line,'> ')){$quote[]=substr($line,2);continue;}$flush();$html.=e($line);if($index<count($lines)-1)$html.='<br>';} $flush();return $html; }
 function form(string $action,string $title,string $fields,string $submitLabel='保存'): string { $token=in_array($action,['/install','/install.php'],true)?'<input type="hidden" name="install_token" value="'.e(install_token()).'">':'<input type="hidden" name="csrf" value="'.e(csrf()).'">';return '<form class="form" method="post" action="'.e($action).'"><h1>'.e($title).'</h1>'.$token.$fields.'<button class="primary">'.e($submitLabel).'</button></form>'; }
 function input(string $name,string $label,string $type='text',string $attrs=''): string { return '<label>'.e($label).'<input name="'.e($name).'" type="'.e($type).'" '.$attrs.' required></label>'; }
@@ -2591,7 +2635,7 @@ function page(string $title, string $body, string $description='轻量、开放�
         $version = cache_version('categories');
         $categories = cached('categories:nav:'.$version, 60, static function(): array {
             return h('SELECT id,title FROM categories WHERE is_visible=1 ORDER BY position,id')->fetchAll();
-        });
+        }, 3600);
         foreach ($categories as $category) {
             if (!extension_permits('category.view', ['actor'=>$user, 'category'=>$category])) continue;
             $id = (int)$category['id'];
@@ -3339,7 +3383,7 @@ final class Permalink {
                 if (isset(self::DEFAULTS[$kind]) && is_string($template) && $template !== '') $structures[$kind] = $template;
             }
             return [$structures];
-        });
+        }, 3600);
         return (array)($cached[0] ?? self::DEFAULTS);
     }
 
@@ -3432,7 +3476,7 @@ final class Permalink {
         if ($slug === '') return 0;
         $cached = \cached('permalink:topic-slug:v1:'.\cache_version('topics').':'.hash('sha256', $slug), 300, static function () use ($slug): array {
             return [(int)(\h('SELECT id FROM topics WHERE slug=? LIMIT 1', [$slug])->fetchColumn() ?: 0)];
-        });
+        }, 3600);
         return (int)($cached[0] ?? 0);
     }
 
@@ -3443,7 +3487,7 @@ final class Permalink {
         if ($slug === '') return 0;
         $cached = \cached('permalink:category-slug:v1:'.\cache_version('categories').':'.hash('sha256', $slug), 300, static function () use ($slug): array {
             return [(int)(\h('SELECT id FROM categories WHERE slug=? LIMIT 1', [$slug])->fetchColumn() ?: 0)];
-        });
+        }, 3600);
         return (int)($cached[0] ?? 0);
     }
 }

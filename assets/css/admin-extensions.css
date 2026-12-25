@@ -156,6 +156,7 @@
     background: transparent;
 }
 
+.program-update-page .program-update-form { margin: 0; }
 .program-update-page .primary { min-height: 40px; }
 .program-update-page .primary:disabled { opacity: .65; cursor: wait; }
 .program-update-page .database-upgrade-form .primary:disabled { cursor: not-allowed; }

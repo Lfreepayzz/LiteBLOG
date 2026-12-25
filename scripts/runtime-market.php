@@ -19,7 +19,7 @@ final class LiteBBSMarketController
                 $private=market_signing_key();
                 $signature='';if($private&&openssl_sign($json,$raw,$private,OPENSSL_ALGO_SHA256))$signature=base64_encode($raw);
                 return ['payload'=>$data,'signature'=>$signature,'algorithm'=>'RSA-SHA256'];
-            });
+            }, 3600);
             echo json_encode($envelope,JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR);return;
         }
         if ($path === '/market' && $method === 'GET') {

@@ -38,7 +38,7 @@ function friend_links_is_homepage(array $view): bool
 function friend_links_render_sidebar(): string
 {
     $cacheKey = 'plugin:friend-links:sidebar';
-    $links = cached($cacheKey.':'.cache_version($cacheKey), 60, static fn(): array => h('SELECT title,url,description FROM plg_friend_links_links WHERE status="active" ORDER BY created_at DESC,id DESC LIMIT 20')->fetchAll());
+    $links = cached($cacheKey.':'.cache_version($cacheKey), 60, static fn(): array => h('SELECT title,url,description FROM plg_friend_links_links WHERE status="active" ORDER BY created_at DESC,id DESC LIMIT 20')->fetchAll(), 3600);
     $html = '<div class="friend-links-sidebar"><div class="friend-links-heading"><h2>友情链接</h2><a href="/friend-links/apply">申请</a></div>';
     if (!$links) return $html.'<p class="friend-links-help">暂无友情链接。</p></div>';
     $html .= '<div class="friend-links-list">';
