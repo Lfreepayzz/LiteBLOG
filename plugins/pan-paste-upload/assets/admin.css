@@ -1,0 +1,25 @@
+.pan-paste-form small { display: block; font-weight: 400; line-height: 1.55; color: var(--muted); }
+.pan-paste-form code, .pan-paste-guide code { font: 12px/1.5 ui-monospace, Consolas, monospace; }
+.admin-content > .form .pan-paste-check { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; color: var(--fg); font-size: 13px; font-weight: 500; cursor: pointer; }
+.admin-content > .form .pan-paste-check input { width: 16px; height: 16px; padding: 0; border: 0; flex: none; accent-color: var(--accent); }
+.pan-paste-notice { margin: 0 0 14px; padding: 10px 13px; border-radius: 8px; font-size: 13px; }
+.pan-paste-notice.is-ok { background: var(--ok-soft); color: var(--ok); }
+.pan-paste-notice.is-error { background: var(--danger-soft); color: var(--danger); }
+.pan-paste-guide { margin: 0 0 28px; padding: 20px 22px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
+.pan-paste-guide > header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
+.pan-paste-guide h2 { margin: 2px 0 6px; font-size: 17px; }
+.pan-paste-guide p { margin: 0; max-width: 720px; color: var(--muted); font-size: 13px; }
+.pan-paste-guide .pan-paste-eyebrow { margin: 0; color: var(--accent); font-size: 11px; font-weight: 700; letter-spacing: .12em; }
+.pan-paste-state { flex: none; padding: 5px 11px; border: 1px solid var(--line); border-radius: 999px; background: var(--soft); color: var(--muted); font-size: 12px; font-weight: 650; }
+.pan-paste-state.is-ready { border-color: #bfe3d2; background: var(--ok-soft); color: var(--ok); }
+.pan-paste-steps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; margin: 0; padding: 0; list-style: none; counter-reset: pan-paste-step; }
+.pan-paste-steps li { position: relative; display: grid; gap: 3px; padding: 11px 13px 11px 42px; border: 1px solid var(--line); border-radius: 9px; background: var(--soft); counter-increment: pan-paste-step; }
+.pan-paste-steps li::before { content: counter(pan-paste-step); position: absolute; left: 12px; top: 11px; display: grid; place-items: center; width: 21px; height: 21px; border-radius: 50%; background: var(--accent-soft); color: var(--accent); font-size: 11px; font-weight: 700; }
+.pan-paste-steps strong { font-size: 13px; }
+.pan-paste-steps span { color: var(--muted); font-size: 12px; line-height: 1.6; }
+.pan-paste-steps code { color: var(--fg); word-break: break-all; }
+@media (max-width: 720px) {
+  .pan-paste-guide { padding: 16px; }
+  .pan-paste-guide > header { flex-direction: column; }
+  .pan-paste-steps { grid-template-columns: 1fr; }
+}

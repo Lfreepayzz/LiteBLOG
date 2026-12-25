@@ -568,10 +568,19 @@ final class Admin
         }
         $html .= '</tbody></table></div>'.$footnote;
         if ($pages > 1) {
-            $html .= '<nav class="lw-pager" aria-label="事件分页">';
-            if ($page > 1) $html .= '<a class="lw-link" href="'.e($eventsUrl(['p' => $page - 1])).'">上一页</a>';
-            $html .= '<span>第 '.$page.' / '.$pages.' 页</span>';
-            if ($page < $pages) $html .= '<a class="lw-link" href="'.e($eventsUrl(['p' => $page + 1])).'">下一页</a>';
+            $numbers = [1 => true];
+            foreach (range(max(2, $page - 5), min($pages, $page + 5)) as $number) $numbers[$number] = true;
+            $html .= '<nav class="dashboard-actions admin-pagination lw-pager" aria-label="事件分页">';
+            if ($page > 1) $html .= '<a rel="prev" href="'.e($eventsUrl(['p' => $page - 1])).'">上一页</a> ';
+            $previousNumber = 0;
+            foreach (array_keys($numbers) as $number) {
+                if ($previousNumber > 0 && $number > $previousNumber + 1) $html .= '<span class="admin-pagination-gap" aria-hidden="true">…</span> ';
+                $html .= $number === $page
+                    ? '<span aria-current="page">'.$number.'</span> '
+                    : '<a href="'.e($eventsUrl(['p' => $number])).'">'.$number.'</a> ';
+                $previousNumber = $number;
+            }
+            if ($page < $pages) $html .= '<a rel="next" href="'.e($eventsUrl(['p' => $page + 1])).'">下一页</a>';
             return $html.'</nav>';
         }
         return $html;

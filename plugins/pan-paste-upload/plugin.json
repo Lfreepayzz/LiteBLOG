@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "id": "pan-paste-upload",
+  "title": "Pan 图片粘贴上传",
+  "description": "在 Markdown 编辑器中粘贴图片，或点击「图」按钮在弹窗中上传本地图片/填写外部图片地址，自动插入 Markdown 图片语法。",
+  "version": "1.0.0",
+  "requires": { "core": ">=1.0 <2.0" },
+  "capabilities": { "admin.plugin-pages": ">=1.0" },
+  "entry": "src/Plugin.php",
+  "class": "PanPasteUploadPlugin",
+  "permissions": ["database", "routes", "views", "assets"],
+  "assets": [
+    { "path": "assets/paste-upload.css", "pages": ["topic.create", "topic.view", "post.edit"] },
+    { "path": "assets/paste-upload.js", "pages": ["topic.create", "topic.view", "post.edit"] },
+    { "path": "assets/admin.css", "pages": ["admin"] }
+  ],
+  "database_tables": [],
+  "admin_path": "settings",
+  "public_route_prefix": "pan-paste"
+}

@@ -581,13 +581,20 @@ if ($method === 'POST') {
     redirect('/admin/audit');
 }
 
-$before = max(0, (int)($query['before'] ?? 0));
+$before = admin_before_cursor($query);
+$page = $before === null ? 1 : min(1000000, max(2, (int)($query['page'] ?? 2)));
+$pageSize = 100;
+$window = 5;
 $stats = cached('admin:audit:stats:'.cache_version('audit-log'), 30, static fn(): array => h('SELECT COUNT(*) AS total,MAX(created_at) AS latest_at FROM audit_logs')->fetch() ?: ['total' => 0, 'latest_at' => null]);
-$sql = 'SELECT id,actor_id,action,target_type,target_id,metadata_json,created_at FROM audit_logs'.($before ? ' WHERE id<?' : '').' ORDER BY id DESC LIMIT 100';
-$rows = h($sql, $before ? [$before] : [])->fetchAll();
+$sql = 'SELECT id,actor_id,action,target_type,target_id,metadata_json,created_at FROM audit_logs'.($before === null ? '' : ' WHERE id<CAST(? AS UNSIGNED)').' ORDER BY id DESC LIMIT '.($pageSize + 1);
+$rows = h($sql, $before === null ? [] : [$before])->fetchAll();
+$hasOlder = count($rows) > $pageSize;
+if ($hasOlder) array_pop($rows);
+$firstId = $rows ? (int)$rows[0]['id'] : 0;
+$lastId = $rows ? (int)$rows[count($rows) - 1]['id'] : 0;
 
 $body = '<section class="audit-hero"><div><p class="eyebrow">ACTIVITY TRACE</p><h2>审计日志</h2><p>保留后台关键操作的最小化追溯信息，便于检查管理行为与安全事件。</p></div><div class="audit-summary"><span><strong>'.number_format((int)$stats['total']).'</strong> 条记录</span><small>最近记录 '.e((string)($stats['latest_at'] ?? '暂无')).'</small></div></section>';
-$body .= '<section class="audit-toolbar"><p>当前显示 '.count($rows).' 条'.($before ? '历史记录' : '最新记录').'，不展示敏感元数据内容。</p><form method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="clear"><button type="submit" class="audit-clear">清空全部日志</button></form></section>';
+$body .= '<section class="audit-toolbar"><p>第 '.$page.' 页 · 当前显示 '.count($rows).' 条'.($before !== null ? '历史记录' : '最新记录').'，不展示敏感元数据内容。</p><form method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="clear"><button type="submit" class="audit-clear">清空全部日志</button></form></section>';
 $body .= '<section class="audit-list">';
 if (!$rows) $body .= '<p class="admin-empty">暂无审计记录。</p>';
 foreach ($rows as $row) {
@@ -597,7 +604,9 @@ foreach ($rows as $row) {
     $body .= '<article class="audit-entry"><div class="audit-entry-id">#'.(int)$row['id'].'</div><div class="audit-entry-main"><strong>'.e($row['action']).'</strong><p>对象 '.$target.' <span>·</span> 操作人 UID '.(int)($row['actor_id'] ?? 0).($summary !== '' ? ' <span>·</span> 字段 '.$summary : '').'</p></div><time datetime="'.e($row['created_at']).'">'.e($row['created_at']).'</time></article>';
 }
 $body .= '</section>';
-if (count($rows) === 100) $body .= '<p class="audit-more"><a href="/admin/audit?before='.(int)end($rows)['id'].'">加载更早的记录</a></p>';
+$anchors = admin_pagination_anchors('audit_logs', '', [], $before, $page, $pageSize, $window, $firstId, $lastId, $hasOlder);
+$link = static fn(int $number, int|string|null $cursor): string => '/admin/audit?page='.$number.($cursor === null ? '' : '&amp;before='.$cursor);
+$body .= '<div class="audit-pagination">'.admin_pagination_nav('审计日志分页', $page, $anchors, $hasOlder, $lastId, $link).'</div>';
 admin_page('审计日志', $body);
 return;
 }
@@ -633,18 +642,52 @@ function admin_before_cursor(array $query): ?string
     return $before;
 }
 
-function admin_review_list(array &$rows, string $path, array $queues, string $queue, string $label, string $intro, string $empty): array
+function admin_pagination_anchors(string $table, string $where, array $params, ?string $before, int $page, int $pageSize, int $window, int $firstId, int $lastId, bool $hasOlder): array
+{
+    $anchors = [1 => null];
+    if ($page > 1) $anchors[$page] = $before;
+    $prefix = $where !== '' ? $where.' AND ' : '';
+    if ($page > 1 && $firstId > 0) {
+        $newer = h('SELECT id FROM '.$table.' WHERE '.$prefix.'id>CAST(? AS UNSIGNED) ORDER BY id ASC LIMIT '.($pageSize * $window), [...$params, $firstId])->fetchAll(PDO::FETCH_COLUMN);
+        foreach (array_chunk($newer, $pageSize) as $index => $chunk) {
+            $number = $page - 1 - $index;
+            if ($number < 2) break;
+            $anchors[$number] = (int)$chunk[count($chunk) - 1] + 1;
+        }
+    }
+    if ($hasOlder && $lastId > 0) {
+        $older = h('SELECT id FROM '.$table.' WHERE '.$prefix.'id<CAST(? AS UNSIGNED) ORDER BY id DESC LIMIT '.($pageSize * $window), [...$params, $lastId])->fetchAll(PDO::FETCH_COLUMN);
+        foreach (array_chunk($older, $pageSize) as $index => $chunk) {
+            $anchors[$page + 1 + $index] = (int)$chunk[0] + 1;
+        }
+    }
+    ksort($anchors);
+    return $anchors;
+}
+
+function admin_pagination_nav(string $label, int $page, array $anchors, bool $hasOlder, int $lastId, callable $link): string
+{
+    $html = '<nav class="dashboard-actions admin-pagination" aria-label="'.e($label).'">';
+    if ($page > 1 && array_key_exists($page - 1, $anchors)) $html .= '<a rel="prev" href="'.$link($page - 1, $anchors[$page - 1]).'">上一页</a> ';
+    $previousNumber = 0;
+    foreach ($anchors as $number => $cursor) {
+        if ($previousNumber > 0 && $number > $previousNumber + 1) $html .= '<span class="admin-pagination-gap" aria-hidden="true">…</span> ';
+        $html .= $number === $page
+            ? '<span aria-current="page">'.$number.'</span> '
+            : '<a href="'.$link($number, $cursor).'">'.$number.'</a> ';
+        $previousNumber = $number;
+    }
+    if ($hasOlder && $lastId > 0) $html .= '<a rel="next" href="'.$link($page + 1, $lastId).'">下一页</a>';
+    return $html.'</nav>';
+}
+
+function admin_review_list(array $rows, string $path, array $queues, string $queue, string $label, string $intro, string $empty): string
 {
     $body = '<p class="admin-intro">'.e($intro).'</p><nav class="dashboard-actions" aria-label="'.e($label).'">';
     foreach ($queues as $key=>$title) $body .= '<a href="'.$path.'?status='.$key.'"'.($key === $queue ? ' aria-current="page"' : '').'>'.e($title).'</a> ';
     $body .= '</nav>';
     if (!$rows) $body .= '<p class="admin-empty">'.e($empty).'</p>';
-    $next = '';
-    if (count($rows) > 100) {
-        array_pop($rows);
-        $next = '<p><a rel="next" href="'.$path.'?status='.$queue.'&amp;before='.e((string)end($rows)['id']).'">加载更早的记录</a></p>';
-    }
-    return [$body, $next];
+    return $body;
 }
 
 // ===== admin-reports.php =====
@@ -742,15 +785,25 @@ $queues = ['open'=>'待处理','reviewed'=>'已处理','dismissed'=>'已驳回']
 $queue = $request->query['status'] ?? 'open';
 if (!is_string($queue) || !isset($queues[$queue])) fail(400, '举报状态无效');
 $before = admin_before_cursor($request->query);
+$page = $before === null ? 1 : min(1000000, max(2, (int)($request->query['page'] ?? 2)));
+$pageSize = 100;
+$window = 5;
 $rows = h('SELECT r.*,u.username reporter,u.display_name reporter_display_name,p.topic_id target_topic_id,target_user.username target_username
-    FROM (SELECT id FROM reports WHERE status=?'.($before === null ? '' : ' AND id<CAST(? AS UNSIGNED)').' ORDER BY id DESC LIMIT 101) batch
+    FROM (SELECT id FROM reports WHERE status=?'.($before === null ? '' : ' AND id<CAST(? AS UNSIGNED)').' ORDER BY id DESC LIMIT '.($pageSize + 1)) batch
     JOIN reports r ON r.id=batch.id
     JOIN users u ON u.id=r.reporter_id
     LEFT JOIN posts p ON r.target_type="post" AND p.id=r.target_id
     LEFT JOIN users target_user ON r.target_type="user" AND target_user.id=r.target_id
     ORDER BY batch.id DESC', $before === null ? [$queue] : [$queue, $before])->fetchAll();
-[$body, $next] = admin_review_list($rows, '/admin/reports', $queues, $queue, '举报状态',
+$hasOlder = count($rows) > $pageSize;
+if ($hasOlder) array_pop($rows);
+$firstId = $rows ? (int)$rows[0]['id'] : 0;
+$lastId = $rows ? (int)$rows[count($rows) - 1]['id'] : 0;
+$body = admin_review_list($rows, '/admin/reports', $queues, $queue, '举报状态',
     '处理用户提交的主题、回复和用户举报。', '暂无举报记录。');
+$anchors = admin_pagination_anchors('reports', 'status=?', [$queue], $before, $page, $pageSize, $window, $firstId, $lastId, $hasOlder);
+$link = static fn(int $number, int|string|null $cursor): string => '/admin/reports?status='.rawurlencode($queue).'&amp;page='.$number.($cursor === null ? '' : '&amp;before='.$cursor);
+$pagination = admin_pagination_nav('举报分页', $page, $anchors, $hasOlder, $lastId, $link);
 foreach ($rows as $row) {
     $targetPath=match($row['target_type']){'topic'=>'/t/'.(int)$row['target_id'],'post'=>((int)($row['target_topic_id']??0)?'/t/'.(int)$row['target_topic_id'].'#p'.(int)$row['target_id']:''),'user'=>((string)($row['target_username']??'')!==''?'/u/'.rawurlencode((string)$row['target_username']):''),default=>''};
     $targetLink=$targetPath!==''?' <a href="'.e($targetPath).'">查看目标</a>':'';
@@ -758,7 +811,7 @@ foreach ($rows as $row) {
     if ($row['status'] === 'open') foreach (['reviewed'=>'标记已处理','dismissed'=>'驳回','remove_target'=>'移除违规目标'] as $status=>$label) $body .= '<form method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="id" value="'.(int)$row['id'].'"><input type="hidden" name="status" value="'.$status.'"><button>'.e($label).'</button></form>';
     $body .= '</div></article>';
 }
-admin_page('举报审核', $body.$next);
+admin_page('举报审核', $body.$pagination);
 return;
 }
 
@@ -817,15 +870,25 @@ function handle_admin_market_review(\LiteBBS\Framework\Request $request): void
     $queue = $query['status'] ?? 'pending';
     if (!is_string($queue) || !isset($queues[$queue])) fail(400, '审核状态无效');
     $before = admin_before_cursor($query);
+    $page = $before === null ? 1 : min(1000000, max(2, (int)($query['page'] ?? 2)));
+    $pageSize = 100;
+    $window = 5;
     $rows = h('SELECT m.id,m.title,m.kind,m.package_name,m.version,m.summary,m.manifest_json,m.sha256,
         m.status,m.review_note,u.username,u.display_name,r.username AS reviewer_name,r.display_name AS reviewer_display_name
-        FROM (SELECT id FROM market_submissions WHERE status=?'.($before === null ? '' : ' AND id<CAST(? AS UNSIGNED)').' ORDER BY id DESC LIMIT 101) batch
+        FROM (SELECT id FROM market_submissions WHERE status=?'.($before === null ? '' : ' AND id<CAST(? AS UNSIGNED)').' ORDER BY id DESC LIMIT '.($pageSize + 1)) batch
         JOIN market_submissions m ON m.id=batch.id
         JOIN users u ON u.id=m.user_id
         LEFT JOIN users r ON r.id=m.reviewer_id
         ORDER BY batch.id DESC', $before === null ? [$queue] : [$queue, $before])->fetchAll();
-    [$body, $next] = admin_review_list($rows, '/admin/market', $queues, $queue, '审核状态',
+    $hasOlder = count($rows) > $pageSize;
+    if ($hasOlder) array_pop($rows);
+    $firstId = $rows ? (int)$rows[0]['id'] : 0;
+    $lastId = $rows ? (int)$rows[count($rows) - 1]['id'] : 0;
+    $body = admin_review_list($rows, '/admin/market', $queues, $queue, '审核状态',
         '审核仅代表本站信任该代码。获批扩展在安装站点以 PHP 进程权限运行，并非沙箱。', '暂无提交记录。');
+    $anchors = admin_pagination_anchors('market_submissions', 'status=?', [$queue], $before, $page, $pageSize, $window, $firstId, $lastId, $hasOlder);
+    $link = static fn(int $number, int|string|null $cursor): string => '/admin/market?status='.rawurlencode($queue).'&amp;page='.$number.($cursor === null ? '' : '&amp;before='.$cursor);
+    $pagination = admin_pagination_nav('扩展审核分页', $page, $anchors, $hasOlder, $lastId, $link);
     foreach ($rows as $r) {
         $manifest = json_decode((string)$r['manifest_json'], true);
         $basics = is_array($manifest) ? ' · 清单版本 '.e((string)($manifest['version'] ?? '')).' · 清单 ID '.e((string)($manifest['id'] ?? $manifest['name'] ?? '')) : '';
@@ -833,7 +896,7 @@ function handle_admin_market_review(\LiteBBS\Framework\Request $request): void
         foreach ((['pending'=>['approved'=>'审核通过', 'rejected'=>'拒绝'], 'approved'=>['revoked'=>'撤销公开']][$r['status']] ?? []) as $st=>$label) $body .= '<form method="post" class="inline"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="id" value="'.(int)$r['id'].'"><input type="hidden" name="status" value="'.$st.'"><input name="review_note" maxlength="500" placeholder="审核说明"><button>'.$label.'</button></form>';
         $body .= '</section>';
     }
-    admin_page('扩展市场审核', $body.$next);
+    admin_page('扩展市场审核', $body.$pagination);
 }
 
 // ===== admin-extensions-manage.php =====
@@ -1457,36 +1520,9 @@ if ($path === '/admin/content') {
         $firstId = $topics ? (int)$topics[0]['id'] : 0;
         $lastId = $topics ? (int)$topics[count($topics) - 1]['id'] : 0;
 
-        $anchors = [1 => null];
-        if ($page > 1) $anchors[$page] = $before;
-        if ($page > 1 && $firstId > 0) {
-            $newer = h('SELECT id FROM topics WHERE status="normal" AND id>CAST(? AS UNSIGNED) ORDER BY id ASC LIMIT '.($pageSize * $window), [$firstId])->fetchAll();
-            foreach (array_chunk($newer, $pageSize) as $index => $chunk) {
-                $number = $page - 1 - $index;
-                if ($number < 2) break;
-                $anchors[$number] = (int)$chunk[count($chunk) - 1]['id'] + 1;
-            }
-        }
-        if ($hasOlder && $lastId > 0) {
-            $older = h('SELECT id FROM topics WHERE status="normal" AND id<CAST(? AS UNSIGNED) ORDER BY id DESC LIMIT '.($pageSize * $window), [$lastId])->fetchAll();
-            foreach (array_chunk($older, $pageSize) as $index => $chunk) {
-                $anchors[$page + 1 + $index] = (int)$chunk[0]['id'] + 1;
-            }
-        }
-        ksort($anchors);
-        $link = static fn(int $number, ?int $cursor): string => '/admin/content?page='.$number.($cursor === null ? '' : '&amp;before='.$cursor);
-        $pagination = '<nav class="dashboard-actions" aria-label="内容分页">';
-        if ($page > 1 && array_key_exists($page - 1, $anchors)) $pagination .= '<a rel="prev" href="'.$link($page - 1, $anchors[$page - 1]).'">上一页</a> ';
-        $previousNumber = 0;
-        foreach ($anchors as $number => $cursor) {
-            if ($previousNumber > 0 && $number > $previousNumber + 1) $pagination .= '<span aria-hidden="true">…</span> ';
-            $pagination .= $number === $page
-                ? '<span aria-current="page">'.$number.'</span> '
-                : '<a href="'.$link($number, $cursor).'">'.$number.'</a> ';
-            $previousNumber = $number;
-        }
-        if ($hasOlder && $lastId > 0) $pagination .= '<a rel="next" href="'.$link($page + 1, $lastId).'">下一页</a>';
-        $pagination .= '</nav>';
+        $anchors = admin_pagination_anchors('topics', 'status="normal"', [], $before, $page, $pageSize, $window, $firstId, $lastId, $hasOlder);
+        $link = static fn(int $number, int|string|null $cursor): string => '/admin/content?page='.$number.($cursor === null ? '' : '&amp;before='.$cursor);
+        $pagination = admin_pagination_nav('内容分页', $page, $anchors, $hasOlder, $lastId, $link);
         $body = '<div class="admin-list-toolbar"><p>管理最近发布的公开主题。</p><span>第 '.$page.' 页 · 显示 '.count($topics).' 条主题</span></div>'
             .'<table class="admin-records admin-topic-list" role="table" aria-label="公开主题"><thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">标题</th><th scope="col" role="columnheader">状态</th><th scope="col" role="columnheader">编号</th></tr></thead><tbody role="rowgroup">';
         if (!$topics) $body .= '<tr role="row"><td role="cell" colspan="3" class="admin-record-empty">目前没有可管理的公开主题。</td></tr>';
@@ -1709,36 +1745,9 @@ if ($path === '/admin/users') {
     $firstId = $users ? (int)$users[0]['id'] : 0;
     $lastId = $users ? (int)$users[count($users) - 1]['id'] : 0;
 
-    $anchors = [1 => null];
-    if ($page > 1) $anchors[$page] = $before;
-    if ($page > 1 && $firstId > 0) {
-        $newer = h('SELECT id FROM users WHERE '.($searchSql !== '' ? $searchSql.' AND ' : '').'id>CAST(? AS UNSIGNED) ORDER BY id ASC LIMIT '.($pageSize * $window), [...$searchParams, $firstId])->fetchAll(PDO::FETCH_COLUMN);
-        foreach (array_chunk($newer, $pageSize) as $index => $chunk) {
-            $number = $page - 1 - $index;
-            if ($number < 2) break;
-            $anchors[$number] = (int)$chunk[count($chunk) - 1] + 1;
-        }
-    }
-    if ($hasOlder && $lastId > 0) {
-        $older = h('SELECT id FROM users WHERE '.($searchSql !== '' ? $searchSql.' AND ' : '').'id<CAST(? AS UNSIGNED) ORDER BY id DESC LIMIT '.($pageSize * $window), [...$searchParams, $lastId])->fetchAll(PDO::FETCH_COLUMN);
-        foreach (array_chunk($older, $pageSize) as $index => $chunk) {
-            $anchors[$page + 1 + $index] = (int)$chunk[0] + 1;
-        }
-    }
-    ksort($anchors);
-    $link = static fn(int $number, ?int $cursor): string => '/admin/users?'.($usersQuery !== '' ? 'q='.rawurlencode($usersQuery).'&amp;' : '').'page='.$number.($cursor === null ? '' : '&amp;before='.$cursor);
-    $pagination = '<nav class="dashboard-actions admin-user-pagination" aria-label="用户分页">';
-    if ($page > 1 && array_key_exists($page - 1, $anchors)) $pagination .= '<a rel="prev" href="'.$link($page - 1, $anchors[$page - 1]).'">上一页</a> ';
-    $previousNumber = 0;
-    foreach ($anchors as $number => $cursor) {
-        if ($previousNumber > 0 && $number > $previousNumber + 1) $pagination .= '<span aria-hidden="true">…</span> ';
-        $pagination .= $number === $page
-            ? '<span aria-current="page">'.$number.'</span> '
-            : '<a href="'.$link($number, $cursor).'">'.$number.'</a> ';
-        $previousNumber = $number;
-    }
-    if ($hasOlder && $lastId > 0) $pagination .= '<a rel="next" href="'.$link($page + 1, $lastId).'">下一页</a>';
-    $pagination .= '</nav>';
+    $anchors = admin_pagination_anchors('users', $searchSql, $searchParams, $before, $page, $pageSize, $window, $firstId, $lastId, $hasOlder);
+    $link = static fn(int $number, int|string|null $cursor): string => '/admin/users?'.($usersQuery !== '' ? 'q='.rawurlencode($usersQuery).'&amp;' : '').'page='.$number.($cursor === null ? '' : '&amp;before='.$cursor);
+    $pagination = admin_pagination_nav('用户分页', $page, $anchors, $hasOlder, $lastId, $link);
 
     $roles = ['member' => '成员', 'moderator' => '版主', 'admin' => '管理员'];
     $flash = '';

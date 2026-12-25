@@ -1,0 +1,178 @@
+.pan-ppt-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100000;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(15, 23, 42, .55);
+}
+.pan-ppt-overlay.is-open { display: flex; }
+.pan-ppt-overlay, .pan-ppt-overlay * { box-sizing: border-box; }
+.pan-ppt-dialog {
+  width: min(460px, 100%);
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+  border-radius: 14px;
+  background: #fff;
+  color: #1f2937;
+  box-shadow: 0 24px 60px rgba(15, 23, 42, .28);
+  font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  text-align: left;
+}
+.pan-ppt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0;
+  padding: 15px 20px;
+  border-bottom: 1px solid #e5e7eb;
+}
+.pan-ppt-head h3 {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.4;
+  color: #111827;
+}
+.pan-ppt-dialog .pan-ppt-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #6b7280;
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+}
+.pan-ppt-dialog .pan-ppt-close:hover { background: #f3f4f6; color: #111827; }
+.pan-ppt-body {
+  display: grid;
+  gap: 14px;
+  padding: 18px 20px 20px;
+}
+.pan-ppt-section { margin: 0; padding: 0; }
+.pan-ppt-label {
+  display: block;
+  margin: 0 0 8px;
+  padding: 0;
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.5;
+  color: #111827;
+}
+.pan-ppt-dialog .pan-ppt-upload {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin: 0;
+  padding: 10px 16px;
+  border: 1px dashed #b6c2e8;
+  border-radius: 10px;
+  background: #eef2ff;
+  color: #2a45a8;
+  font-size: 13.5px;
+  font-weight: 650;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background-color .15s, border-color .15s;
+}
+.pan-ppt-dialog .pan-ppt-upload:hover { background: #e3e9ff; border-color: #8fa3e0; }
+.pan-ppt-section small {
+  display: block;
+  margin: 8px 0 0;
+  padding: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #6b7280;
+}
+.pan-ppt-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  color: #9ca3af;
+  font-size: 12px;
+  line-height: 1;
+}
+.pan-ppt-divider::before, .pan-ppt-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: #e5e7eb;
+}
+.pan-ppt-urlrow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+}
+.pan-ppt-dialog .pan-ppt-url {
+  flex: 1 1 200px;
+  min-width: 0;
+  height: auto;
+  margin: 0;
+  padding: 9px 12px;
+  border: 1px solid #d1d5db;
+  border-radius: 9px;
+  background: #fff;
+  color: #1f2937;
+  font-size: 13px;
+  line-height: 1.5;
+  box-shadow: none;
+}
+.pan-ppt-dialog .pan-ppt-url:focus {
+  border-color: #3155d4;
+  outline: 2px solid transparent;
+  box-shadow: 0 0 0 3px rgba(49, 85, 212, .16);
+}
+.pan-ppt-dialog .pan-ppt-urlbtn {
+  flex: none;
+  margin: 0;
+  padding: 9px 16px;
+  border: 0;
+  border-radius: 9px;
+  background: #3155d4;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: background-color .15s;
+}
+.pan-ppt-dialog .pan-ppt-urlbtn:hover { background: #2848b8; }
+.pan-ppt-dialog .pan-ppt-upload:disabled,
+.pan-ppt-dialog .pan-ppt-urlbtn:disabled,
+.pan-ppt-dialog .pan-ppt-close:disabled {
+  opacity: .55;
+  cursor: default;
+}
+.pan-ppt-dialog .pan-ppt-url:disabled { background: #f9fafb; color: #6b7280; }
+.pan-ppt-status {
+  min-height: 20px;
+  margin: 0;
+  padding: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: #6b7280;
+  word-break: break-word;
+}
+.pan-ppt-status:empty { display: none; }
+.pan-ppt-status.is-error { color: #b23a3a; }
+.pan-ppt-status.is-ok { color: #177a52; }
+@media (max-width: 520px) {
+  .pan-ppt-head { padding: 13px 16px; }
+  .pan-ppt-body { padding: 14px 16px 16px; gap: 12px; }
+  .pan-ppt-dialog .pan-ppt-urlbtn { flex: 1 1 auto; }
+}
