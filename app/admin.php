@@ -1305,7 +1305,7 @@ function admin_update_user(int $id, array $post, int $actorId): void
         $target = h('SELECT id,username,display_name,role,status,points FROM users WHERE id=? FOR UPDATE', [$id])->fetch();
         if (!$target) fail(404, '用户不存在');
         $accountChanged = (string)$target['username'] !== $username;
-        if ($accountChanged && preg_match('/\A[A-Za-z0-9_-]{3,32}\z/', $username) !== 1) fail(400, '登录账号需为 3 至 32 位英文字母、数字、下划线或短横线');
+        if ($accountChanged && preg_match('/\A[A-Za-z0-9]{3,32}\z/', $username) !== 1) fail(400, '登录账号需为 3 至 32 位英文字母或数字，不能包含下划线、短横线等其他字符');
         // 自己的角色与状态始终沿用现值，避免把自己降权或停用后无法再进后台。
         if ($self) { $role = (string)$target['role']; $status = (string)$target['status']; }
         $activeAdminCount = count($activeAdmins)
@@ -1689,7 +1689,7 @@ if ($path === '/admin/users/edit') {
         .'<section class="settings-section"><h2>账号资料</h2><div class="settings-grid">'
         .$avatarField
         .'<label>用户名称<input name="display_name" maxlength="32" value="'.e((string)($target['display_name'] ?? '')).'"><small>2 至 32 个字符，可包含中文、字母、数字、空格、下划线或短横线；留空时显示登录账号。</small></label>'
-        .'<label>登录账号<input name="username" value="'.e($target['username']).'" minlength="3" maxlength="32" required><small>3 至 32 位英文字母、数字、下划线或短横线；用于登录和个人主页地址。</small></label>'
+        .'<label>登录账号<input name="username" value="'.e($target['username']).'" minlength="3" maxlength="32" required><small>3 至 32 位英文字母或数字，不能包含下划线、短横线等其他字符；用于登录和个人主页地址。</small></label>'
         .'<label>电子邮箱<input name="email" type="email" value="'.e($target['email']).'" maxlength="254" required></label>'
         .'<label>积分<input name="points" type="number" value="'.(int)$target['points'].'" min="-999999999" max="999999999" step="1" required><small>保存后会同时写入一条积分调整记录。</small></label>'
         .'</div></section>'

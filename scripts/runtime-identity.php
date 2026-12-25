@@ -82,10 +82,10 @@ final class AccountRegistrationController
             $email = $request->post['email'] ?? null;
             $email = is_string($email) ? trim($email) : '';
             $password = $request->post['password'] ?? '';
-            if (!preg_match('/\A[A-Za-z0-9_-]{3,32}\z/', $username)
+            if (!preg_match('/\A[A-Za-z0-9]{3,32}\z/', $username)
                 || !filter_var($email, FILTER_VALIDATE_EMAIL)
                 || !is_string($password) || !PasswordPolicy::accepts($password)) {
-                $message = '登录账号需为 3 至 32 位英文字母、数字、下划线或短横线；请同时检查邮箱和密码（'.$passwordHint.'）。';
+                $message = '登录账号需为 3 至 32 位英文字母或数字，不能包含下划线、短横线等其他字符；请同时检查邮箱和密码（'.$passwordHint.'）。';
             } else {
                 try {
                     \extension_authorize('user.username_reserved', ['actor'=>null, 'username'=>$username, 'operation'=>'registration']);
@@ -104,7 +104,7 @@ final class AccountRegistrationController
             }
         }
 
-        $formFields = \input('username', '登录账号（3-32 位英文、数字、_ 或 -）', 'text', 'minlength="3" maxlength="32" autocomplete="username"')
+        $formFields = \input('username', '登录账号（3-32 位英文字母或数字）', 'text', 'minlength="3" maxlength="32" pattern="[A-Za-z0-9]{3,32}" autocomplete="username"')
             .\input('email', '邮箱', 'email', 'maxlength="254"')
             .\input('password', '密码（'.$passwordHint.'）', 'password', 'minlength="'.PasswordPolicy::MIN_CHARACTERS.'" maxlength="'.PasswordPolicy::MAX_CHARACTERS.'" autocomplete="new-password"');
         $coreBody = '<p class="error">'.\e($message).'</p>'.\form('/register', '创建账户',
